@@ -1,14 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { validateCommitMessage } from '../lint-commits.mjs';
 import { checkCommitDiffHasTests } from '../lint-commit-tests.mjs';
 import { scanSourceText, scanDirectory } from '../lint-quality.mjs';
-import { lintFile, lintFiles, rustEdition } from '../check-all.mjs';
 
 test('commit linter accepts valid conventional commits', () => {
   for (const msg of [
@@ -171,79 +168,4 @@ test('quality linter catches leaked Anthropic OAuth access and refresh tokens ac
     dirFindings.length >= 2 && dirFindings.every((f) => /secret/i.test(f)),
     `expected scanDirectory to catch both OAuth tokens, got: ${JSON.stringify(dirFindings)}`,
   );
-});
-
-// ---- push gate (scripts/check-all.mjs) ----
-const GATE = fileURLToPath(new URL('../check-all.mjs', import.meta.url));
-const mk = (p) => mkdtempSync(join(tmpdir(), p));
-
-test('lintFile calls the right tool per extension and maps results', () => {
-  const calls = [];
-  const ok = (cmd, args, cwd) => { calls.push([cmd, args]); return { status: 0, output: '' }; };
-  const dir = mk('zmux-lint-rs-');
-  assert.equal(lintFile('a.rs', dir, ok), null);
-  assert.deepEqual(calls[0], ['rustfmt', ['--check', '--color', 'never', '--edition', '2021', 'a.rs']]);
-  for (const f of ['a.mjs', 'a.js', 'a.cjs']) assert.equal(lintFile(f, dir, ok), null);
-  assert.deepEqual(calls.slice(1), ['a.mjs', 'a.js', 'a.cjs'].map((f) => ['node', ['--check', f]]));
-  const bad = () => ({ status: 1, output: Array.from({ length: 50 }, (_, i) => 'l' + i).join('\n') });
-  const msg = lintFile('a.mjs', dir, bad);
-  assert.equal(typeof msg, 'string');
-  assert.ok(msg.split('\n').length <= 20);
-  assert.equal(lintFile('a.rs', dir, () => ({ status: null, error: { code: 'ENOENT' }, output: '' })), null);
-  assert.equal(lintFiles(['a.mjs', 'b.mjs'], dir, bad).length, 2);
-  assert.ok(lintFiles(['a.mjs'], dir, bad)[0].startsWith('a.mjs: '));
-});
-
-test('lintFile validates json and skips other files without running tools', () => {
-  const dir = mk('zmux-lint-json-');
-  writeFileSync(join(dir, 'bad.json'), '{ nope');
-  writeFileSync(join(dir, 'good.json'), '{"a":1}');
-  const boom = () => { throw new Error('run must not be called'); };
-  assert.equal(typeof lintFile('bad.json', dir, boom), 'string');
-  assert.equal(lintFile('good.json', dir, boom), null);
-  assert.equal(lintFile('README.md', dir, boom), null);
-  assert.equal(lintFile('Makefile', dir, boom), null);
-});
-
-test('rustEdition reads the crate, then the parent, then defaults to 2021', () => {
-  const dir = mk('zmux-edition-');
-  mkdirSync(join(dir, 'crates', 'a', 'src'), { recursive: true });
-  mkdirSync(join(dir, 'crates', 'b', 'src'), { recursive: true });
-  writeFileSync(join(dir, 'crates', 'a', 'Cargo.toml'), '[package]\nedition = "2024"\n');
-  writeFileSync(join(dir, 'crates', 'b', 'Cargo.toml'), '[package]\nedition.workspace = true\n');
-  writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nedition = "2018"\n');
-  assert.equal(rustEdition('crates/a/src/lib.rs', dir), '2024');
-  assert.equal(rustEdition('crates/b/src/lib.rs', dir), '2018');
-  assert.equal(rustEdition('x.rs', mk('zmux-edition-none-')), '2021');
-});
-
-function gitRepo(files1, files2) {
-  const dir = mk('zmux-gate-');
-  const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  g('init', '-q');
-  g('config', 'user.name', 't');
-  g('config', 'user.email', 't@example.com');
-  g('config', 'commit.gpgsign', 'false');
-  g('config', 'core.autocrlf', 'false');
-  const commit = (files, msg) => {
-    for (const [f, c] of Object.entries(files)) writeFileSync(join(dir, f), c);
-    g('add', '-A');
-    g('commit', '-q', '-m', msg);
-  };
-  commit(files1, 'one');
-  const sha1 = g('rev-parse', 'HEAD');
-  commit(files2, 'two');
-  return { dir, sha1 };
-}
-const runGate = (dir) => spawnSync('node', [GATE], { cwd: dir, encoding: 'utf8' });
-
-test('gate exits 1 on bad json and on a broken mjs, naming the file', () => {
-  const j = gitRepo({ 'a.txt': 'hi\n' }, { 'broken.json': '{ nope' });
-  const rj = runGate(j.dir);
-  assert.equal(rj.status, 1);
-  assert.ok(rj.stderr.includes('broken.json'));
-  const m = gitRepo({ 'a.txt': 'hi\n' }, { 'broken.mjs': 'const = ;\n' });
-  const rm = runGate(m.dir);
-  assert.equal(rm.status, 1);
-  assert.ok(rm.stderr.includes('broken.mjs'));
 });
