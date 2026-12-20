@@ -29,6 +29,7 @@ export function rangeBase(argv, cwd = process.cwd()) {
 }
 
 export function changedFiles(base, cwd = process.cwd()) {
-  return git(['diff', '--name-only', '--diff-filter=AMR', base, 'HEAD'], cwd)
-    .split('\n').map((f) => f.replace(/\r$/, '')).filter((f) => f && existsSync(join(cwd, f)));
+  // quotePath=false and -z: git otherwise quotes and octal-escapes non-ASCII names, existsSync then fails and the file is silently skipped.
+  return git(['-c', 'core.quotePath=false', 'diff', '--name-only', '-z', '--diff-filter=AMR', base, 'HEAD'], cwd)
+    .split('\0').filter((f) => f && existsSync(join(cwd, f)));
 }

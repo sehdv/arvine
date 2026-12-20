@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lintFile, lintFiles, rustEdition } from '../gate-files.mjs';
+import { changedFiles } from '../lib/git-range.mjs';
 const GATE = join(dirname(fileURLToPath(import.meta.url)), '..', 'gate-files.mjs');
 
 test('lintFile picks the right tool per extension and fails open when a tool is missing', () => {
@@ -52,7 +53,7 @@ function repo(files) {
   writeFileSync(join(d, 'seed.txt'), 'seed\n');
   git(d, 'add', '-A'); git(d, 'commit', '-q', '-m', 'seed');
   const base = git(d, 'rev-parse', 'HEAD');
-  for (const [name, text] of Object.entries(files)) writeFileSync(join(d, name), text);
+  for (const [name, text] of Object.entries(files)) { mkdirSync(dirname(join(d, name)), { recursive: true }); writeFileSync(join(d, name), text); }
   git(d, 'add', '-A'); git(d, 'commit', '-q', '-m', 'change');
   return { d, base };
 }
@@ -71,6 +72,18 @@ test('real git: clean commits pass, broken JSON and broken JS block the push', (
     }
   } finally { for (const r of [clean, badJson, badJs]) rmSync(r.d, { recursive: true, force: true }); }
 });
+
+test('every broken file is caught whatever its path: non-ASCII name or directory, spaces', () => {
+  const files = { 'café.json': '{"a":', 'dir ü/ok.json': '{"a":1}', 'dir ü/bad.json': '{"a":', '日本.mjs': 'const x = ;\n', 'a b.json': '{"a":' };
+  const { d, base } = repo(files);
+  try {
+    assert.deepEqual(changedFiles(base, d).sort(), Object.keys(files).sort());
+    const out = gate(d);
+    assert.equal(out.status, 1);
+    for (const n of ['café.json', 'dir ü/bad.json', '日本.mjs', 'a b.json']) assert.ok(out.stderr.includes(n), n + ' not reported: ' + out.stderr);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 
 // Moved from lints.test.mjs.
 const GATE_FILES = GATE;

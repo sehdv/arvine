@@ -67,7 +67,7 @@ function repo(files) {
   writeFileSync(join(d, 'seed.txt'), 'seed\n');
   git(d, 'add', '-A'); git(d, 'commit', '-q', '-m', 'seed');
   const base = git(d, 'rev-parse', 'HEAD');
-  for (const [name, text] of Object.entries(files)) writeFileSync(join(d, name), text);
+  for (const [name, text] of Object.entries(files)) { mkdirSync(dirname(join(d, name)), { recursive: true }); writeFileSync(join(d, name), text); }
   git(d, 'add', '-A'); git(d, 'commit', '-q', '-m', 'change');
   return { d, base };
 }
@@ -83,6 +83,21 @@ test('real git: a pushed secret is found, listed, and never printed', () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /possible leaked secret/);
     assert.ok(!r.stderr.includes(TOKEN) && !r.stdout.includes(TOKEN));
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('a token is caught in every file shape git renders as binary, and non-ASCII paths are reported readably', () => {
+  const { d, base } = repo({
+    '.gitattributes': '*.cfg binary\n*.env -diff\n',
+    'dump.bin': 'x\0k = ' + TOKEN + '\n',
+    'a.cfg': 'k = ' + TOKEN + '\n',
+    'b.env': 'k = ' + TOKEN + '\n',
+    'café.txt': 'k = ' + TOKEN + '\n',
+  });
+  try {
+    const found = secretsInRange(base, d);
+    for (const p of ['dump.bin', 'a.cfg', 'b.env', 'café.txt']) assert.ok(found.some((l) => l.startsWith(p + ':')), p + ' slipped through: ' + found.join('|'));
+    assert.ok(!found.join('').includes(TOKEN));
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 

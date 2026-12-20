@@ -41,8 +41,9 @@ export function findSecrets(patch, patterns = SECRET_PATTERNS) {
   return found;
 }
 
+// --text: without it git prints only "Binary files differ" for a NUL byte or a binary/-diff attribute, and a token in that file is never scanned.
 export function secretsInRange(base, cwd = process.cwd()) {
-  return findSecrets(git(['diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', base, 'HEAD'], cwd));
+  return findSecrets(git(['-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--text', base, 'HEAD'], cwd));
 }
 
 function main() {
