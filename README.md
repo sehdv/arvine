@@ -233,7 +233,10 @@ Non-goals: an embedded browser, multiplayer or remote collaboration, and saving 
 ## Development
 
 ```bash
-node scripts/check-all.mjs     # Push gate: scans the commits being pushed for leaked secrets and lints each changed file (rustfmt --check, node --check, JSON parse); everything else runs in CI
+node scripts/gate-secrets.mjs  # Push gate: no leaked secret in the commits being pushed
+node scripts/gate-files.mjs    # Push gate: each changed file lints clean (rustfmt --check, node --check, JSON parse)
+node scripts/lint-commit-tests.mjs --range main..HEAD  # Push gate: code commits carry tests
+# .githooks/pre-push runs one file per gate from .githooks/pre-push.d; everything else runs in CI
 ```
 
 ## License

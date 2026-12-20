@@ -28,32 +28,24 @@ jobs:
         with:
           node-version: '22.19.0'
 
-      - name: Lint commit messages
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node scripts/lint-commits.mjs --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
-          else
-            node scripts/lint-commits.mjs --range "HEAD~1..HEAD"
-          fi
+      - name: Gate - commit messages
+        run: node scripts/lint-commits.mjs --range "${{ github.event.pull_request.base.sha || 'HEAD~1' }}..${{ github.event.pull_request.head.sha || 'HEAD' }}"
         shell: bash
-
-      - name: Enforce per-commit test coverage
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node scripts/lint-commit-tests.mjs --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
-          else
-            node scripts/lint-commit-tests.mjs --range "HEAD~1..HEAD"
-          fi
+      - name: Gate - tests accompany code
+        run: node scripts/lint-commit-tests.mjs --range "${{ github.event.pull_request.base.sha || 'HEAD~1' }}..${{ github.event.pull_request.head.sha || 'HEAD' }}"
+        shell: bash
+      - name: Gate - secrets
+        run: node scripts/gate-secrets.mjs --range "${{ github.event.pull_request.base.sha || 'HEAD~1' }}..${{ github.event.pull_request.head.sha || 'HEAD' }}"
+        shell: bash
+      - name: Gate - changed files lint clean
+        run: node scripts/gate-files.mjs --range "${{ github.event.pull_request.base.sha || 'HEAD~1' }}..${{ github.event.pull_request.head.sha || 'HEAD' }}"
         shell: bash
 
       - name: Run code quality & secret hygiene lints
         run: node scripts/lint-quality.mjs
 
-      - name: Run linter unit tests
-        run: node --test scripts/test/lints.test.mjs
-
-      - name: Run ui kit tests
-        run: node --test scripts/test/ui-kit.test.mjs
+      - name: Gate tests
+        run: node --test "scripts/test/*.test.mjs"
 
       - name: Rust toolchain (when Cargo.toml exists)
         if: hashFiles('Cargo.toml') != ''
