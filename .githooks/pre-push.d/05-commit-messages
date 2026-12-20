@@ -1,0 +1,2 @@
+#!/bin/sh
+node scripts/lint-commits.mjs --range "$(git merge-base origin/main HEAD 2>/dev/null || echo HEAD~1)..HEAD"
