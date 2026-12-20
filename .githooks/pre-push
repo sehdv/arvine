@@ -1,3 +1,7 @@
 #!/bin/sh
-set -e
-node scripts/check-all.mjs
+# No logic here: runs every gate in pre-push.d (one file per gate) and reports all failures, not just the first.
+fail=0
+for h in "$(dirname "$0")"/pre-push.d/*; do
+  [ -f "$h" ] && { sh "$h" "$@" || fail=1; }
+done
+exit $fail
