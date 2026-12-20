@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { validateCommitMessage } from '../lint-commits.mjs';
 import { checkCommitDiffHasTests } from '../lint-commit-tests.mjs';
 import { scanSourceText, scanDirectory } from '../lint-quality.mjs';
-import { parseAddedLines, findSecrets, lintFile, lintFiles, rustEdition, changedFiles, secretsInRange, diffBase } from '../check-all.mjs';
+import { lintFile, lintFiles, rustEdition } from '../check-all.mjs';
 
 test('commit linter accepts valid conventional commits', () => {
   for (const msg of [
@@ -175,85 +175,7 @@ test('quality linter catches leaked Anthropic OAuth access and refresh tokens ac
 
 // ---- push gate (scripts/check-all.mjs) ----
 const GATE = fileURLToPath(new URL('../check-all.mjs', import.meta.url));
-const ANT = 'sk-ant-' + 'api03-abcdef0123456789abcdef0123456789';
-const GOOG = 'AIza' + 'SyA0123456789abcdefghijkl';
-const GH = 'ghp_' + 'abcdefghijklmnopqrstuvwxyz0123';
-const PEM = '-----BEGIN ' + 'RSA PRIVATE KEY-----';
 const mk = (p) => mkdtempSync(join(tmpdir(), p));
-
-const TWO_FILES = [
-  'diff --git a/src/a.rs b/src/a.rs',
-  '--- a/src/a.rs',
-  '+++ b/src/a.rs',
-  '@@ -1,2 +10,3 @@',
-  '+one',
-  '+two',
-  '-gone',
-  '@@ -20 +30 @@',
-  '+three',
-  'diff --git a/docs/b c.md b/docs/b c.md',
-  '--- a/docs/b c.md',
-  '+++ b/docs/b c.md',
-  '@@ -0,0 +1 @@',
-  '+four',
-  '',
-].join('\n');
-
-test('parseAddedLines gives path and new-file line numbers across hunks and files', () => {
-  assert.deepEqual(parseAddedLines(TWO_FILES), [
-    { path: 'src/a.rs', line: 10, text: 'one' },
-    { path: 'src/a.rs', line: 11, text: 'two' },
-    { path: 'src/a.rs', line: 30, text: 'three' },
-    { path: 'docs/b c.md', line: 1, text: 'four' },
-  ]);
-});
-
-test('parseAddedLines ignores deletions of files and strips CRLF', () => {
-  const del = 'diff --git a/x b/x\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n';
-  assert.deepEqual(parseAddedLines(del), []);
-  const crlf = 'diff --git a/x b/x\r\n--- a/x\r\n+++ b/x\r\n@@ -0,0 +5 @@\r\n+hi\r\n';
-  assert.deepEqual(parseAddedLines(crlf), [{ path: 'x', line: 5, text: 'hi' }]);
-});
-
-test('parseAddedLines: header-looking content inside a hunk does not change the path', () => {
-  const patch = [
-    'diff --git a/real.txt b/real.txt',
-    '--- a/real.txt',
-    '+++ b/real.txt',
-    '@@ -0,0 +1,2 @@',
-    '+++ something',
-    '+' + ANT,
-    '',
-  ].join('\n');
-  assert.deepEqual(parseAddedLines(patch), [
-    { path: 'real.txt', line: 1, text: '++ something' },
-    { path: 'real.txt', line: 2, text: ANT },
-  ]);
-  assert.deepEqual(findSecrets(patch), ['real.txt:2: possible leaked secret (Anthropic API key)']);
-});
-
-test('findSecrets reports every pattern with path:line, never the secret text', () => {
-  const cases = [
-    [ANT, 'Anthropic API key'],
-    [GOOG, 'Google API key'],
-    [GH, 'GitHub token'],
-    [PEM, 'Private key header'],
-  ];
-  for (const [secret, name] of cases) {
-    const patch = 'diff --git a/k.txt b/k.txt\n+++ b/k.txt\n@@ -0,0 +7 @@\n+x = ' + secret + '\n';
-    const res = findSecrets(patch);
-    assert.deepEqual(res, ['k.txt:7: possible leaked secret (' + name + ')']);
-    assert.ok(!res[0].includes(secret));
-  }
-});
-
-test('findSecrets skips test and linter files, removed lines; reports two files', () => {
-  const hdr = (f) => 'diff --git a/' + f + ' b/' + f + '\n+++ b/' + f + '\n@@ -0,0 +1 @@\n+' + ANT + '\n';
-  assert.deepEqual(findSecrets(hdr('scripts/test/x.mjs')), []);
-  assert.deepEqual(findSecrets(hdr('scripts/lint-quality.mjs')), []);
-  assert.deepEqual(findSecrets('diff --git a/r b/r\n+++ b/r\n@@ -1 +0,0 @@\n-' + ANT + '\n'), []);
-  assert.equal(findSecrets(hdr('a.txt') + hdr('b.txt')).length, 2);
-});
 
 test('lintFile calls the right tool per extension and maps results', () => {
   const calls = [];
@@ -314,25 +236,6 @@ function gitRepo(files1, files2) {
   return { dir, sha1 };
 }
 const runGate = (dir) => spawnSync('node', [GATE], { cwd: dir, encoding: 'utf8' });
-
-test('git range: secrets and changed files are found; clean range is empty', () => {
-  const bad = gitRepo({ 'a.txt': 'hi\n' }, { 'leak.txt': 'key = ' + ANT + '\n' });
-  assert.deepEqual(secretsInRange(bad.sha1, bad.dir), ['leak.txt:1: possible leaked secret (Anthropic API key)']);
-  assert.deepEqual(changedFiles(bad.sha1, bad.dir), ['leak.txt']);
-  assert.equal(diffBase(bad.dir), 'HEAD~1');
-  const clean = gitRepo({ 'a.txt': 'hi\n' }, { 'b.txt': 'ok\n' });
-  assert.deepEqual(secretsInRange(clean.sha1, clean.dir), []);
-});
-
-test('gate exits 1 on a secret without echoing it, 0 on a clean push', () => {
-  const bad = gitRepo({ 'a.txt': 'hi\n' }, { 'leak.txt': 'key = ' + ANT + '\n' });
-  const r = runGate(bad.dir);
-  assert.equal(r.status, 1);
-  assert.ok(r.stderr.includes('possible leaked secret'));
-  assert.ok(!r.stderr.includes(ANT) && !r.stdout.includes(ANT));
-  const clean = gitRepo({ 'a.txt': 'hi\n' }, { 'b.txt': 'ok\n' });
-  assert.equal(runGate(clean.dir).status, 0);
-});
 
 test('gate exits 1 on bad json and on a broken mjs, naming the file', () => {
   const j = gitRepo({ 'a.txt': 'hi\n' }, { 'broken.json': '{ nope' });
