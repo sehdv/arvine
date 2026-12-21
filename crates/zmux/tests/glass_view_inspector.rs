@@ -259,6 +259,10 @@ fn revamped_drawers_and_settings_menus_wire_all_controls() {
         !ov.contains("ov-nav-view"),
         "View Settings should not live inside the Overview panel"
     );
+    assert!(
+        !ov.contains("OverviewMode::Shown"),
+        "Overview panel must stay hover-hidden or off without an always-on Shown mode"
+    );
 
     let mod_src = read("src/gui/mod.rs");
     assert!(

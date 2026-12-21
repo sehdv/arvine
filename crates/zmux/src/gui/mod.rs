@@ -917,9 +917,6 @@ impl ZmuxView {
             if overview::overview_visible(self.overview_mode, self.overview_hover) {
                 self.overview_hover = false;
                 self.overview_page = overview::OverviewPage::Home;
-                if self.overview_mode == overview::OverviewMode::Shown {
-                    self.overview_mode = overview::OverviewMode::Hidden;
-                }
                 cx.notify();
                 return;
             }

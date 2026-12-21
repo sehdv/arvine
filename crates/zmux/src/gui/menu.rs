@@ -139,21 +139,23 @@ impl ZmuxView {
     }
 
     fn menu_item_live(&self, item: MenuItem) -> bool {
-        let ov_shown = if self.zen_mode {
-            self.overview_mode != OverviewMode::Off
-        } else {
-            self.overview_mode == OverviewMode::Shown
-        };
+        let ov_enabled = self.overview_mode == OverviewMode::Hidden;
         match item {
             MenuItem::Sync => self.sync_input,
             MenuItem::Zoom => self.zoomed_pane.is_some(),
             MenuItem::Frosted => self.theme.frosted,
-            MenuItem::Overview => ov_shown,
+            MenuItem::Overview => ov_enabled,
             MenuItem::ViewSettings => self.show_view_settings,
             MenuItem::Zen => self.zen_mode,
-            MenuItem::Barn => ov_shown && self.overview_page == OverviewPage::Barn,
-            MenuItem::Whiteboard => ov_shown && self.overview_page == OverviewPage::Whiteboard,
-            MenuItem::Diff => ov_shown && self.overview_page == OverviewPage::Diff,
+            MenuItem::Barn => {
+                ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Barn
+            }
+            MenuItem::Whiteboard => {
+                ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Whiteboard
+            }
+            MenuItem::Diff => {
+                ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Diff
+            }
             _ => false,
         }
     }
@@ -402,11 +404,7 @@ impl ZmuxView {
                             .child(
                                 icon(
                                     "◫",
-                                    if self.zen_mode {
-                                        self.overview_mode == OverviewMode::Hidden
-                                    } else {
-                                        self.overview_mode == OverviewMode::Shown
-                                    },
+                                    self.overview_mode == OverviewMode::Hidden,
                                     "tb-overview",
                                     "Toggle Overview Panel",
                                     None,

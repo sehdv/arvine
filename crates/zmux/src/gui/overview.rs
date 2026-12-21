@@ -16,7 +16,6 @@ use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OverviewMode {
-    Shown,
     #[default]
     Hidden,
     Off,
@@ -53,27 +52,16 @@ pub fn overview_panel_width(page: OverviewPage) -> f32 {
 
 /// True when the floating Overview card should currently be painted.
 pub fn overview_visible(mode: OverviewMode, hovered: bool) -> bool {
-    match mode {
-        OverviewMode::Shown => true,
-        OverviewMode::Hidden => hovered,
-        OverviewMode::Off => false,
-    }
+    matches!(mode, OverviewMode::Hidden) && hovered
 }
 
-/// Toggle behavior for the menubar/app-menu Overview toggle in normal vs Zen mode.
-/// Outside Zen: alternates between `Shown` and `Hidden` (and restores `Shown` from `Off`).
-/// Inside Zen: toggles between `Off` and `Hidden` only (never pins `Shown`).
-pub fn toggle_overview_mode(mode: OverviewMode, zen_mode: bool) -> OverviewMode {
-    if zen_mode {
-        match mode {
-            OverviewMode::Off => OverviewMode::Hidden,
-            OverviewMode::Hidden | OverviewMode::Shown => OverviewMode::Off,
-        }
-    } else {
-        match mode {
-            OverviewMode::Shown => OverviewMode::Hidden,
-            OverviewMode::Hidden | OverviewMode::Off => OverviewMode::Shown,
-        }
+/// Toggle behavior for the menubar/app-menu Overview toggle:
+/// alternates between hover-reveal `Hidden` and `Off` so the floating panel
+/// never stays pinned over pane text.
+pub fn toggle_overview_mode(mode: OverviewMode, _zen_mode: bool) -> OverviewMode {
+    match mode {
+        OverviewMode::Off => OverviewMode::Hidden,
+        OverviewMode::Hidden => OverviewMode::Off,
     }
 }
 
@@ -192,25 +180,15 @@ fn see_all_link(
 
 impl ZmuxView {
     pub(super) fn open_overview_page(&mut self, target: OverviewPage, cx: &mut Context<Self>) {
-        if self.zen_mode {
-            if self.overview_mode == OverviewMode::Hidden
-                && self.overview_hover
-                && self.overview_page == target
-            {
-                self.overview_hover = false;
-                self.overview_page = OverviewPage::Home;
-            } else {
-                self.overview_mode = OverviewMode::Hidden;
-                self.overview_hover = true;
-                self.overview_page = target;
-            }
-        } else if self.overview_mode == OverviewMode::Shown && self.overview_page == target {
-            self.overview_mode = OverviewMode::Hidden;
+        if self.overview_mode == OverviewMode::Hidden
+            && self.overview_hover
+            && self.overview_page == target
+        {
             self.overview_hover = false;
             self.overview_page = OverviewPage::Home;
         } else {
-            self.overview_mode = OverviewMode::Shown;
-            self.overview_hover = false;
+            self.overview_mode = OverviewMode::Hidden;
+            self.overview_hover = true;
             self.overview_page = target;
         }
         cx.notify();
@@ -798,9 +776,6 @@ impl ZmuxView {
                                 cx.listener(|this, _, _, cx| {
                                     this.overview_hover = false;
                                     this.overview_page = OverviewPage::Home;
-                                    if this.overview_mode == OverviewMode::Shown {
-                                        this.overview_mode = OverviewMode::Hidden;
-                                    }
                                     cx.notify();
                                 }),
                             )
@@ -817,23 +792,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overview_mode_transitions_handle_shown_hidden_and_zen_off() {
+    fn overview_mode_transitions_keep_hidden_and_zen_off_only() {
         assert!(!overview_visible(OverviewMode::Off, true));
         assert!(!overview_visible(OverviewMode::Hidden, false));
         assert!(overview_visible(OverviewMode::Hidden, true));
-        assert!(overview_visible(OverviewMode::Shown, false));
 
         assert_eq!(
             toggle_overview_mode(OverviewMode::Hidden, false),
-            OverviewMode::Shown
-        );
-        assert_eq!(
-            toggle_overview_mode(OverviewMode::Shown, false),
-            OverviewMode::Hidden
+            OverviewMode::Off
         );
         assert_eq!(
             toggle_overview_mode(OverviewMode::Off, false),
-            OverviewMode::Shown
+            OverviewMode::Hidden
         );
 
         assert_eq!(mode_on_zen_change(true), OverviewMode::Off);
