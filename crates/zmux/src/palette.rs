@@ -91,7 +91,7 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             title: "Toggle Zen Focus Mode".into(),
-            subtitle: "Hide sidebar, drawers, and status bar for full-bleed glass".into(),
+            subtitle: "Hide sidebar and drawers for full-bleed glass".into(),
             shortcut: Some("Ctrl+Shift+Z"),
             action: PaletteAction::ToggleZen,
         },

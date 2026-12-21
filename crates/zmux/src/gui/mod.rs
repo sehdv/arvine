@@ -12,6 +12,7 @@ mod panels;
 mod rename;
 mod resize;
 mod tooltips;
+mod view_settings;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -42,14 +43,18 @@ use crate::palette::{
     build_palette_entries, filter_palette, PaletteAction, MAX_VISIBLE_PALETTE_ITEMS,
 };
 use crate::refresh::git_refresh_due;
-use crate::shortcuts::{is_leader, leader_action, leader_hint, leader_live};
+use crate::shortcuts::{is_leader, leader_action, leader_live};
 use crate::terminal_input::{insert_cursor_marker, map_keystroke, AppShortcut, InputAction};
 use crate::theme::{load_ui_prefs, save_ui_prefs, Radius, Space, Theme, UiPrefs};
 
 /// Menubar height in px; matches gui/menu.rs.
 const MENUBAR_PX: f32 = 36.0;
-/// Status bar height in px.
-const STATUS_BAR_PX: f32 = 24.0;
+/// Bottom status bar height in px (tall enough for the full layered-glass View logo without squishing).
+pub(super) const STATUS_BAR_PX: f32 = 32.0;
+/// Compact monogram rail width (px); must match gui/panels.rs.
+const SIDEBAR_COMPACT_W_PX: f32 = 48.0;
+/// Expanded workspace sidebar width (px); must match gui/panels.rs.
+const SIDEBAR_W_PX: f32 = 236.0;
 pub(super) struct ZmuxView {
     home: PathBuf,
     pub(super) manager: Arc<Mutex<WorkspaceManager>>,
@@ -62,6 +67,9 @@ pub(super) struct ZmuxView {
     pub(super) show_palette: bool,
     pub(super) show_menu: bool,
     pub(super) show_sidebar: bool,
+    sidebar_hover: bool,
+    pub(super) show_view_settings: bool,
+    pub(super) dragging_opacity: bool,
     pub(super) sync_input: bool,
     pub(super) zen_mode: bool,
     pub(super) leader_armed: Option<Instant>,
@@ -93,7 +101,7 @@ pub(super) struct ZmuxView {
 }
 
 impl ZmuxView {
-    fn new(home: PathBuf, frosted: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(home: PathBuf, prefs: UiPrefs, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -150,7 +158,7 @@ impl ZmuxView {
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let theme = Theme::from_frosted(frosted);
+        let theme = Theme::from_prefs(prefs);
         window.set_background_appearance(theme.window_background());
 
         // Sleep until a PTY or the mux signals; the 16ms pause coalesces bursts to <= 60 redraws/s.
@@ -201,7 +209,10 @@ impl ZmuxView {
             show_diff: false,
             show_palette: false,
             show_menu: false,
-            show_sidebar: true,
+            show_sidebar: false,
+            sidebar_hover: false,
+            show_view_settings: false,
+            dragging_opacity: false,
             sync_input: false,
             zen_mode: false,
             leader_armed: None,
@@ -469,14 +480,9 @@ impl ZmuxView {
     }
 
     pub(super) fn toggle_frosted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme = Theme::from_frosted(!self.theme.frosted);
+        self.theme.frosted = !self.theme.frosted;
         window.set_background_appearance(self.theme.window_background());
-        let _ = save_ui_prefs(
-            &self.home,
-            &UiPrefs {
-                frosted: self.theme.frosted,
-            },
-        );
+        let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
         cx.notify();
     }
 
@@ -877,6 +883,20 @@ impl ZmuxView {
             return;
         }
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.show_menu {
+                self.show_menu = false;
+                cx.notify();
+                return;
+            }
+            if self.show_view_settings {
+                self.show_view_settings = false;
+                if self.dragging_opacity {
+                    self.dragging_opacity = false;
+                    let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
+                }
+                cx.notify();
+                return;
+            }
             let drawers = !self.zen_mode;
             let layer = escape_layer(
                 self.show_menu,
@@ -982,7 +1002,11 @@ impl ZmuxView {
         let vp = window.viewport_size();
         let mut canvas_w = f32::from(vp.width);
         if !self.zen_mode {
-            canvas_w -= 248.0;
+            canvas_w -= if self.show_sidebar || self.sidebar_hover {
+                SIDEBAR_W_PX
+            } else {
+                SIDEBAR_COMPACT_W_PX
+            };
             if self.show_barn {
                 canvas_w -= 340.0;
             }
@@ -1258,7 +1282,11 @@ impl Render for ZmuxView {
         }
 
         let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
-        let sidebar = self.render_sidebar(&workspaces, active_ws_id, cx);
+        let sidebar = if self.show_sidebar || self.sidebar_hover {
+            self.render_sidebar(&workspaces, active_ws_id, cx)
+        } else {
+            self.render_compact_sidebar(&workspaces, active_ws_id, cx)
+        };
 
         let canvas = match &active_ws {
             Some(ws) => {
@@ -1314,7 +1342,7 @@ impl Render for ZmuxView {
         let status_left = status_parts.join(" · ");
 
         let mut body = div().flex_1().min_h(px(0.)).w_full().flex().flex_row();
-        if !self.zen_mode && self.show_sidebar {
+        if !self.zen_mode {
             body = body.child(sidebar);
         }
         body = body.child(
@@ -1334,26 +1362,6 @@ impl Render for ZmuxView {
                         .overflow_y_hidden()
                         .flex()
                         .child(canvas),
-                )
-                .child(
-                    div()
-                        .h(px(STATUS_BAR_PX))
-                        .px(Space::md())
-                        .bg(t.bg_header())
-                        .border_t_1()
-                        .border_color(t.border())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(t.text_muted())
-                        .child(status_left)
-                        .child(if leader_live(self.leader_armed, Instant::now()) {
-                            leader_hint()
-                        } else {
-                            crate::shortcuts::status_hint()
-                        }),
                 ),
         );
 
@@ -1364,21 +1372,68 @@ impl Render for ZmuxView {
             body = body.child(self.render_diff_drawer(active_ws.as_ref(), cx));
         }
 
+        let status_bar = self.render_status_bar(status_left, cx);
+
         let mut root = div()
             .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_move(cx.listener(|this, ev, _, cx| this.drag_divider(ev, cx)))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
+                let overlay_open = this.show_view_settings
+                    || this.show_menu
+                    || this.show_palette
+                    || this.dragging_opacity;
+                if !this.zen_mode && !this.show_sidebar && !overlay_open {
+                    let x = f32::from(ev.position.x);
+                    let y = f32::from(ev.position.y);
+                    let bottom_edge = f32::from(window.viewport_size().height) - STATUS_BAR_PX;
+                    let in_band = y >= MENUBAR_PX && y <= bottom_edge;
+                    let next_hover = if this.sidebar_hover {
+                        in_band && (0.0..=SIDEBAR_W_PX).contains(&x)
+                    } else {
+                        in_band && (0.0..=SIDEBAR_COMPACT_W_PX).contains(&x)
+                    };
+                    if next_hover != this.sidebar_hover {
+                        this.sidebar_hover = next_hover;
+                        cx.notify();
+                    }
+                } else if this.sidebar_hover {
+                    this.sidebar_hover = false;
+                    cx.notify();
+                }
+                this.drag_divider(ev, cx);
+            }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.end_divider_drag()),
+                cx.listener(|this, _, _, _| {
+                    if this.dragging_opacity {
+                        this.dragging_opacity = false;
+                        let _ = save_ui_prefs(&this.home, &this.theme.to_prefs());
+                    }
+                    this.end_divider_drag();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    if this.dragging_opacity {
+                        this.dragging_opacity = false;
+                        let _ = save_ui_prefs(&this.home, &this.theme.to_prefs());
+                    }
+                    this.end_divider_drag();
+                }),
             )
             .size_full()
             .bg(t.bg_base())
             .flex()
             .flex_col()
             .child(menubar)
-            .child(body);
+            .child(body)
+            .child(status_bar);
+
+        if self.show_view_settings {
+            root = root.child(self.render_view_settings_popover(cx));
+        }
 
         if self.show_palette {
             root = root.child(self.render_palette_overlay(&workspaces, cx));
@@ -1399,11 +1454,10 @@ impl Render for ZmuxView {
 
 pub fn launch_gui(home: PathBuf) -> Result<(), String> {
     let prefs = load_ui_prefs(&home);
-    let initial_bg = Theme::from_frosted(prefs.frosted).window_background();
+    let initial_bg = Theme::from_prefs(prefs).window_background();
     Application::with_platform(gpui_platform::current_platform(false)).run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1400.), px(880.)), cx);
         let h = home.clone();
-        let frosted = prefs.frosted;
         cx.spawn(async move |cx| {
             let _ = cx
                 .open_window(
@@ -1416,7 +1470,7 @@ pub fn launch_gui(home: PathBuf) -> Result<(), String> {
                         }),
                         ..Default::default()
                     },
-                    move |window, cx| cx.new(|cx| ZmuxView::new(h, frosted, window, cx)),
+                    move |window, cx| cx.new(|cx| ZmuxView::new(h, prefs, window, cx)),
                 )
                 .await;
         })
