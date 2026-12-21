@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::barn::{BarnEntry, MAX_BARN_ENTRIES, MAX_BARN_KEY_BYTES, MAX_BARN_VALUE_BYTES};
-use crate::git::GitSummary;
+use crate::git::{GitSummary, PullRequestInfo, WorktreeInfo};
 use crate::mailbox::{
     cap_utf8, flatten_line, MailMessage, MailRecipient, MessageId, MAX_BODY_BYTES,
     MAX_MESSAGES_PER_WORKSPACE,
@@ -269,6 +269,10 @@ pub struct Workspace {
     pub panes: BTreeMap<PaneId, PaneState>,
     pub git: Option<GitSummary>,
     #[serde(default)]
+    pub worktrees: Vec<WorktreeInfo>,
+    #[serde(default)]
+    pub prs: Vec<PullRequestInfo>,
+    #[serde(default)]
     pub mailbox: VecDeque<MailMessage>,
     #[serde(default)]
     pub barn: BTreeMap<String, BarnEntry>,
@@ -339,6 +343,32 @@ impl WorkspaceManager {
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
             if ws.git.as_ref() != Some(&git) {
                 ws.git = Some(git);
+                self.bump();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_workspace_worktrees(
+        &mut self,
+        ws_id: WorkspaceId,
+        worktrees: Vec<WorktreeInfo>,
+    ) -> bool {
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            if ws.worktrees != worktrees {
+                ws.worktrees = worktrees;
+                self.bump();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_workspace_prs(&mut self, ws_id: WorkspaceId, prs: Vec<PullRequestInfo>) -> bool {
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            if ws.prs != prs {
+                ws.prs = prs;
                 self.bump();
                 return true;
             }
@@ -420,6 +450,8 @@ impl WorkspaceManager {
             layout: SplitNode::Leaf(pane_id),
             panes,
             git: None,
+            worktrees: Vec::new(),
+            prs: Vec::new(),
             mailbox: VecDeque::new(),
             barn: BTreeMap::new(),
             whiteboard: Whiteboard::default(),
@@ -664,6 +696,8 @@ impl WorkspaceManager {
                     layout: SplitNode::Leaf(pane),
                     panes: BTreeMap::from([(pane, state)]),
                     git: None,
+            worktrees: Vec::new(),
+            prs: Vec::new(),
                     mailbox: VecDeque::new(),
                     barn: BTreeMap::new(),
                     whiteboard: Whiteboard::default(),
