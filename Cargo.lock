@@ -1480,7 +1480,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -1544,7 +1544,7 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -1555,7 +1555,7 @@ dependencies = [
 [[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1565,7 +1565,7 @@ dependencies = [
 [[package]]
 name = "gpui_http_client"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1581,7 +1581,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -1596,7 +1596,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "anyhow",
  "async-task",
@@ -1628,7 +1628,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_ios"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -1650,7 +1650,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -1675,7 +1675,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -1715,7 +1715,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_web"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1745,7 +1745,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -1776,7 +1776,7 @@ dependencies = [
 [[package]]
 name = "gpui_refineable"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "gpui_derive_refineable",
 ]
@@ -1784,7 +1784,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "anyhow",
  "etagere",
@@ -1799,7 +1799,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_metal"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -1821,7 +1821,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1847,7 +1847,7 @@ dependencies = [
 [[package]]
 name = "gpui_scheduler"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "async-task",
  "backtrace",
@@ -1862,7 +1862,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "schemars",
  "serde",
@@ -1872,7 +1872,7 @@ dependencies = [
 [[package]]
 name = "gpui_sum_tree"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "heapless",
  "rayon",
@@ -1881,7 +1881,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.3.0"
-source = "git+https://github.com/sehdv/vi-gpui?rev=cc6edf1d#cc6edf1dfa397567ddbfd3547bed2ca625c0747b"
+source = "git+https://github.com/sehdv/vi-gpui?rev=5ff45778#5ff457780aa0d3d565054ec0c62b02f5d3228852"
 dependencies = [
  "anyhow",
  "log",
@@ -3749,17 +3749,6 @@ dependencies = [
 
 [[package]]
 name = "read-fonts"
-version = "0.41.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
-dependencies = [
- "bytemuck",
- "font-types 0.12.7",
- "once_cell",
-]
-
-[[package]]
-name = "read-fonts"
 version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
@@ -4156,16 +4145,6 @@ dependencies = [
 
 [[package]]
 name = "skrifa"
-version = "0.44.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
-dependencies = [
- "bytemuck",
- "read-fonts 0.41.0",
-]
-
-[[package]]
-name = "skrifa"
 version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
@@ -4308,7 +4287,7 @@ version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6f621388fa1ef631c2d6e6349da3c850ef3a06df6b8c883b4ae7073046cde8e"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.50.0",
  "yazi",
  "zeno",
 ]
@@ -4808,7 +4787,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vitrum"
 version = "0.1.0"
-source = "git+https://github.com/sehdv/vitrum?rev=922edeb#922edeb43530af9cf8a02a1564a7838658b3a1c6"
+source = "git+https://github.com/sehdv/vitrum?rev=059de56#059de56eb11f9a188630d0924c52c020c9310bc6"
 dependencies = [
  "log",
  "windows",

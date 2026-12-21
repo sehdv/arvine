@@ -26,22 +26,22 @@ vt100 = "0.18"
 
 # Patch GPUI crates to sehdv/vi-gpui (glassy branch)
 [patch.crates-io]
-gpui = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui-macros = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_scheduler = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_shared_string = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_util = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_http_client = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_refineable = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_derive_refineable = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_sum_tree = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_platform = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_platform_linux = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_renderer_wgpu = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_platform_web = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_platform_ios = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_platform_apple = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_platform_macos = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_renderer_metal = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_platform_windows = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
-gpui_renderer_d3d11 = { git = "https://github.com/sehdv/vi-gpui", rev = "cc6edf1d" }
+gpui = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui-macros = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_scheduler = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_shared_string = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_util = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_http_client = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_refineable = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_derive_refineable = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_sum_tree = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_platform = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_platform_linux = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_renderer_wgpu = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_platform_web = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_platform_ios = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_platform_apple = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_platform_macos = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_renderer_metal = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_platform_windows = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
+gpui_renderer_d3d11 = { git = "https://github.com/sehdv/vi-gpui", rev = "5ff45778" }
