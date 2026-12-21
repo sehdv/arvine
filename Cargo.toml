@@ -23,3 +23,25 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 vt100 = "0.18"
+
+# Patch GPUI crates to sehdv/hyperglass-gpui (glassy branch, rebased on main)
+[patch.crates-io]
+gpui = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui-macros = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_scheduler = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_shared_string = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_util = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_http_client = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_refineable = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_derive_refineable = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_sum_tree = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_platform = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_platform_linux = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_renderer_wgpu = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_platform_web = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_platform_ios = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_platform_apple = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_platform_macos = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_renderer_metal = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_platform_windows = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
+gpui_renderer_d3d11 = { git = "https://github.com/sehdv/hyperglass-gpui", rev = "51d4852b" }
