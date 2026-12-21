@@ -204,3 +204,50 @@ fn expanded_sidebar_scroll_container_has_min_h_zero() {
          (matching `compact-sidebar-scroll`) so it can shrink and scroll when many workspaces exist"
     );
 }
+
+#[test]
+fn revamped_drawers_and_settings_menus_wire_all_controls() {
+    let vs = read("src/gui/view_settings.rs");
+    for id in [
+        "vs-frosted-liquid",
+        "vs-liquid",
+        "vs-solid",
+        "vs-opacity-preset",
+        "vs-sidebar-pin",
+        "vs-zen-toggle",
+        "vs-drawer-barn",
+        "vs-drawer-board",
+        "vs-drawer-diff",
+    ] {
+        assert!(
+            vs.contains(id),
+            "view_settings.rs missing control id `{id}`"
+        );
+    }
+
+    let menu = read("src/gui/menu.rs");
+    for token in [
+        "app-menu-dropdown",
+        "MenuItem::Whiteboard",
+        "MenuItem::ViewSettings",
+        "tb-whiteboard",
+    ] {
+        assert!(menu.contains(token), "menu.rs missing `{token}`");
+    }
+
+    let mod_src = read("src/gui/mod.rs");
+    for width_const in [
+        "BARN_DRAWER_W_PX",
+        "WHITEBOARD_DRAWER_W_PX",
+        "DIFF_DRAWER_W_PX",
+    ] {
+        assert!(
+            mod_src.contains(width_const),
+            "mod.rs should account for {width_const} in PTY layout sizing"
+        );
+    }
+    assert!(
+        mod_src.contains("render_whiteboard_drawer"),
+        "mod.rs must render whiteboard drawer when show_whiteboard is enabled"
+    );
+}

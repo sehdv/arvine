@@ -1,4 +1,4 @@
-use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
+use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window, WindowControlArea};
 use zmux_mux::workspace::{AgentKind, SplitAxis, Workspace};
 
 use crate::gui::panels::render_zmux_mark;
@@ -7,7 +7,7 @@ use crate::gui::ZmuxView;
 use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
 use crate::shortcuts::{label as chord_label, tip as chord_tip};
 use crate::terminal_input::AppShortcut;
-use crate::theme::{warm_orange, Radius, Space};
+use crate::theme::{warm_orange, GlassStyle, Radius, Space};
 use crate::window_controls::{controls_for, Os, CONTROL_H, CONTROL_W};
 
 #[derive(Clone, Copy)]
@@ -19,8 +19,10 @@ enum MenuItem {
     Sync,
     Zoom,
     Frosted,
+    ViewSettings,
     Zen,
     Barn,
+    Whiteboard,
     Diff,
     Quit,
 }
@@ -29,71 +31,82 @@ enum MenuItem {
 /// ribbon is drawn at 10 px centred in the same 16 px slot.
 const MARK_PX: f32 = 10.0;
 
-type Row = (MenuItem, &'static str, Option<AppShortcut>);
+type Row = (MenuItem, &'static str, &'static str, Option<AppShortcut>);
 
 const SECTIONS: [(&str, &[Row]); 4] = [
     (
-        "Workspace",
+        "WORKSPACE",
         &[
             (
                 MenuItem::NewWorkspace,
+                "+",
                 "New Workspace",
                 Some(AppShortcut::NewWorkspace),
             ),
-            (MenuItem::NewWorktree, "New Git Worktree", None),
+            (MenuItem::NewWorktree, "⎇", "New Git Worktree", None),
         ],
     ),
     (
-        "Panes",
+        "PANES",
         &[
             (
                 MenuItem::SplitRight,
+                "◧",
                 "Split Right",
                 Some(AppShortcut::SplitRight),
             ),
             (
                 MenuItem::SplitDown,
+                "⬓",
                 "Split Down",
                 Some(AppShortcut::SplitDown),
             ),
             (
                 MenuItem::Sync,
+                "⇄",
                 "Broadcast Sync Input",
                 Some(AppShortcut::ToggleSync),
             ),
             (
                 MenuItem::Zoom,
+                "⤢",
                 "Zoom Active Pane",
                 Some(AppShortcut::ToggleZoom),
             ),
         ],
     ),
     (
-        "View",
+        "VIEW",
         &[
             (
                 MenuItem::Frosted,
+                "◈",
                 "Frosted Glass",
                 Some(AppShortcut::ToggleFrost),
             ),
+            (MenuItem::ViewSettings, "⚙", "View Settings", None),
             (
                 MenuItem::Zen,
+                "▣",
                 "Zen Focus Mode",
                 Some(AppShortcut::ToggleZen),
             ),
             (
                 MenuItem::Barn,
+                "▦",
                 "Workspace Barn",
                 Some(AppShortcut::ToggleBarn),
             ),
+            (MenuItem::Whiteboard, "◫", "Whiteboard", None),
             (
                 MenuItem::Diff,
+                "±",
                 "Git Diff Inspector",
                 Some(AppShortcut::ToggleDiff),
             ),
         ],
     ),
-    ("App", &[(MenuItem::Quit, "Quit zmux", None)]),
+    ("APP", &[(MenuItem::Quit, "✕", "Quit zmux", None)]),
 ];
 
 impl ZmuxView {
@@ -106,8 +119,10 @@ impl ZmuxView {
             MenuItem::Sync => self.sync_input = !self.sync_input,
             MenuItem::Zoom => self.toggle_zoom(cx),
             MenuItem::Frosted => self.toggle_frosted(window, cx),
+            MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
             MenuItem::Zen => self.zen_mode = !self.zen_mode,
             MenuItem::Barn => self.show_barn = !self.show_barn,
+            MenuItem::Whiteboard => self.show_whiteboard = !self.show_whiteboard,
             MenuItem::Diff => self.show_diff = !self.show_diff,
             MenuItem::Quit => cx.quit(),
         }
@@ -120,7 +135,11 @@ impl ZmuxView {
             MenuItem::Sync => self.sync_input,
             MenuItem::Zoom => self.zoomed_pane.is_some(),
             MenuItem::Frosted => self.theme.frosted,
+            MenuItem::ViewSettings => self.show_view_settings,
             MenuItem::Zen => self.zen_mode,
+            MenuItem::Barn => self.show_barn,
+            MenuItem::Whiteboard => self.show_whiteboard,
+            MenuItem::Diff => self.show_diff,
             _ => false,
         }
     }
@@ -374,6 +393,21 @@ impl ZmuxView {
                     )
                     .child(
                         icon(
+                            "◫",
+                            self.show_whiteboard,
+                            "tb-whiteboard",
+                            "Whiteboard".to_string(),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_whiteboard = !this.show_whiteboard;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon(
                             "±",
                             self.show_diff,
                             "tb-diff",
@@ -459,33 +493,88 @@ impl ZmuxView {
 
     pub(super) fn render_menu_dropdown(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
+        let mode_badge = if !t.frosted {
+            "Solid".to_string()
+        } else {
+            match t.glass_style {
+                GlassStyle::FrostedLiquid => format!("Frosted {}%", t.opacity_pct),
+                GlassStyle::Liquid => format!("Liquid {}%", t.opacity_pct),
+            }
+        };
         let mut panel = div()
+            .id("app-menu-dropdown")
             .absolute()
-            .top(px(38.))
+            .top(px(40.))
             .left(Space::md())
-            .w(px(280.))
-            .py(Space::xs())
-            .rounded(Radius::md())
+            .w(px(296.))
+            .p(Space::sm())
+            .rounded(Radius::lg())
             .bg(t.bg_dropdown())
             .border_1()
             .border_color(t.border_focus())
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for (title, items) in SECTIONS {
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(Space::sm())
+                    .pb(Space::xs())
+                    .mb(px(2.))
+                    .border_b_1()
+                    .border_color(t.border())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(Space::sm())
+                            .child(render_zmux_mark(t.text_primary(), t.text_secondary(), 12.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.text_primary())
+                                    .child("zmux"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(Radius::pill())
+                            .bg(t.bg_card())
+                            .border_1()
+                            .border_color(t.border())
+                            .text_size(px(10.))
+                            .text_color(t.text_muted())
+                            .child(mode_badge),
+                    ),
+            );
+        for (sec_idx, (title, items)) in SECTIONS.into_iter().enumerate() {
+            if sec_idx > 0 {
+                panel = panel.child(div().h(px(1.)).my(px(4.)).bg(t.border()));
+            }
             panel = panel.child(
                 div()
-                    .px(Space::md())
-                    .pt(Space::xs())
+                    .px(Space::sm())
+                    .py(px(2.))
                     .text_size(px(10.))
                     .text_color(t.text_muted())
                     .child(title),
             );
-            for (item, label, keys) in items.iter().copied() {
+            for (item, glyph, label, keys) in items.iter().copied() {
+                let is_quit = matches!(item, MenuItem::Quit);
+                let live = self.menu_item_live(item);
                 panel = panel.child(
                     div()
-                        .px(Space::md())
-                        .py(px(4.))
+                        .px(Space::sm())
+                        .py(px(5.))
+                        .rounded(Radius::sm())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -493,7 +582,13 @@ impl ZmuxView {
                         .text_xs()
                         .text_color(t.text_primary())
                         .cursor_pointer()
-                        .hover(|s| s.bg(t.bg_card_active()))
+                        .hover(move |s| {
+                            if is_quit {
+                                s.bg(rgba(0xe06c7522)).text_color(t.diff_del())
+                            } else {
+                                s.bg(t.bg_card_active())
+                            }
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
@@ -507,22 +602,50 @@ impl ZmuxView {
                                 .flex_row()
                                 .items_center()
                                 .gap(Space::sm())
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(if live {
+                                            warm_orange(0xff)
+                                        } else {
+                                            t.text_muted()
+                                        })
+                                        .child(glyph),
+                                )
                                 .child(label)
-                                .when(self.menu_item_live(item), |el| {
+                                .when(live, |el| {
                                     el.child(
                                         div()
-                                            .w(px(6.))
-                                            .h(px(6.))
+                                            .px(px(5.))
+                                            .py(px(1.))
                                             .rounded(Radius::pill())
-                                            .bg(warm_orange(0xff)),
+                                            .bg(rgba(0xfb923c24))
+                                            .border_1()
+                                            .border_color(warm_orange(0x88))
+                                            .text_size(px(9.))
+                                            .text_color(warm_orange(0xff))
+                                            .child("ON"),
                                     )
                                 }),
                         )
-                        .child(
-                            div()
-                                .text_color(t.text_muted())
-                                .child(keys.and_then(chord_label).unwrap_or_default()),
-                        ),
+                        .when_some(keys.and_then(chord_label), |el, sc| {
+                            el.child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(Radius::sm())
+                                    .bg(t.bg_base())
+                                    .border_1()
+                                    .border_color(t.border())
+                                    .font_family("Consolas")
+                                    .text_size(px(10.))
+                                    .text_color(t.text_muted())
+                                    .child(sc),
+                            )
+                        }),
                 );
             }
         }

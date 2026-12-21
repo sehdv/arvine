@@ -6,7 +6,7 @@ use gpui::{div, prelude::*, px, Context, MouseButton};
 use zmux_mux::barn::BarnEntry;
 
 use crate::gui::ZmuxView;
-use crate::theme::{warm_orange, Radius, Space, Theme};
+use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
 
 pub const FEED_PREFIX: &str = "feed/";
 pub const MAX_SUMMARY_CHARS: usize = 120;
@@ -26,6 +26,15 @@ impl FeedOutcome {
             Self::Ok => "✓",
             Self::Failed => "✗",
             Self::Unknown => "·",
+        }
+    }
+
+    pub fn color(self, t: Theme) -> gpui::Rgba {
+        match self {
+            Self::Requested => warm_yellow(0xff),
+            Self::Ok => t.diff_add(),
+            Self::Failed => t.diff_del(),
+            Self::Unknown => t.text_muted(),
         }
     }
 
@@ -165,8 +174,13 @@ pub(super) fn render_feed_section(
         div()
             .id(("feed-chip", i))
             .px(Space::sm())
-            .py(px(2.))
+            .py(px(3.))
             .rounded(Radius::sm())
+            .bg(if c.selected {
+                t.bg_card_active()
+            } else {
+                t.bg_card()
+            })
             .border_1()
             .border_color(if c.selected {
                 t.border_focus()
@@ -189,36 +203,93 @@ pub(super) fn render_feed_section(
             .child(c.label)
     });
     let groups = group_by_pane(rows, filter).into_iter().map(|g| {
+        let count = g.rows.len();
         div()
+            .p(Space::sm())
+            .rounded(Radius::md())
+            .bg(t.bg_card())
+            .border_1()
+            .border_color(t.border())
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(Space::xs())
             .child(
                 div()
-                    .text_color(t.text_muted())
-                    .child(format!("pane {}", g.pane)),
+                    .pb(px(2.))
+                    .border_b_1()
+                    .border_color(t.border())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(t.text_primary())
+                            .child(format!("Pane {}", g.pane)),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(Radius::pill())
+                            .bg(t.bg_base())
+                            .border_1()
+                            .border_color(t.border())
+                            .text_size(px(10.))
+                            .text_color(t.text_muted())
+                            .child(format!("{count}")),
+                    ),
             )
             .children(g.rows.into_iter().map(|r| {
                 div()
                     .flex()
                     .flex_row()
+                    .items_start()
                     .gap(Space::xs())
                     .font_family("Consolas")
-                    .child(div().text_color(t.text_muted()).child(r.outcome.glyph()))
-                    .child(div().text_color(warm_orange(0xff)).child(r.tool))
-                    .child(div().text_color(t.text_muted()).child(r.summary))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(r.outcome.color(t))
+                            .child(r.outcome.glyph()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.))
+                            .rounded(Radius::sm())
+                            .bg(t.bg_base())
+                            .text_color(warm_orange(0xff))
+                            .child(r.tool),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_color(t.text_secondary())
+                            .child(r.summary),
+                    )
             }))
     });
     Some(
         div()
-            .mt(Space::sm())
-            .pt(Space::sm())
-            .border_t_1()
-            .border_color(t.border())
             .flex()
             .flex_col()
             .gap(Space::sm())
-            .child(div().text_sm().text_color(t.text_secondary()).child("Feed"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(t.text_muted())
+                            .child(format!("TOOL FEED ({})", rows.len())),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -370,5 +441,14 @@ mod tests {
         let v = format!(r#"{{"tool":"t","summary":"{long}","outcome":"ok","at_ms":1}}"#);
         let rows = parse_feed_entries(&[entry("feed/1/0000000001", &v)]);
         assert_eq!(rows[0].summary.chars().count(), MAX_SUMMARY_CHARS + 1);
+    }
+
+    #[test]
+    fn outcome_colors_distinguish_ok_failed_and_requested() {
+        let t = Theme::from_frosted(false);
+        assert_eq!(FeedOutcome::Ok.color(t), t.diff_add());
+        assert_eq!(FeedOutcome::Failed.color(t), t.diff_del());
+        assert_eq!(FeedOutcome::Requested.color(t), warm_yellow(0xff));
+        assert_eq!(FeedOutcome::Unknown.color(t), t.text_muted());
     }
 }

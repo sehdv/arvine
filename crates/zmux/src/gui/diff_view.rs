@@ -1,0 +1,577 @@
+//! Revamped Git Diff drawer: interactive changed-file filter, ratio bar, and line-numbered hunks.
+
+use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
+use zmux_mux::workspace::Workspace;
+
+use super::tooltips::tip;
+use super::ZmuxView;
+use crate::theme::{Radius, Space, Theme};
+
+/// Drawer width in px (used for both rendering and PTY canvas sizing).
+pub(super) const DIFF_DRAWER_W_PX: f32 = 440.0;
+const MAX_RENDERED_LINES: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Added,
+    Removed,
+    HunkHeader,
+    Meta,
+    Context,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiffSection {
+    pub path: String,
+    pub lines: Vec<ParsedDiffLine>,
+}
+
+fn parse_hunk_starts(header: &str) -> Option<(u32, u32)> {
+    let rest = header.strip_prefix("@@ -")?;
+    let (old_part, after_old) = rest.split_once(" +")?;
+    let (new_part, _) = after_old.split_once(" @@")?;
+    let old_start = old_part.split(',').next()?.parse::<u32>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<u32>().ok()?;
+    Some((old_start, new_start))
+}
+
+fn parse_git_header_path(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("diff --git ")?;
+    if let Some((_, b)) = rest.split_once(" b/") {
+        return Some(b.trim().to_string());
+    }
+    rest.split_whitespace().last().map(|s| {
+        s.strip_prefix("b/")
+            .or_else(|| s.strip_prefix("a/"))
+            .unwrap_or(s)
+            .to_string()
+    })
+}
+
+/// Parse unified `git diff` output into per-file sections with tracked old/new line numbers.
+pub fn parse_unified_diff(raw: &str) -> Vec<FileDiffSection> {
+    let mut sections: Vec<FileDiffSection> = Vec::new();
+    let mut cur_path = String::new();
+    let mut cur_lines: Vec<ParsedDiffLine> = Vec::new();
+    let mut old_ln: u32 = 0;
+    let mut new_ln: u32 = 0;
+    let mut in_hunk = false;
+
+    for raw_line in raw.lines() {
+        if raw_line.starts_with("diff --git ") {
+            if !cur_lines.is_empty() || !cur_path.is_empty() {
+                sections.push(FileDiffSection {
+                    path: cur_path,
+                    lines: std::mem::take(&mut cur_lines),
+                });
+            }
+            cur_path = parse_git_header_path(raw_line).unwrap_or_else(|| raw_line.to_string());
+            in_hunk = false;
+            continue;
+        }
+
+        if raw_line.starts_with("@@") {
+            if let Some((o, n)) = parse_hunk_starts(raw_line) {
+                old_ln = o;
+                new_ln = n;
+                in_hunk = true;
+            }
+            cur_lines.push(ParsedDiffLine {
+                kind: DiffLineKind::HunkHeader,
+                old_line: None,
+                new_line: None,
+                text: raw_line.to_string(),
+            });
+            continue;
+        }
+
+        if !in_hunk {
+            cur_lines.push(ParsedDiffLine {
+                kind: DiffLineKind::Meta,
+                old_line: None,
+                new_line: None,
+                text: raw_line.to_string(),
+            });
+            continue;
+        }
+
+        if raw_line.starts_with('+') {
+            cur_lines.push(ParsedDiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(new_ln),
+                text: raw_line.to_string(),
+            });
+            new_ln = new_ln.saturating_add(1);
+        } else if raw_line.starts_with('-') {
+            cur_lines.push(ParsedDiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(old_ln),
+                new_line: None,
+                text: raw_line.to_string(),
+            });
+            old_ln = old_ln.saturating_add(1);
+        } else if raw_line.starts_with('\\') {
+            cur_lines.push(ParsedDiffLine {
+                kind: DiffLineKind::Meta,
+                old_line: None,
+                new_line: None,
+                text: raw_line.to_string(),
+            });
+        } else {
+            cur_lines.push(ParsedDiffLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(old_ln),
+                new_line: Some(new_ln),
+                text: raw_line.to_string(),
+            });
+            old_ln = old_ln.saturating_add(1);
+            new_ln = new_ln.saturating_add(1);
+        }
+    }
+
+    if !cur_lines.is_empty() || !cur_path.is_empty() {
+        sections.push(FileDiffSection {
+            path: cur_path,
+            lines: cur_lines,
+        });
+    }
+    sections
+}
+
+/// Split `total_px` proportionally between insertions and deletions (ensuring non-zero sides remain visible).
+pub fn diff_ratio_widths(insertions: usize, deletions: usize, total_px: f32) -> (f32, f32) {
+    let sum = insertions + deletions;
+    if sum == 0 || total_px <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut add_w = (insertions as f32 / sum as f32) * total_px;
+    let mut del_w = total_px - add_w;
+    if insertions > 0 && add_w < 3.0 && total_px >= 6.0 {
+        add_w = 3.0;
+        del_w = total_px - add_w;
+    } else if deletions > 0 && del_w < 3.0 && total_px >= 6.0 {
+        del_w = 3.0;
+        add_w = total_px - del_w;
+    }
+    (add_w, del_w)
+}
+
+fn render_diff_line(t: Theme, line: ParsedDiffLine) -> gpui::AnyElement {
+    let (bg, fg) = match line.kind {
+        DiffLineKind::Added => (Some(rgba(0x73c9911a)), t.diff_add()),
+        DiffLineKind::Removed => (Some(rgba(0xe06c751a)), t.diff_del()),
+        DiffLineKind::HunkHeader => (Some(t.bg_header()), t.diff_hunk()),
+        DiffLineKind::Meta => (None, t.text_muted()),
+        DiffLineKind::Context => (None, t.text_secondary()),
+    };
+
+    let gutter = match (line.old_line, line.new_line) {
+        (Some(o), Some(n)) => format!("{o:>4} {n:>4}"),
+        (Some(o), None) => format!("{o:>4}     "),
+        (None, Some(n)) => format!("     {n:>4}"),
+        (None, None) => "         ".to_string(),
+    };
+
+    let mut row = div()
+        .w_full()
+        .px(Space::xs())
+        .py(px(1.))
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(Space::sm())
+        .font_family("Consolas");
+    if let Some(bg) = bg {
+        row = row.bg(bg);
+    }
+    row.child(
+        div()
+            .flex_shrink_0()
+            .text_size(px(10.))
+            .text_color(t.text_muted())
+            .child(gutter),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_color(fg)
+            .child(line.text),
+    )
+    .into_any_element()
+}
+
+impl ZmuxView {
+    pub(super) fn render_diff_drawer(
+        &self,
+        active_ws: Option<&Workspace>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = self.theme;
+        let git = active_ws.and_then(|w| w.git.as_ref());
+        let branch = git
+            .and_then(|g| g.branch.clone())
+            .or_else(|| active_ws.and_then(|w| w.worktree_branch.clone()))
+            .unwrap_or_else(|| "local".to_string());
+        let files = git.map(|g| g.files.clone()).unwrap_or_default();
+        let total_ins = git.map_or(0, |g| g.insertions);
+        let total_del = git.map_or(0, |g| g.deletions);
+        let (add_w, del_w) = diff_ratio_widths(total_ins, total_del, DIFF_DRAWER_W_PX - 32.0);
+        let selected_file = self.selected_diff_file.as_deref();
+        let sections: Vec<FileDiffSection> = git
+            .map(|g| parse_unified_diff(&g.unified_diff))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| selected_file.is_none_or(|sel| sel == s.path))
+            .collect();
+
+        let mut remaining_budget = MAX_RENDERED_LINES;
+        let mut truncated_lines = 0usize;
+        let mut rendered_sections = Vec::new();
+        for section in sections {
+            if remaining_budget == 0 {
+                truncated_lines += section.lines.len();
+                continue;
+            }
+            let take = section.lines.len().min(remaining_budget);
+            truncated_lines += section.lines.len() - take;
+            remaining_budget -= take;
+            rendered_sections.push((
+                section.path,
+                section.lines.into_iter().take(take).collect::<Vec<_>>(),
+            ));
+        }
+
+        div()
+            .id("diff-scroll")
+            .w(px(DIFF_DRAWER_W_PX))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .bg(t.bg_panel())
+            .border_l_1()
+            .border_color(t.border())
+            .p(Space::md())
+            .flex()
+            .flex_col()
+            .gap(Space::sm())
+            .text_xs()
+            .child(
+                div()
+                    .pb(Space::xs())
+                    .border_b_1()
+                    .border_color(t.border())
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(Space::xs())
+                            .child(div().text_sm().text_color(t.text_primary()).child("± Git Diff"))
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(Radius::sm())
+                                    .bg(t.bg_card())
+                                    .border_1()
+                                    .border_color(t.border())
+                                    .text_size(px(10.))
+                                    .text_color(t.text_secondary())
+                                    .child(branch.clone()),
+                            )
+                            .when(total_ins > 0 || total_del > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(t.diff_add())
+                                        .child(format!("+{total_ins}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(t.diff_del())
+                                        .child(format!("-{total_del}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("diff-close")
+                            .px(Space::sm())
+                            .py(px(2.))
+                            .rounded(Radius::sm())
+                            .text_color(t.text_muted())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_card_active()).text_color(t.text_primary()))
+                            .tooltip(tip(t, "Close (Esc)".to_string()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.show_diff = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("✕"),
+                    ),
+            )
+            .when(total_ins > 0 || total_del > 0, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded(Radius::pill())
+                        .overflow_hidden()
+                        .bg(t.bg_card())
+                        .flex()
+                        .flex_row()
+                        .when(add_w > 0.0, |bar| {
+                            bar.child(div().h_full().w(px(add_w)).bg(t.diff_add()))
+                        })
+                        .when(del_w > 0.0, |bar| {
+                            bar.child(div().h_full().w(px(del_w)).bg(t.diff_del()))
+                        }),
+                )
+            })
+            .when(files.is_empty() && rendered_sections.is_empty(), |el| {
+                el.child(
+                    div()
+                        .p(Space::md())
+                        .rounded(Radius::md())
+                        .bg(t.bg_card())
+                        .border_1()
+                        .border_color(t.border())
+                        .flex()
+                        .flex_col()
+                        .gap(Space::xs())
+                        .child(div().text_color(t.text_primary()).child("Working tree clean"))
+                        .child(
+                            div()
+                                .text_color(t.text_muted())
+                                .child(format!("No modified or staged changes on {branch}.")),
+                        ),
+                )
+            })
+            .when(!files.is_empty(), |el| {
+                let file_count = files.len();
+                el.child(
+                    div()
+                        .p(Space::sm())
+                        .rounded(Radius::md())
+                        .bg(t.bg_card())
+                        .border_1()
+                        .border_color(t.border())
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .pb(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(t.text_muted())
+                                        .child(format!("CHANGED FILES ({file_count})")),
+                                )
+                                .when(self.selected_diff_file.is_some(), |row| {
+                                    row.child(
+                                        div()
+                                            .id("diff-all-files")
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(Radius::sm())
+                                            .bg(t.bg_header())
+                                            .border_1()
+                                            .border_color(t.border())
+                                            .text_size(px(10.))
+                                            .text_color(t.text_secondary())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.selected_diff_file = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("All files"),
+                                    )
+                                }),
+                        )
+                        .children(files.into_iter().enumerate().map(|(idx, f)| {
+                            let is_sel = self.selected_diff_file.as_deref() == Some(f.path.as_str());
+                            let click_path = f.path.clone();
+                            div()
+                                .id(("diff-file-row", idx))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded(Radius::sm())
+                                .bg(if is_sel {
+                                    t.bg_card_active()
+                                } else {
+                                    t.bg_base()
+                                })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    t.border_focus()
+                                } else {
+                                    t.border()
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(Space::sm())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if this.selected_diff_file.as_deref()
+                                            == Some(click_path.as_str())
+                                        {
+                                            this.selected_diff_file = None;
+                                        } else {
+                                            this.selected_diff_file = Some(click_path.clone());
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .font_family("Consolas")
+                                        .text_color(t.text_primary())
+                                        .child(f.path),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(Space::xs())
+                                        .font_family("Consolas")
+                                        .child(
+                                            div()
+                                                .text_color(t.diff_add())
+                                                .child(format!("+{}", f.insertions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(t.diff_del())
+                                                .child(format!("-{}", f.deletions)),
+                                        ),
+                                )
+                        })),
+                )
+            })
+            .children(rendered_sections.into_iter().enumerate().map(|(idx, (path, lines))| {
+                div()
+                    .id(("diff-file-card", idx))
+                    .rounded(Radius::md())
+                    .overflow_hidden()
+                    .bg(t.bg_base())
+                    .border_1()
+                    .border_color(t.border())
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(Space::sm())
+                            .py(px(4.))
+                            .bg(t.bg_card())
+                            .border_b_1()
+                            .border_color(t.border())
+                            .font_family("Consolas")
+                            .text_color(t.text_primary())
+                            .child(path),
+                    )
+                    .children(lines.into_iter().map(|line| render_diff_line(t, line)))
+            }))
+            .when(truncated_lines > 0, |el| {
+                el.child(
+                    div()
+                        .px(Space::sm())
+                        .py(px(4.))
+                        .rounded(Radius::sm())
+                        .bg(t.bg_card())
+                        .border_1()
+                        .border_color(t.border())
+                        .text_color(t.text_muted())
+                        .child(format!(
+                            "Showing first {MAX_RENDERED_LINES} lines ({truncated_lines} more truncated — click a file above to inspect)"
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_unified_diff_splits_files_and_tracks_hunk_line_numbers() {
+        let sample = "\
+diff --git a/src/a.rs b/src/a.rs
+index 111..222 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -10,3 +10,4 @@ fn alpha() {
+ let unchanged = 1;
+-let old = 2;
++let new = 3;
++let extra = 4;
+diff --git a/src/b.rs b/src/b.rs
+@@ -1,1 +1,1 @@
+-a
++b
+";
+        let sections = parse_unified_diff(sample);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].path, "src/a.rs");
+        assert_eq!(sections[1].path, "src/b.rs");
+
+        let lines = &sections[0].lines;
+        assert_eq!(lines[0].kind, DiffLineKind::Meta);
+        assert_eq!(lines[3].kind, DiffLineKind::HunkHeader);
+        assert_eq!(lines[4].kind, DiffLineKind::Context);
+        assert_eq!((lines[4].old_line, lines[4].new_line), (Some(10), Some(10)));
+        assert_eq!(lines[5].kind, DiffLineKind::Removed);
+        assert_eq!((lines[5].old_line, lines[5].new_line), (Some(11), None));
+        assert_eq!(lines[6].kind, DiffLineKind::Added);
+        assert_eq!((lines[6].old_line, lines[6].new_line), (None, Some(11)));
+        assert_eq!(lines[7].kind, DiffLineKind::Added);
+        assert_eq!((lines[7].old_line, lines[7].new_line), (None, Some(12)));
+    }
+
+    #[test]
+    fn diff_ratio_widths_preserves_nonzero_sliver_and_totals() {
+        assert_eq!(diff_ratio_widths(0, 0, 200.0), (0.0, 0.0));
+        let (a, d) = diff_ratio_widths(1, 999, 200.0);
+        assert!(a >= 3.0);
+        assert!((a + d - 200.0).abs() < 0.01);
+        let (a2, d2) = diff_ratio_widths(999, 1, 200.0);
+        assert!(d2 >= 3.0);
+        assert!((a2 + d2 - 200.0).abs() < 0.01);
+    }
+}

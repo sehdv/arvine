@@ -1,6 +1,7 @@
 use gpui::{
     canvas, div, point, prelude::*, px, rgba, Context, MouseButton, MouseDownEvent, PathBuilder,
 };
+use zmux_mux::barn::BarnEntry;
 use zmux_mux::workspace::{Workspace, WorkspaceId};
 
 use crate::gui::tooltips::tip;
@@ -8,7 +9,101 @@ use crate::gui::{feed_view, ZmuxView};
 use crate::logo::{piece_colors, snapped_pieces};
 use crate::palette::{build_palette_entries, filter_palette, MAX_VISIBLE_PALETTE_ITEMS};
 use crate::terminal_input::AppShortcut;
-use crate::theme::{Radius, Space};
+use crate::theme::{warm_orange, Radius, Space, Theme};
+
+/// Barn drawer width in px (used for both rendering and PTY canvas sizing).
+pub(super) const BARN_DRAWER_W_PX: f32 = 360.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BarnTab {
+    #[default]
+    All,
+    Feed,
+    Mail,
+    Notes,
+}
+
+/// Non-`feed/` barn entries ordered newest-first (`order_seq` descending).
+pub fn non_feed_barn_notes(entries: &[BarnEntry]) -> Vec<&BarnEntry> {
+    let mut notes: Vec<&BarnEntry> = entries
+        .iter()
+        .filter(|e| !feed_view::is_feed_key(&e.key))
+        .collect();
+    notes.sort_by(|a, b| {
+        b.order_seq
+            .cmp(&a.order_seq)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    notes
+}
+
+fn render_barn_notes_section(t: Theme, notes: &[&BarnEntry]) -> Option<gpui::AnyElement> {
+    if notes.is_empty() {
+        return None;
+    }
+    let count = notes.len();
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(Space::xs())
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(t.text_muted())
+                    .child(format!("NOTES ({count})")),
+            )
+            .children(notes.iter().enumerate().map(|(idx, note)| {
+                div()
+                    .id(("barn-note", idx))
+                    .p(Space::sm())
+                    .rounded(Radius::md())
+                    .bg(t.bg_card())
+                    .border_1()
+                    .border_color(t.border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(Space::xs())
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(Radius::sm())
+                                    .bg(t.bg_base())
+                                    .border_1()
+                                    .border_color(t.border())
+                                    .font_family("Consolas")
+                                    .text_color(t.text_primary())
+                                    .child(note.key.clone()),
+                            )
+                            .child(div().text_size(px(10.)).text_color(t.text_muted()).child(
+                                format!(
+                                        "{} · r{}",
+                                        note.author_pane.map_or_else(
+                                            || "host".to_string(),
+                                            |p| format!("p{p}")
+                                        ),
+                                        note.revision
+                                    ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_color(t.text_secondary())
+                            .child(note.value.clone()),
+                    )
+            }))
+            .into_any_element(),
+    )
+}
 
 /// Ribbon Z (titlebar brand glyph): three filled GPUI paths, bars in `bar`, diagonal in `diagonal`.
 pub(super) fn render_zmux_mark(
@@ -276,11 +371,11 @@ impl ZmuxView {
             .into_any_element()
     }
 
-    /// Header X that closes the barn or diff drawer.
-    fn drawer_close(&self, barn: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// Header X that closes the barn drawer.
+    fn drawer_close(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
         div()
-            .id(if barn { "barn-close" } else { "diff-close" })
+            .id("barn-close")
             .px(Space::sm())
             .py(px(2.))
             .rounded(Radius::sm())
@@ -292,11 +387,7 @@ impl ZmuxView {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if barn {
-                        this.show_barn = false;
-                    } else {
-                        this.show_diff = false;
-                    }
+                    this.show_barn = false;
                     cx.notify();
                 }),
             )
@@ -315,12 +406,49 @@ impl ZmuxView {
             .map(|w| w.barn.values().cloned().collect())
             .unwrap_or_default();
         let feed_rows = feed_view::parse_feed_entries(&entries);
-        let feed_section = feed_view::render_feed_section(t, &feed_rows, self.feed_filter, cx);
-        let mail_section = active_ws.and_then(|w| self.render_mail_section(w, cx));
+        let notes = non_feed_barn_notes(&entries);
+        let mail_count = active_ws.map_or(0, |w| {
+            crate::mail_view::rows(
+                &w.mailbox.iter().cloned().collect::<Vec<_>>(),
+                w.active_pane,
+            )
+            .len()
+        });
+        let unread_mail = active_ws.map_or(0, |w| {
+            crate::mail_view::unread_count(&crate::mail_view::rows(
+                &w.mailbox.iter().cloned().collect::<Vec<_>>(),
+                w.active_pane,
+            ))
+        });
+
+        let show_feed = matches!(self.barn_tab, BarnTab::All | BarnTab::Feed);
+        let show_mail = matches!(self.barn_tab, BarnTab::All | BarnTab::Mail);
+        let show_notes = matches!(self.barn_tab, BarnTab::All | BarnTab::Notes);
+
+        let feed_section = show_feed
+            .then(|| feed_view::render_feed_section(t, &feed_rows, self.feed_filter, cx))
+            .flatten();
+        let mail_section = show_mail
+            .then(|| active_ws.and_then(|w| self.render_mail_section(w, cx)))
+            .flatten();
+        let notes_section = if show_notes {
+            render_barn_notes_section(t, &notes)
+        } else {
+            None
+        };
+        let nothing_visible =
+            feed_section.is_none() && mail_section.is_none() && notes_section.is_none();
+
+        let tabs = [
+            (BarnTab::All, "All", entries.len() + mail_count),
+            (BarnTab::Feed, "Feed", feed_rows.len()),
+            (BarnTab::Mail, "Mail", mail_count),
+            (BarnTab::Notes, "Notes", notes.len()),
+        ];
 
         div()
             .id("barn-scroll")
-            .w(px(340.))
+            .w(px(BARN_DRAWER_W_PX))
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
@@ -335,15 +463,45 @@ impl ZmuxView {
             .child(
                 div()
                     .pb(Space::xs())
+                    .border_b_1()
+                    .border_color(t.border())
                     .flex()
                     .flex_row()
                     .justify_between()
                     .items_center()
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(t.text_primary())
-                            .child(format!("Barn ({})", entries.len())),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(Space::xs())
+                            .child(div().text_sm().text_color(t.text_primary()).child("▦ Barn"))
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(Radius::pill())
+                                    .bg(t.bg_card())
+                                    .border_1()
+                                    .border_color(t.border())
+                                    .text_size(px(10.))
+                                    .text_color(t.text_muted())
+                                    .child(format!("{}", entries.len() + mail_count)),
+                            )
+                            .when(unread_mail > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(Radius::pill())
+                                        .bg(rgba(0xfb923c1f))
+                                        .border_1()
+                                        .border_color(warm_orange(0x88))
+                                        .text_size(px(10.))
+                                        .text_color(warm_orange(0xff))
+                                        .child(format!("{unread_mail} new")),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -352,145 +510,120 @@ impl ZmuxView {
                             .items_center()
                             .gap(Space::xs())
                             .when_some(barn_ws_id, |el, ws_id| {
-                                el.child(
-                                    div()
-                                        .px(Space::sm())
-                                        .py(px(2.))
-                                        .rounded(Radius::sm())
-                                        .bg(t.bg_card())
-                                        .border_1()
-                                        .border_color(t.border())
-                                        .text_color(t.text_muted())
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                let mut mgr = this
-                                                    .manager
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
-                                                let _ = mgr.barn_clear(ws_id);
-                                                drop(mgr);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child("Clear"),
-                                )
+                                el.when(!entries.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .id("barn-clear")
+                                            .px(Space::sm())
+                                            .py(px(2.))
+                                            .rounded(Radius::sm())
+                                            .bg(t.bg_card())
+                                            .border_1()
+                                            .border_color(t.border())
+                                            .text_color(t.text_secondary())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(t.bg_card_active()).text_color(t.text_primary())
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let mut mgr = this
+                                                        .manager
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    let _ = mgr.barn_clear(ws_id);
+                                                    drop(mgr);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Clear"),
+                                    )
+                                })
                             })
-                            .child(self.drawer_close(true, cx)),
+                            .child(self.drawer_close(cx)),
                     ),
             )
-            .when(entries.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_color(t.text_muted())
-                        .child("Empty — agent hooks fill this as tools run (see `zmux hook`)."),
-                )
-            })
-            .children(feed_section)
-            .children(mail_section)
-            .into_any_element()
-    }
-
-    pub(super) fn render_diff_drawer(
-        &self,
-        active_ws: Option<&Workspace>,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let t = self.theme;
-        let files = active_ws
-            .and_then(|w| w.git.as_ref())
-            .map(|g| g.files.clone())
-            .unwrap_or_default();
-        let diff_lines: Vec<String> = active_ws
-            .and_then(|w| w.git.as_ref())
-            .map(|g| {
-                g.unified_diff
-                    .lines()
-                    .take(300)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        div()
-            .id("diff-scroll")
-            .w(px(380.))
-            .flex_shrink_0()
-            .h_full()
-            .overflow_y_scroll()
-            .bg(t.bg_panel())
-            .border_l_1()
-            .border_color(t.border())
-            .p(Space::md())
-            .flex()
-            .flex_col()
-            .gap(Space::xs())
-            .font_family("Consolas")
-            .text_xs()
             .child(
                 div()
-                    .pb(Space::xs())
+                    .p(px(2.))
+                    .rounded(Radius::md())
+                    .bg(t.bg_base())
+                    .border_1()
+                    .border_color(t.border())
                     .flex()
                     .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .child(
+                    .gap(px(2.))
+                    .children(tabs.into_iter().enumerate().map(|(idx, (tab, label, count))| {
+                        let active = self.barn_tab == tab;
                         div()
-                            .text_sm()
-                            .text_color(t.text_primary())
-                            .child(format!("Git Diff ({} files)", files.len())),
-                    )
-                    .child(self.drawer_close(false, cx)),
+                            .id(("barn-tab", idx))
+                            .flex_1()
+                            .py(px(4.))
+                            .rounded(Radius::sm())
+                            .bg(if active {
+                                t.bg_card_active()
+                            } else {
+                                t.bg_base()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                t.border_focus()
+                            } else {
+                                t.bg_base()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(if active {
+                                t.text_primary()
+                            } else {
+                                t.text_muted()
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.barn_tab = tab;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("{label} ({count})"))
+                    })),
             )
-            .when(!files.is_empty(), |el| {
+            .when(nothing_visible, |el| {
                 el.child(
                     div()
-                        .p(Space::sm())
+                        .p(Space::md())
                         .rounded(Radius::md())
                         .bg(t.bg_card())
                         .border_1()
                         .border_color(t.border())
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
-                        .children(files.into_iter().map(|f| {
+                        .gap(Space::xs())
+                        .child(div().text_color(t.text_primary()).child("Nothing here yet"))
+                        .child(div().text_color(t.text_muted()).child(
+                            "Agent tool hooks, pane mail, and workspace activity appear here automatically.",
+                        ))
+                        .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .justify_between()
-                                .child(div().text_color(t.text_primary()).child(f.path))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(Space::xs())
-                                        .child(
-                                            div()
-                                                .text_color(t.diff_add())
-                                                .child(format!("+{}", f.insertions)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(t.diff_del())
-                                                .child(format!("-{}", f.deletions)),
-                                        ),
-                                )
-                        })),
+                                .mt(px(2.))
+                                .px(Space::sm())
+                                .py(px(4.))
+                                .rounded(Radius::sm())
+                                .bg(t.bg_base())
+                                .border_1()
+                                .border_color(t.border())
+                                .font_family("Consolas")
+                                .text_color(t.text_secondary())
+                                .child("zmux hook · zmux barn ls · zmux mail"),
+                        ),
                 )
             })
-            .children(diff_lines.into_iter().map(|line| {
-                let color = if line.starts_with('+') {
-                    t.diff_add()
-                } else if line.starts_with('-') {
-                    t.diff_del()
-                } else if line.starts_with("@@") {
-                    t.diff_hunk()
-                } else {
-                    t.text_muted()
-                };
-                div().whitespace_nowrap().text_color(color).child(line)
-            }))
+            .children(feed_section)
+            .children(mail_section)
+            .children(notes_section)
             .into_any_element()
     }
 
@@ -825,7 +958,7 @@ impl ZmuxView {
 
 #[cfg(test)]
 mod tests {
-    use super::workspace_initials;
+    use super::{non_feed_barn_notes, workspace_initials, BarnEntry};
 
     #[test]
     fn workspace_initials_derives_two_letter_monograms() {
@@ -834,5 +967,35 @@ mod tests {
         assert_eq!(workspace_initials("workspace-2"), "W2");
         assert_eq!(workspace_initials("api_worker/main"), "AW");
         assert_eq!(workspace_initials("---"), "WS");
+    }
+
+    #[test]
+    fn non_feed_barn_notes_excludes_feed_entries_and_sorts_newest_first() {
+        let entries = vec![
+            BarnEntry {
+                key: "feed/1/0000000001".into(),
+                value: "{}".into(),
+                author_pane: Some(1),
+                revision: 1,
+                order_seq: 10,
+            },
+            BarnEntry {
+                key: "build-cmd".into(),
+                value: "cargo test".into(),
+                author_pane: Some(1),
+                revision: 1,
+                order_seq: 2,
+            },
+            BarnEntry {
+                key: "port".into(),
+                value: "8080".into(),
+                author_pane: None,
+                revision: 2,
+                order_seq: 5,
+            },
+        ];
+        let notes = non_feed_barn_notes(&entries);
+        let keys: Vec<&str> = notes.into_iter().map(|n| n.key.as_str()).collect();
+        assert_eq!(keys, ["port", "build-cmd"]);
     }
 }

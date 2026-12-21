@@ -1,5 +1,6 @@
 mod approval;
 pub mod cwd;
+mod diff_view;
 pub mod feed_view;
 mod mail_view;
 mod mail_wake;
@@ -13,6 +14,7 @@ mod rename;
 mod resize;
 mod tooltips;
 mod view_settings;
+mod whiteboard_view;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -20,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, rgba, size, App, Application, Bounds, ClipboardItem, Context, FocusHandle,
-    IntoElement, KeyDownEvent, MouseButton, Render, Rgba, TitlebarOptions, Window, WindowBounds,
+    div, prelude::*, px, size, App, Application, Bounds, ClipboardItem, Context, FocusHandle,
+    IntoElement, KeyDownEvent, MouseButton, Render, TitlebarOptions, Window, WindowBounds,
     WindowOptions,
 };
 use zmux_mux::approval::Approvals;
@@ -34,7 +36,7 @@ use zmux_mux::workspace::{
     detect_agent_from_hint, pane_env, AgentKind, PaneId, SplitAxis, SplitNode, WorkspaceId,
     WorkspaceManager,
 };
-use zmux_pty::{CellColor, PtyConfig, PtySession, ScreenSnapshot};
+use zmux_pty::{PtyConfig, PtySession, ScreenSnapshot};
 
 use crate::layout::compute_pane_grid_sizes;
 use crate::menu_state::{escape_layer, Layer};
@@ -44,7 +46,7 @@ use crate::palette::{
 };
 use crate::refresh::git_refresh_due;
 use crate::shortcuts::{is_leader, leader_action, leader_live};
-use crate::terminal_input::{insert_cursor_marker, map_keystroke, AppShortcut, InputAction};
+use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
 use crate::theme::{load_ui_prefs, save_ui_prefs, Radius, Space, Theme, UiPrefs};
 
 /// Menubar height in px; matches gui/menu.rs.
@@ -62,8 +64,13 @@ pub(super) struct ZmuxView {
     /// Panes whose process failed to start; never retried until the pane closes.
     pub(super) spawn_failures: Arc<Mutex<BTreeMap<PaneId, String>>>,
     pub(super) show_barn: bool,
+    pub(super) barn_tab: panels::BarnTab,
     pub(super) feed_filter: Option<u64>,
+    pub(super) show_whiteboard: bool,
+    pub(super) wb_pinned_only: bool,
+    pub(super) selected_wb_note: Option<String>,
     pub(super) show_diff: bool,
+    pub(super) selected_diff_file: Option<String>,
     pub(super) show_palette: bool,
     pub(super) show_menu: bool,
     pub(super) show_sidebar: bool,
@@ -205,8 +212,13 @@ impl ZmuxView {
             ptys,
             spawn_failures,
             show_barn: false,
+            barn_tab: panels::BarnTab::default(),
             feed_filter: None,
+            show_whiteboard: false,
+            wb_pinned_only: false,
+            selected_wb_note: None,
             show_diff: false,
+            selected_diff_file: None,
             show_palette: false,
             show_menu: false,
             show_sidebar: false,
@@ -903,6 +915,11 @@ impl ZmuxView {
                 self.show_diff && drawers,
                 self.show_barn && drawers,
             );
+            if drawers && self.show_whiteboard && !self.show_diff {
+                self.show_whiteboard = false;
+                cx.notify();
+                return;
+            }
             match layer {
                 Some(Layer::Menu) => self.show_menu = false,
                 Some(Layer::Diff) => self.show_diff = false,
@@ -1008,10 +1025,13 @@ impl ZmuxView {
                 SIDEBAR_COMPACT_W_PX
             };
             if self.show_barn {
-                canvas_w -= 340.0;
+                canvas_w -= panels::BARN_DRAWER_W_PX;
+            }
+            if self.show_whiteboard {
+                canvas_w -= whiteboard_view::WHITEBOARD_DRAWER_W_PX;
             }
             if self.show_diff {
-                canvas_w -= 380.0;
+                canvas_w -= diff_view::DIFF_DRAWER_W_PX;
             }
         }
         let canvas_h = f32::from(vp.height) - MENUBAR_PX - STATUS_BAR_PX;
@@ -1073,8 +1093,6 @@ impl ZmuxView {
 
                 let snap = self.cached_snapshots.get(&pid).map(|(_, s)| s.as_ref());
                 let scrollback = snap.map_or(0, |s| s.scrollback_offset);
-                let cursor_row = snap.map_or(0, |s| s.cursor_row as usize);
-                let cursor_col = snap.map_or(0, |s| s.cursor_col as usize);
                 let is_focused = pid == active_pane;
                 let is_zoomed = self.zoomed_pane == Some(pid);
                 let is_pulsing = self
@@ -1102,70 +1120,7 @@ impl ZmuxView {
                     t.text_muted()
                 };
 
-                let rendered_rows: Vec<gpui::AnyElement> = match snap {
-                    Some(s) => s
-                        .styled_lines
-                        .iter()
-                        .enumerate()
-                        .map(|(row_idx, spans)| {
-                            if let Some(el) = s
-                                .lines
-                                .get(row_idx)
-                                .and_then(|l| self.mouse.row_override(pid, row_idx, l, &t))
-                            {
-                                return el;
-                            }
-                            if is_focused && scrollback == 0 && row_idx == cursor_row {
-                                let plain =
-                                    s.lines.get(row_idx).map(String::as_str).unwrap_or_default();
-                                return div()
-                                    .whitespace_nowrap()
-                                    .text_color(t.text_primary())
-                                    .child(insert_cursor_marker(plain, cursor_col))
-                                    .into_any_element();
-                            }
-                            if spans.is_empty() {
-                                return div().h(px(15.)).into_any_element();
-                            }
-                            div()
-                                .flex()
-                                .flex_row()
-                                .whitespace_nowrap()
-                                .children(spans.iter().map(|sp| {
-                                    let default_fg = t.text_primary();
-                                    let default_bg = rgba(0x00000000);
-                                    let mut fg = cell_color_to_rgba(sp.fg, default_fg);
-                                    let mut bg = cell_color_to_rgba(sp.bg, default_bg);
-                                    if sp.inverse {
-                                        let next_bg = fg;
-                                        let next_fg =
-                                            if bg == default_bg { t.bg_base() } else { bg };
-                                        fg = next_fg;
-                                        bg = next_bg;
-                                    }
-                                    if sp.dim {
-                                        fg = t.text_muted();
-                                    }
-                                    let mut el = div().whitespace_nowrap().text_color(fg);
-                                    if bg != default_bg {
-                                        el = el.bg(bg);
-                                    }
-                                    if sp.bold {
-                                        el = el.font_weight(gpui::FontWeight::BOLD);
-                                    }
-                                    if sp.italic {
-                                        el = el.italic();
-                                    }
-                                    if sp.underline {
-                                        el = el.underline();
-                                    }
-                                    el.child(sp.text.clone())
-                                }))
-                                .into_any_element()
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                };
+                let rendered_rows = self.render_terminal_rows(pid, snap, is_focused);
 
                 div()
                     .flex_1()
@@ -1239,15 +1194,6 @@ impl ZmuxView {
                     cx,
                 )
             }
-        }
-    }
-}
-
-fn cell_color_to_rgba(color: CellColor, fallback: Rgba) -> Rgba {
-    match color {
-        CellColor::Default => fallback,
-        CellColor::Rgb(r, g, b) => {
-            rgba(((u32::from(r)) << 24) | ((u32::from(g)) << 16) | ((u32::from(b)) << 8) | 0xff)
         }
     }
 }
@@ -1367,6 +1313,9 @@ impl Render for ZmuxView {
 
         if !self.zen_mode && self.show_barn {
             body = body.child(self.render_barn_drawer(active_ws.as_ref(), cx));
+        }
+        if !self.zen_mode && self.show_whiteboard {
+            body = body.child(self.render_whiteboard_drawer(active_ws.as_ref(), cx));
         }
         if !self.zen_mode && self.show_diff {
             body = body.child(self.render_diff_drawer(active_ws.as_ref(), cx));

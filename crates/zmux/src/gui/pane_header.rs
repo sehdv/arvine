@@ -1,10 +1,11 @@
 //! Pane header bar: status dot, title, badges and the pane action buttons.
-use gpui::{div, prelude::*, px, Context, MouseButton, Rgba};
+use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Rgba};
 use zmux_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
+use zmux_pty::{CellColor, ScreenSnapshot};
 
 use super::tooltips;
 use super::ZmuxView;
-use crate::terminal_input::AppShortcut;
+use crate::terminal_input::{insert_cursor_marker, AppShortcut};
 use crate::theme::{Radius, Space};
 
 pub(super) struct HeaderInfo {
@@ -217,5 +218,87 @@ impl ZmuxView {
                     ),
             )
             .into_any_element()
+    }
+
+    pub(super) fn render_terminal_rows(
+        &self,
+        pid: PaneId,
+        snap: Option<&ScreenSnapshot>,
+        is_focused: bool,
+    ) -> Vec<gpui::AnyElement> {
+        let t = self.theme;
+        let Some(s) = snap else {
+            return Vec::new();
+        };
+        let scrollback = s.scrollback_offset;
+        let cursor_row = s.cursor_row as usize;
+        let cursor_col = s.cursor_col as usize;
+        s.styled_lines
+            .iter()
+            .enumerate()
+            .map(|(row_idx, spans)| {
+                if let Some(el) = s
+                    .lines
+                    .get(row_idx)
+                    .and_then(|l| self.mouse.row_override(pid, row_idx, l, &t))
+                {
+                    return el;
+                }
+                if is_focused && scrollback == 0 && row_idx == cursor_row {
+                    let plain = s.lines.get(row_idx).map(String::as_str).unwrap_or_default();
+                    return div()
+                        .whitespace_nowrap()
+                        .text_color(t.text_primary())
+                        .child(insert_cursor_marker(plain, cursor_col))
+                        .into_any_element();
+                }
+                if spans.is_empty() {
+                    return div().h(px(15.)).into_any_element();
+                }
+                div()
+                    .flex()
+                    .flex_row()
+                    .whitespace_nowrap()
+                    .children(spans.iter().map(|sp| {
+                        let default_fg = t.text_primary();
+                        let default_bg = rgba(0x00000000);
+                        let mut fg = cell_color_to_rgba(sp.fg, default_fg);
+                        let mut bg = cell_color_to_rgba(sp.bg, default_bg);
+                        if sp.inverse {
+                            let next_bg = fg;
+                            let next_fg = if bg == default_bg { t.bg_base() } else { bg };
+                            fg = next_fg;
+                            bg = next_bg;
+                        }
+                        if sp.dim {
+                            fg = t.text_muted();
+                        }
+                        let mut el = div().whitespace_nowrap().text_color(fg);
+                        if bg != default_bg {
+                            el = el.bg(bg);
+                        }
+                        if sp.bold {
+                            el = el.font_weight(gpui::FontWeight::BOLD);
+                        }
+                        if sp.italic {
+                            el = el.italic();
+                        }
+                        if sp.underline {
+                            el = el.underline();
+                        }
+                        el.child(sp.text.clone())
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+}
+
+fn cell_color_to_rgba(color: CellColor, fallback: Rgba) -> Rgba {
+    match color {
+        CellColor::Default => fallback,
+        CellColor::Rgb(r, g, b) => {
+            rgba(((u32::from(r)) << 24) | ((u32::from(g)) << 16) | ((u32::from(b)) << 8) | 0xff)
+        }
     }
 }
