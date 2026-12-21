@@ -45,6 +45,90 @@ pub(super) fn render_zmux_mark(
     .into_any_element()
 }
 
+/// Detailed layered-glass vector icon for the bottom-bar View settings button.
+pub(super) fn render_layered_glass_icon(
+    primary: gpui::Rgba,
+    muted: gpui::Rgba,
+    size: f32,
+) -> gpui::AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let s = f32::from(bounds.size.width) / 16.0;
+            let p = |x: f32, y: f32| bounds.origin + point(px(x * s), px(y * s));
+
+            // Top translucent glass diamond fill.
+            let mut fill = PathBuilder::fill();
+            fill.move_to(p(8.0, 1.8));
+            fill.line_to(p(14.2, 5.4));
+            fill.line_to(p(8.0, 9.0));
+            fill.line_to(p(1.8, 5.4));
+            fill.close();
+            if let Ok(path) = fill.build() {
+                window.paint_path(path, rgba(0xffffff38));
+            }
+
+            // Top diamond outline.
+            let mut top = PathBuilder::stroke(px(1.35));
+            top.move_to(p(8.0, 1.8));
+            top.line_to(p(14.2, 5.4));
+            top.line_to(p(8.0, 9.0));
+            top.line_to(p(1.8, 5.4));
+            top.close();
+            if let Ok(path) = top.build() {
+                window.paint_path(path, primary);
+            }
+
+            // Middle stacked glass layer.
+            let mut mid = PathBuilder::stroke(px(1.35));
+            mid.move_to(p(1.8, 8.7));
+            mid.line_to(p(8.0, 12.2));
+            mid.line_to(p(14.2, 8.7));
+            if let Ok(path) = mid.build() {
+                window.paint_path(path, primary);
+            }
+
+            // Bottom stacked glass layer (softer depth).
+            let mut bot = PathBuilder::stroke(px(1.35));
+            bot.move_to(p(1.8, 11.6));
+            bot.line_to(p(8.0, 15.0));
+            bot.line_to(p(14.2, 11.6));
+            if let Ok(path) = bot.build() {
+                window.paint_path(path, muted);
+            }
+        },
+    )
+    .flex_shrink_0()
+    .size(px(size))
+    .into_any_element()
+}
+
+/// Two-letter uppercase monogram derived from a workspace name (e.g. "hyperglass-gpui" -> "HG").
+pub(super) fn workspace_initials(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = String::with_capacity(2);
+    if words.len() >= 2 {
+        if let Some(c) = words[0].chars().next() {
+            out.push(c.to_ascii_uppercase());
+        }
+        if let Some(c) = words[1].chars().next() {
+            out.push(c.to_ascii_uppercase());
+        }
+    } else if let Some(first) = words.first() {
+        for c in first.chars().take(2) {
+            out.push(c.to_ascii_uppercase());
+        }
+    }
+    if out.is_empty() {
+        "WS".to_string()
+    } else {
+        out
+    }
+}
+
 impl ZmuxView {
     pub(super) fn render_palette_overlay(
         &self,
@@ -418,7 +502,7 @@ impl ZmuxView {
     ) -> gpui::AnyElement {
         let t = self.theme;
         div()
-            .w(px(248.))
+            .w(px(236.))
             .flex_shrink_0()
             .h_full()
             .bg(t.bg_sidebar())
@@ -426,185 +510,329 @@ impl ZmuxView {
             .border_color(t.border())
             .flex()
             .flex_col()
-            .justify_between()
+            .p(Space::sm())
+            .gap(Space::xs())
             .child(
                 div()
-                    .flex_1()
-                    .min_h(px(0.))
+                    .px(Space::xs())
                     .flex()
-                    .flex_col()
-                    .p(Space::sm())
-                    .gap(Space::sm())
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(t.text_muted())
+                    .child(format!("{} workspaces", workspaces.len()))
                     .child(
                         div()
+                            .id("ws-new")
                             .px(Space::xs())
+                            .rounded(Radius::sm())
+                            .text_color(t.text_primary())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_card_active()))
+                            .tooltip(tip(
+                                t,
+                                crate::shortcuts::tip(
+                                    "New workspace",
+                                    Some(AppShortcut::NewWorkspace),
+                                ),
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.spawn_new_workspace(window, cx)
+                                }),
+                            )
+                            .child("+"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(Space::xs())
+                    .children(workspaces.iter().map(|ws| {
+                        let ws_id = ws.id;
+                        let ws_name = ws.name.clone();
+                        let is_active = Some(ws_id) == active_ws_id;
+                        let has_unread = ws.panes.values().any(|p| p.notification.is_some());
+                        let branch = ws
+                            .git
+                            .as_ref()
+                            .and_then(|g| g.branch.clone())
+                            .or_else(|| ws.worktree_branch.clone());
+                        let diff_label = ws.git.as_ref().and_then(|g| {
+                            (g.insertions > 0 || g.deletions > 0)
+                                .then(|| format!("+{} -{}", g.insertions, g.deletions))
+                        });
+                        let dot_color = if has_unread {
+                            crate::theme::warm_orange(0xff)
+                        } else if is_active {
+                            t.text_primary()
+                        } else {
+                            t.text_muted()
+                        };
+
+                        div()
+                            .px(Space::sm())
+                            .py(px(6.))
+                            .rounded(Radius::sm())
+                            .bg(if is_active {
+                                t.bg_card_active()
+                            } else {
+                                t.bg_card()
+                            })
+                            .border_1()
+                            .border_color(if has_unread {
+                                t.notify()
+                            } else if is_active {
+                                t.border_focus()
+                            } else {
+                                t.border()
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    let mut mgr =
+                                        this.manager.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = mgr.select_workspace(ws_id);
+                                    drop(mgr);
+                                    this.rename_edit = None;
+                                    if ev.click_count >= 2 {
+                                        this.begin_rename(ws_id, &ws_name);
+                                    }
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }),
+                            )
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(Space::xs())
                             .text_xs()
-                            .text_color(t.text_muted())
-                            .child("WORKSPACES")
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(Space::sm())
-                                    .child(format!("{}", workspaces.len()))
+                                    .gap(px(6.))
                                     .child(
                                         div()
-                                            .id("ws-new")
-                                            .px(Space::xs())
-                                            .rounded(Radius::sm())
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded(Radius::pill())
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
                                             .text_color(t.text_primary())
+                                            .child(self.sidebar_label(ws_id, &ws.name)),
+                                    )
+                                    .when(is_active, |el| {
+                                        el.when_some(branch, |el, b| {
+                                            el.child(div().text_color(t.text_muted()).child(b))
+                                        })
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(Space::xs())
+                                    .when_some(diff_label, |el, diff| {
+                                        el.child(
+                                            div()
+                                                .text_color(t.diff_add())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.show_diff = !this.show_diff;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(diff),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("ws-close", ws_id))
+                                            .px(px(3.))
+                                            .text_color(t.text_muted())
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(t.bg_card_active()))
-                                            .tooltip(tip(
-                                                t,
-                                                crate::shortcuts::tip(
-                                                    "New workspace",
-                                                    Some(AppShortcut::NewWorkspace),
-                                                ),
-                                            ))
+                                            .tooltip(tip(t, "Close workspace".to_string()))
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.spawn_new_workspace(window, cx)
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.close_workspace_by_id(ws_id, window, cx);
                                                 }),
                                             )
-                                            .child("+"),
+                                            .child("x"),
                                     ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-scroll")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap(Space::xs())
-                            .children(workspaces.iter().map(|ws| {
-                                let ws_id = ws.id;
-                                let ws_name = ws.name.clone();
-                                let is_active = Some(ws_id) == active_ws_id;
-                                let has_unread =
-                                    ws.panes.values().any(|p| p.notification.is_some());
-                                let branch = ws
-                                    .git
-                                    .as_ref()
-                                    .and_then(|g| g.branch.clone())
-                                    .or_else(|| ws.worktree_branch.clone())
-                                    .unwrap_or_else(|| "no-git".to_string());
-                                let diff_label = ws.git.as_ref().map_or_else(
-                                    || "+0 / -0".to_string(),
-                                    |g| format!("+{} / -{}", g.insertions, g.deletions),
-                                );
-
-                                div()
-                                    .p(Space::sm())
-                                    .rounded(Radius::md())
-                                    .bg(if is_active {
-                                        t.bg_card_active()
-                                    } else {
-                                        t.bg_card()
-                                    })
-                                    .border_1()
-                                    .border_color(if has_unread {
-                                        t.notify()
-                                    } else if is_active {
-                                        t.border_focus()
-                                    } else {
-                                        t.border()
-                                    })
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(
-                                            move |this, ev: &MouseDownEvent, window, cx| {
-                                                let mut mgr = this
-                                                    .manager
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
-                                                let _ = mgr.select_workspace(ws_id);
-                                                drop(mgr);
-                                                this.rename_edit = None;
-                                                if ev.click_count >= 2 {
-                                                    this.begin_rename(ws_id, &ws_name);
-                                                }
-                                                window.focus(&this.focus_handle, cx);
-                                                cx.notify();
-                                            },
-                                        ),
-                                    )
-                                    .flex()
-                                    .flex_col()
-                                    .gap(Space::xs())
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .justify_between()
-                                            .text_xs()
-                                            .text_color(t.text_primary())
-                                            .child(self.sidebar_label(ws_id, &ws.name))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .gap(Space::xs())
-                                                    .text_color(t.text_muted())
-                                                    .child(format!("{}p", ws.panes.len()))
-                                                    .child(
-                                                        div()
-                                                            .id(("ws-close", ws_id))
-                                                            .px(px(3.))
-                                                            .cursor_pointer()
-                                                            .tooltip(tip(
-                                                                t,
-                                                                "Close workspace".to_string(),
-                                                            ))
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.close_workspace_by_id(
-                                                                            ws_id, window, cx,
-                                                                        );
-                                                                    },
-                                                                ),
-                                                            )
-                                                            .child("x"),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .justify_between()
-                                            .text_xs()
-                                            .child(div().text_color(t.text_muted()).child(branch))
-                                            .child(
-                                                div()
-                                                    .text_color(t.diff_add())
-                                                    .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.show_diff = !this.show_diff;
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                    .child(diff_label),
-                                            ),
-                                    )
-                            })),
-                    ),
+                            )
+                    })),
             )
             .into_any_element()
+    }
+
+    pub(super) fn render_compact_sidebar(
+        &self,
+        workspaces: &[Workspace],
+        active_ws_id: Option<WorkspaceId>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = self.theme;
+        div()
+            .w(px(48.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(t.bg_sidebar())
+            .border_r_1()
+            .border_color(t.border())
+            .flex()
+            .flex_col()
+            .items_center()
+            .py(Space::sm())
+            .gap(Space::xs())
+            .child(
+                div()
+                    .id("compact-sidebar-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(workspaces.iter().map(|ws| {
+                        let ws_id = ws.id;
+                        let is_active = Some(ws_id) == active_ws_id;
+                        let has_unread = ws.panes.values().any(|p| p.notification.is_some());
+                        let has_agent = ws.panes.values().any(|p| p.agent.is_some());
+                        let is_worktree = ws.worktree_branch.is_some();
+                        let initials = workspace_initials(&ws.name);
+                        let micro_badge = if is_worktree {
+                            Some("⎇")
+                        } else if has_agent {
+                            Some("✦")
+                        } else {
+                            None
+                        };
+                        let branch = ws
+                            .git
+                            .as_ref()
+                            .and_then(|g| g.branch.clone())
+                            .or_else(|| ws.worktree_branch.clone());
+                        let mut tip_text = ws.name.clone();
+                        if let Some(b) = branch {
+                            tip_text.push_str(&format!(" · {b}"));
+                        }
+                        if let Some(g) = ws.git.as_ref() {
+                            if g.insertions > 0 || g.deletions > 0 {
+                                tip_text
+                                    .push_str(&format!(" (+{} -{})", g.insertions, g.deletions));
+                            }
+                        }
+
+                        div()
+                            .id(("ws-compact", ws_id))
+                            .relative()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .rounded(Radius::sm())
+                            .bg(if is_active {
+                                t.bg_card_active()
+                            } else {
+                                t.bg_card()
+                            })
+                            .border_1()
+                            .border_color(if has_unread {
+                                t.notify()
+                            } else if is_active {
+                                t.border_focus()
+                            } else {
+                                t.border()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family("Consolas")
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(if is_active {
+                                t.text_primary()
+                            } else {
+                                t.text_secondary()
+                            })
+                            .cursor_pointer()
+                            .tooltip(tip(t, tip_text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    let mut mgr =
+                                        this.manager.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = mgr.select_workspace(ws_id);
+                                    drop(mgr);
+                                    this.rename_edit = None;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(initials)
+                            .when_some(micro_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(1.))
+                                        .right(px(2.))
+                                        .text_color(t.text_muted())
+                                        .text_size(px(9.))
+                                        .line_height(px(9.))
+                                        .child(badge),
+                                )
+                            })
+                            .when(has_unread, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-2.))
+                                        .right(px(-2.))
+                                        .w(px(7.))
+                                        .h(px(7.))
+                                        .rounded(Radius::pill())
+                                        .bg(crate::theme::warm_orange(0xff)),
+                                )
+                            })
+                    })),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_initials;
+
+    #[test]
+    fn workspace_initials_derives_two_letter_monograms() {
+        assert_eq!(workspace_initials("hyperglass-gpui"), "HG");
+        assert_eq!(workspace_initials("zmux"), "ZM");
+        assert_eq!(workspace_initials("workspace-2"), "W2");
+        assert_eq!(workspace_initials("api_worker/main"), "AW");
+        assert_eq!(workspace_initials("---"), "WS");
     }
 }

@@ -245,7 +245,7 @@ fn theme_is_pure_black_and_gray_with_toggleable_frosted_glass() {
     let frosted = Theme::from_frosted(true);
     assert_eq!(
         frosted.window_background(),
-        WindowBackgroundAppearance::Blurred
+        WindowBackgroundAppearance::FrostedLiquidGlass
     );
     // Frosted surfaces must be genuinely translucent so OS Acrylic/Mica blur is visible.
     assert!(frosted.bg_base_alpha() <= 0x80);
@@ -273,14 +273,19 @@ fn theme_is_pure_black_and_gray_with_toggleable_frosted_glass() {
 #[test]
 fn ui_prefs_persist_frosted_toggle_and_default_cleanly() {
     let dir = tempdir().unwrap();
-    assert_eq!(load_ui_prefs(dir.path()), UiPrefs { frosted: false });
+    assert_eq!(load_ui_prefs(dir.path()), UiPrefs::default());
 
-    save_ui_prefs(dir.path(), &UiPrefs { frosted: true }).unwrap();
-    assert_eq!(load_ui_prefs(dir.path()), UiPrefs { frosted: true });
+    let custom = UiPrefs {
+        frosted: true,
+        opacity_pct: 25,
+        glass_style: zmux::theme::GlassStyle::Liquid,
+    };
+    save_ui_prefs(dir.path(), &custom).unwrap();
+    assert_eq!(load_ui_prefs(dir.path()), custom);
 
     // Corrupted ui.json falls back cleanly without panicking.
     std::fs::write(dir.path().join("ui.json"), "not valid json").unwrap();
-    assert_eq!(load_ui_prefs(dir.path()), UiPrefs { frosted: false });
+    assert_eq!(load_ui_prefs(dir.path()), UiPrefs::default());
 }
 
 #[test]

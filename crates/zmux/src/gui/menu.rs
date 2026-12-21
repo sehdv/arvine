@@ -359,18 +359,6 @@ impl ZmuxView {
                     )
                     .child(
                         icon(
-                            "◈",
-                            self.theme.frosted,
-                            "tb-glass",
-                            chord_tip("Frosted glass", Some(AppShortcut::ToggleFrost)),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.toggle_frosted(window, cx)),
-                        ),
-                    )
-                    .child(
-                        icon(
                             "▦",
                             self.show_barn,
                             "tb-barn",

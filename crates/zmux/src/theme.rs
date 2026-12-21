@@ -49,17 +49,46 @@ impl Radius {
     }
 }
 
+pub const DEFAULT_OPACITY_PCT: u8 = 36;
+
+fn default_opacity_pct() -> u8 {
+    DEFAULT_OPACITY_PCT
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassStyle {
+    #[default]
+    FrostedLiquid,
+    Liquid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPrefs {
     pub frosted: bool,
+    #[serde(default = "default_opacity_pct")]
+    pub opacity_pct: u8,
+    #[serde(default)]
+    pub glass_style: GlassStyle,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            frosted: false,
+            opacity_pct: DEFAULT_OPACITY_PCT,
+            glass_style: GlassStyle::FrostedLiquid,
+        }
+    }
 }
 
 /// Pure neutral black & gray palette (zero blue tint: every structural surface has R == G == B).
-/// In frosted mode, surfaces drop to genuine translucency (47%–66% alpha) with specular white
-/// hairline borders so OS Acrylic/Mica blur is unmistakably visible behind the window.
+/// In frosted mode, surfaces drop to genuine translucency scaled by `opacity_pct` with specular
+/// white hairline borders so liquid glass blur & refraction show cleanly behind the window.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub frosted: bool,
+    pub opacity_pct: u8,
+    pub glass_style: GlassStyle,
 }
 
 // Structural pure-neutral hex colors (strictly R == G == B).
@@ -89,39 +118,61 @@ const DIFF_HUNK_HEX: u32 = 0xa3a3a3;
 
 impl Theme {
     pub fn from_frosted(frosted: bool) -> Self {
-        Self { frosted }
+        Self {
+            frosted,
+            opacity_pct: DEFAULT_OPACITY_PCT,
+            glass_style: GlassStyle::FrostedLiquid,
+        }
+    }
+
+    pub fn from_prefs(prefs: UiPrefs) -> Self {
+        Self {
+            frosted: prefs.frosted,
+            opacity_pct: prefs.opacity_pct.min(100),
+            glass_style: prefs.glass_style,
+        }
+    }
+
+    pub fn to_prefs(&self) -> UiPrefs {
+        UiPrefs {
+            frosted: self.frosted,
+            opacity_pct: self.opacity_pct.min(100),
+            glass_style: self.glass_style,
+        }
     }
 
     pub fn window_background(&self) -> WindowBackgroundAppearance {
         if self.frosted {
-            WindowBackgroundAppearance::Blurred
+            match self.glass_style {
+                GlassStyle::FrostedLiquid => WindowBackgroundAppearance::FrostedLiquidGlass,
+                GlassStyle::Liquid => WindowBackgroundAppearance::LiquidGlass,
+            }
         } else {
             WindowBackgroundAppearance::Opaque
         }
     }
 
-    pub fn bg_base_alpha(&self) -> u8 {
-        if self.frosted {
-            0x78
-        } else {
-            0xff
+    fn scaled_alpha(&self, boost_pct: u8) -> u8 {
+        if !self.frosted {
+            return 0xff;
         }
+        let pct = self.opacity_pct.saturating_add(boost_pct).min(100);
+        ((u16::from(pct) * 255) / 100) as u8
+    }
+
+    pub fn bg_base_alpha(&self) -> u8 {
+        if !self.frosted {
+            return 0xff;
+        }
+        ((u32::from(self.opacity_pct.min(100)) * 255 * 45) / 10_000) as u8
     }
 
     pub fn bg_sidebar_alpha(&self) -> u8 {
-        if self.frosted {
-            0x96
-        } else {
-            0xff
-        }
+        self.scaled_alpha(10)
     }
 
     pub fn bg_pane_alpha(&self) -> u8 {
-        if self.frosted {
-            0x8c
-        } else {
-            0xff
-        }
+        self.scaled_alpha(0)
     }
 
     pub fn bg_base(&self) -> Rgba {
@@ -129,7 +180,7 @@ impl Theme {
     }
 
     pub fn bg_menubar(&self) -> Rgba {
-        with_alpha(BG_MENUBAR_HEX, if self.frosted { 0xa8 } else { 0xff })
+        with_alpha(BG_MENUBAR_HEX, self.scaled_alpha(6))
     }
 
     pub fn bg_sidebar(&self) -> Rgba {
@@ -137,7 +188,7 @@ impl Theme {
     }
 
     pub fn bg_panel(&self) -> Rgba {
-        with_alpha(BG_PANEL_HEX, if self.frosted { 0xa8 } else { 0xff })
+        with_alpha(BG_PANEL_HEX, self.scaled_alpha(12))
     }
 
     /// Dropdown menus stay opaque even when frosted so text behind never shows through.
@@ -150,15 +201,15 @@ impl Theme {
     }
 
     pub fn bg_header(&self) -> Rgba {
-        with_alpha(BG_HEADER_HEX, if self.frosted { 0xa4 } else { 0xff })
+        with_alpha(BG_HEADER_HEX, self.scaled_alpha(4))
     }
 
     pub fn bg_card(&self) -> Rgba {
-        with_alpha(BG_CARD_HEX, if self.frosted { 0x9c } else { 0xff })
+        with_alpha(BG_CARD_HEX, self.scaled_alpha(6))
     }
 
     pub fn bg_card_active(&self) -> Rgba {
-        with_alpha(BG_CARD_ACTIVE_HEX, if self.frosted { 0xc0 } else { 0xff })
+        with_alpha(BG_CARD_ACTIVE_HEX, self.scaled_alpha(18))
     }
 
     pub fn border(&self) -> Rgba {
