@@ -87,7 +87,13 @@ pub fn map_keystroke(
 
     // Special terminal keys.
     match lower.as_str() {
-        "enter" => return InputAction::WritePty(b"\r".to_vec()),
+        "enter" => {
+            return InputAction::WritePty(if shift && !control && !alt {
+                b"\x1b[13;2u".to_vec()
+            } else {
+                b"\r".to_vec()
+            });
+        }
         "backspace" => {
             return InputAction::WritePty(if alt && !control {
                 b"\x1b\x7f".to_vec()
@@ -174,4 +180,21 @@ pub fn insert_cursor_marker(line: &str, cursor_col: usize) -> String {
         out.push('█');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_enter_emits_kitty_csi_u_and_plain_enter_emits_cr() {
+        assert_eq!(
+            map_keystroke("enter", None, false, true, false),
+            InputAction::WritePty(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(
+            map_keystroke("enter", None, false, false, false),
+            InputAction::WritePty(b"\r".to_vec())
+        );
+    }
 }

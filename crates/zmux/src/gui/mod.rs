@@ -535,7 +535,11 @@ impl ZmuxView {
         cx.notify();
     }
 
-    pub(super) fn spawn_worktree_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn spawn_worktree_workspace(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.begin_new_worktree(cx);
     }
 

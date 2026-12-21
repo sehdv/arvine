@@ -390,10 +390,7 @@ impl ZmuxView {
                         )
                     })
                     .children(worktrees.iter().take(3).enumerate().map(|(i, wt)| {
-                        let label = wt
-                            .branch
-                            .clone()
-                            .unwrap_or_else(|| "detached".to_string());
+                        let label = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
                         let wt_click = wt.clone();
                         div()
                             .id(("ov-wt-item", i))

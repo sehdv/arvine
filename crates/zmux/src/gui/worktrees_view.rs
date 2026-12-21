@@ -16,7 +16,7 @@ use super::ZmuxView;
 use crate::theme::{warm_orange, Radius, Space};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum WorktreeInputOutcome {
+pub enum WorktreeInputOutcome {
     Continue,
     Submit(String),
     Cancel,
@@ -115,12 +115,7 @@ impl ZmuxView {
         true
     }
 
-    fn create_worktree_async(
-        &mut self,
-        slug: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn create_worktree_async(&mut self, slug: String, window: &mut Window, cx: &mut Context<Self>) {
         let base_cwd = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             super::cwd::active_pane_cwd(&mgr)
@@ -386,7 +381,9 @@ impl ZmuxView {
                             div()
                                 .text_size(px(10.))
                                 .text_color(t.text_muted())
-                                .child(format!("NEW WORKTREE ({preview}) · Enter to create, Esc to cancel")),
+                                .child(format!(
+                                    "NEW WORKTREE ({preview}) · Enter to create, Esc to cancel"
+                                )),
                         )
                         .child(
                             div()
