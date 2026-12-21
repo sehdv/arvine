@@ -7,6 +7,7 @@ mod mail_wake;
 mod menu;
 mod mouse;
 use mouse::wire_pane_mouse;
+mod overview;
 mod pane_header;
 mod pane_io;
 mod panels;
@@ -39,7 +40,6 @@ use zmux_mux::workspace::{
 use zmux_pty::{PtyConfig, PtySession, ScreenSnapshot};
 
 use crate::layout::compute_pane_grid_sizes;
-use crate::menu_state::{escape_layer, Layer};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
 use crate::palette::{
     build_palette_entries, filter_palette, PaletteAction, MAX_VISIBLE_PALETTE_ITEMS,
@@ -63,13 +63,12 @@ pub(super) struct ZmuxView {
     pub(super) ptys: Arc<Mutex<BTreeMap<PaneId, PtySession>>>,
     /// Panes whose process failed to start; never retried until the pane closes.
     pub(super) spawn_failures: Arc<Mutex<BTreeMap<PaneId, String>>>,
-    pub(super) show_barn: bool,
+    pub(super) show_overview: bool,
+    pub(super) overview_page: overview::OverviewPage,
     pub(super) barn_tab: panels::BarnTab,
     pub(super) feed_filter: Option<u64>,
-    pub(super) show_whiteboard: bool,
     pub(super) wb_pinned_only: bool,
     pub(super) selected_wb_note: Option<String>,
-    pub(super) show_diff: bool,
     pub(super) selected_diff_file: Option<String>,
     pub(super) show_palette: bool,
     pub(super) show_menu: bool,
@@ -211,13 +210,12 @@ impl ZmuxView {
             manager,
             ptys,
             spawn_failures,
-            show_barn: false,
+            show_overview: false,
+            overview_page: overview::OverviewPage::Home,
             barn_tab: panels::BarnTab::default(),
             feed_filter: None,
-            show_whiteboard: false,
             wb_pinned_only: false,
             selected_wb_note: None,
-            show_diff: false,
             selected_diff_file: None,
             show_palette: false,
             show_menu: false,
@@ -713,12 +711,10 @@ impl ZmuxView {
                 }
             }
             PaletteAction::ToggleBarn => {
-                self.show_barn = !self.show_barn;
-                cx.notify();
+                self.open_overview_page(overview::OverviewPage::Barn, cx);
             }
             PaletteAction::ToggleDiff => {
-                self.show_diff = !self.show_diff;
-                cx.notify();
+                self.open_overview_page(overview::OverviewPage::Diff, cx);
             }
             PaletteAction::ToggleGlass => self.toggle_frosted(window, cx),
             PaletteAction::ToggleSync => {
@@ -900,6 +896,7 @@ impl ZmuxView {
                 cx.notify();
                 return;
             }
+
             if self.show_view_settings {
                 self.show_view_settings = false;
                 if self.dragging_opacity {
@@ -909,24 +906,9 @@ impl ZmuxView {
                 cx.notify();
                 return;
             }
-            let drawers = !self.zen_mode;
-            let layer = escape_layer(
-                self.show_menu,
-                self.show_diff && drawers,
-                self.show_barn && drawers,
-            );
-            if drawers && self.show_whiteboard && !self.show_diff {
-                self.show_whiteboard = false;
-                cx.notify();
-                return;
-            }
-            match layer {
-                Some(Layer::Menu) => self.show_menu = false,
-                Some(Layer::Diff) => self.show_diff = false,
-                Some(Layer::Barn) => self.show_barn = false,
-                None => {}
-            }
-            if layer.is_some() {
+            if !self.zen_mode && self.show_overview {
+                self.show_overview = false;
+                self.overview_page = overview::OverviewPage::Home;
                 cx.notify();
                 return;
             }
@@ -987,12 +969,10 @@ impl ZmuxView {
                 }
             }
             AppShortcut::ToggleDiff => {
-                self.show_diff = !self.show_diff;
-                cx.notify();
+                self.open_overview_page(overview::OverviewPage::Diff, cx);
             }
             AppShortcut::ToggleBarn => {
-                self.show_barn = !self.show_barn;
-                cx.notify();
+                self.open_overview_page(overview::OverviewPage::Barn, cx);
             }
             AppShortcut::TogglePalette => self.toggle_palette(cx),
             AppShortcut::ToggleFrost => self.toggle_frosted(window, cx),
@@ -1024,15 +1004,6 @@ impl ZmuxView {
             } else {
                 SIDEBAR_COMPACT_W_PX
             };
-            if self.show_barn {
-                canvas_w -= panels::BARN_DRAWER_W_PX;
-            }
-            if self.show_whiteboard {
-                canvas_w -= whiteboard_view::WHITEBOARD_DRAWER_W_PX;
-            }
-            if self.show_diff {
-                canvas_w -= diff_view::DIFF_DRAWER_W_PX;
-            }
         }
         let canvas_h = f32::from(vp.height) - MENUBAR_PX - STATUS_BAR_PX;
         let desired = compute_pane_grid_sizes(layout, canvas_w, canvas_h);
@@ -1311,16 +1282,6 @@ impl Render for ZmuxView {
                 ),
         );
 
-        if !self.zen_mode && self.show_barn {
-            body = body.child(self.render_barn_drawer(active_ws.as_ref(), cx));
-        }
-        if !self.zen_mode && self.show_whiteboard {
-            body = body.child(self.render_whiteboard_drawer(active_ws.as_ref(), cx));
-        }
-        if !self.zen_mode && self.show_diff {
-            body = body.child(self.render_diff_drawer(active_ws.as_ref(), cx));
-        }
-
         let status_bar = self.render_status_bar(status_left, cx);
 
         let mut root = div()
@@ -1379,6 +1340,10 @@ impl Render for ZmuxView {
             .child(menubar)
             .child(body)
             .child(status_bar);
+
+        if !self.zen_mode && self.show_overview {
+            root = root.child(self.render_floating_overview(active_ws.as_ref(), cx));
+        }
 
         if self.show_view_settings {
             root = root.child(self.render_view_settings_popover(cx));

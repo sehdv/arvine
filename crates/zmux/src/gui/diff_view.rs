@@ -3,12 +3,11 @@
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 use zmux_mux::workspace::Workspace;
 
-use super::tooltips::tip;
 use super::ZmuxView;
 use crate::theme::{Radius, Space, Theme};
 
-/// Drawer width in px (used for both rendering and PTY canvas sizing).
-pub(super) const DIFF_DRAWER_W_PX: f32 = 440.0;
+/// Content width in px used for calculating the diff summary bar.
+const DIFF_DRAWER_W_PX: f32 = 460.0;
 const MAX_RENDERED_LINES: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,13 +254,10 @@ impl ZmuxView {
 
         div()
             .id("diff-scroll")
-            .w(px(DIFF_DRAWER_W_PX))
-            .flex_shrink_0()
-            .h_full()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
             .overflow_y_scroll()
-            .bg(t.bg_panel())
-            .border_l_1()
-            .border_color(t.border())
             .p(Space::md())
             .flex()
             .flex_col()
@@ -307,26 +303,6 @@ impl ZmuxView {
                                         .child(format!("-{total_del}")),
                                 )
                             }),
-                    )
-                    .child(
-                        div()
-                            .id("diff-close")
-                            .px(Space::sm())
-                            .py(px(2.))
-                            .rounded(Radius::sm())
-                            .text_color(t.text_muted())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()).text_color(t.text_primary()))
-                            .tooltip(tip(t, "Close (Esc)".to_string()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.show_diff = false;
-                                    cx.notify();
-                                }),
-                            )
-                            .child("✕"),
                     ),
             )
             .when(total_ins > 0 || total_del > 0, |el| {

@@ -121,7 +121,7 @@ fn opacity_slider_drag_handles_mouse_up_out_pressed_button_and_escape() {
     let esc_section = between(
         &src,
         "if self.show_view_settings {",
-        "let drawers = !self.zen_mode;",
+        "if !self.zen_mode && self.show_overview {",
     );
     assert!(
         esc_section.contains("dragging_opacity"),
@@ -215,6 +215,7 @@ fn revamped_drawers_and_settings_menus_wire_all_controls() {
         "vs-opacity-preset",
         "vs-sidebar-pin",
         "vs-zen-toggle",
+        "vs-drawer-overview",
         "vs-drawer-barn",
         "vs-drawer-board",
         "vs-drawer-diff",
@@ -228,26 +229,29 @@ fn revamped_drawers_and_settings_menus_wire_all_controls() {
     let menu = read("src/gui/menu.rs");
     for token in [
         "app-menu-dropdown",
+        "MenuItem::Overview",
         "MenuItem::Whiteboard",
         "MenuItem::ViewSettings",
-        "tb-whiteboard",
+        "tb-overview",
     ] {
         assert!(menu.contains(token), "menu.rs missing `{token}`");
     }
 
-    let mod_src = read("src/gui/mod.rs");
-    for width_const in [
-        "BARN_DRAWER_W_PX",
-        "WHITEBOARD_DRAWER_W_PX",
-        "DIFF_DRAWER_W_PX",
+    let ov = read("src/gui/overview.rs");
+    for token in [
+        "floating-overview",
+        "overview-back",
+        "overview-close",
+        "render_diff_drawer",
+        "render_whiteboard_drawer",
+        "render_barn_drawer",
     ] {
-        assert!(
-            mod_src.contains(width_const),
-            "mod.rs should account for {width_const} in PTY layout sizing"
-        );
+        assert!(ov.contains(token), "overview.rs missing `{token}`");
     }
+
+    let mod_src = read("src/gui/mod.rs");
     assert!(
-        mod_src.contains("render_whiteboard_drawer"),
-        "mod.rs must render whiteboard drawer when show_whiteboard is enabled"
+        mod_src.contains("render_floating_overview"),
+        "mod.rs must render the floating Overview panel when show_overview is enabled"
     );
 }

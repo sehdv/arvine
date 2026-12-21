@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window};
 
+use crate::gui::overview::OverviewPage;
 use crate::gui::{panels, tooltips, ZmuxView, STATUS_BAR_PX};
 use crate::shortcuts::{leader_hint, leader_live};
 use crate::theme::{save_ui_prefs, warm_orange, GlassStyle, Radius, Space};
@@ -520,30 +521,55 @@ impl ZmuxView {
                             .flex_row()
                             .gap(Space::xs())
                             .child(
-                                chip("vs-drawer-barn", "▦ Barn", self.show_barn).on_mouse_down(
+                                chip(
+                                    "vs-drawer-overview",
+                                    "Overview",
+                                    self.show_overview && self.overview_page == OverviewPage::Home,
+                                )
+                                .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
-                                        this.show_barn = !this.show_barn;
-                                        cx.notify();
+                                        this.open_overview_page(OverviewPage::Home, cx);
                                     }),
                                 ),
                             )
                             .child(
-                                chip("vs-drawer-board", "◫ Board", self.show_whiteboard)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.show_whiteboard = !this.show_whiteboard;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                chip("vs-drawer-diff", "± Diff", self.show_diff).on_mouse_down(
+                                chip(
+                                    "vs-drawer-barn",
+                                    "Barn",
+                                    self.show_overview && self.overview_page == OverviewPage::Barn,
+                                )
+                                .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
-                                        this.show_diff = !this.show_diff;
-                                        cx.notify();
+                                        this.open_overview_page(OverviewPage::Barn, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                chip(
+                                    "vs-drawer-board",
+                                    "Board",
+                                    self.show_overview
+                                        && self.overview_page == OverviewPage::Whiteboard,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_overview_page(OverviewPage::Whiteboard, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                chip(
+                                    "vs-drawer-diff",
+                                    "Diff",
+                                    self.show_overview && self.overview_page == OverviewPage::Diff,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_overview_page(OverviewPage::Diff, cx);
                                     }),
                                 ),
                             ),

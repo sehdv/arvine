@@ -1,9 +1,11 @@
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window, WindowControlArea};
 use zmux_mux::workspace::{AgentKind, SplitAxis, Workspace};
 
+use crate::gui::overview::OverviewPage;
 use crate::gui::panels::render_zmux_mark;
 use crate::gui::tooltips::tip as tip_for;
 use crate::gui::ZmuxView;
+use crate::mail_view::{rows as mail_rows, unread_count};
 use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
 use crate::shortcuts::{label as chord_label, tip as chord_tip};
 use crate::terminal_input::AppShortcut;
@@ -19,6 +21,7 @@ enum MenuItem {
     Sync,
     Zoom,
     Frosted,
+    Overview,
     ViewSettings,
     Zen,
     Barn,
@@ -78,6 +81,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
     (
         "VIEW",
         &[
+            (MenuItem::Overview, "◫", "Overview", None),
             (
                 MenuItem::Frosted,
                 "◈",
@@ -97,7 +101,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
                 "Workspace Barn",
                 Some(AppShortcut::ToggleBarn),
             ),
-            (MenuItem::Whiteboard, "◫", "Whiteboard", None),
+            (MenuItem::Whiteboard, "✎", "Whiteboard", None),
             (
                 MenuItem::Diff,
                 "±",
@@ -119,11 +123,12 @@ impl ZmuxView {
             MenuItem::Sync => self.sync_input = !self.sync_input,
             MenuItem::Zoom => self.toggle_zoom(cx),
             MenuItem::Frosted => self.toggle_frosted(window, cx),
+            MenuItem::Overview => self.open_overview_page(OverviewPage::Home, cx),
             MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
             MenuItem::Zen => self.zen_mode = !self.zen_mode,
-            MenuItem::Barn => self.show_barn = !self.show_barn,
-            MenuItem::Whiteboard => self.show_whiteboard = !self.show_whiteboard,
-            MenuItem::Diff => self.show_diff = !self.show_diff,
+            MenuItem::Barn => self.open_overview_page(OverviewPage::Barn, cx),
+            MenuItem::Whiteboard => self.open_overview_page(OverviewPage::Whiteboard, cx),
+            MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),
             MenuItem::Quit => cx.quit(),
         }
         self.show_menu = menu_after(self.show_menu, MenuEvent::ItemActivated);
@@ -135,11 +140,14 @@ impl ZmuxView {
             MenuItem::Sync => self.sync_input,
             MenuItem::Zoom => self.zoomed_pane.is_some(),
             MenuItem::Frosted => self.theme.frosted,
+            MenuItem::Overview => self.show_overview,
             MenuItem::ViewSettings => self.show_view_settings,
             MenuItem::Zen => self.zen_mode,
-            MenuItem::Barn => self.show_barn,
-            MenuItem::Whiteboard => self.show_whiteboard,
-            MenuItem::Diff => self.show_diff,
+            MenuItem::Barn => self.show_overview && self.overview_page == OverviewPage::Barn,
+            MenuItem::Whiteboard => {
+                self.show_overview && self.overview_page == OverviewPage::Whiteboard
+            }
+            MenuItem::Diff => self.show_overview && self.overview_page == OverviewPage::Diff,
             _ => false,
         }
     }
@@ -177,6 +185,10 @@ impl ZmuxView {
                 .tooltip(tip_for(t, tip))
                 .child(glyph)
         };
+        let overview_unread = active_ws.map_or(0, |w| {
+            let all: Vec<_> = w.mailbox.iter().cloned().collect();
+            unread_count(&mail_rows(&all, w.active_pane))
+        });
         let (crumb, agent) = match active_ws {
             Some(w) => {
                 let branch = w
@@ -377,49 +389,35 @@ impl ZmuxView {
                         ),
                     )
                     .child(
-                        icon(
-                            "▦",
-                            self.show_barn,
-                            "tb-barn",
-                            chord_tip("Barn", Some(AppShortcut::ToggleBarn)),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_barn = !this.show_barn;
-                                cx.notify();
+                        div()
+                            .relative()
+                            .child(
+                                icon(
+                                    "◫",
+                                    self.show_overview,
+                                    "tb-overview",
+                                    "Overview (Diff · Whiteboard · Barn)".to_string(),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_overview = !this.show_overview;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .when(overview_unread > 0, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.))
+                                        .right(px(2.))
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded(Radius::pill())
+                                        .bg(warm_orange(0xff)),
+                                )
                             }),
-                        ),
-                    )
-                    .child(
-                        icon(
-                            "◫",
-                            self.show_whiteboard,
-                            "tb-whiteboard",
-                            "Whiteboard".to_string(),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_whiteboard = !this.show_whiteboard;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        icon(
-                            "±",
-                            self.show_diff,
-                            "tb-diff",
-                            chord_tip("Git diff", Some(AppShortcut::ToggleDiff)),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_diff = !this.show_diff;
-                                cx.notify();
-                            }),
-                        ),
                     )
                     .when(os == Os::MacOs, |el| el.pr(Space::md()))
                     .children(controls_for(os).into_iter().map(|c| {

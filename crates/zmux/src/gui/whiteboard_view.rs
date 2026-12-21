@@ -11,9 +11,6 @@ use super::tooltips::tip;
 use super::ZmuxView;
 use crate::theme::{warm_orange, Radius, Space, Theme};
 
-/// Drawer width in px (used for both rendering and PTY canvas sizing).
-pub(super) const WHITEBOARD_DRAWER_W_PX: f32 = 360.0;
-
 fn current_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -354,13 +351,10 @@ impl ZmuxView {
 
         div()
             .id("whiteboard-scroll")
-            .w(px(WHITEBOARD_DRAWER_W_PX))
-            .flex_shrink_0()
-            .h_full()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
             .overflow_y_scroll()
-            .bg(t.bg_panel())
-            .border_l_1()
-            .border_color(t.border())
             .p(Space::md())
             .flex()
             .flex_col()
@@ -441,29 +435,7 @@ impl ZmuxView {
                                             ),
                                     )
                                 })
-                            })
-                            .child(
-                                div()
-                                    .id("whiteboard-close")
-                                    .px(Space::sm())
-                                    .py(px(2.))
-                                    .rounded(Radius::sm())
-                                    .text_color(t.text_muted())
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(t.bg_card_active()).text_color(t.text_primary())
-                                    })
-                                    .tooltip(tip(t, "Close (Esc)".to_string()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.show_whiteboard = false;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("✕"),
-                            ),
+                            }),
                     ),
             )
             .when(visible_notes.is_empty(), |el| {
