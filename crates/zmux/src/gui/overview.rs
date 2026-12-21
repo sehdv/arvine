@@ -3,6 +3,7 @@
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 use zmux_mux::workspace::{AgentKind, Workspace};
 
+use super::diff_view::DiffTab;
 use super::feed_view::{self, parse_feed_entries};
 use super::panels::non_feed_barn_notes;
 use super::tooltips::tip_shortcut;
@@ -26,6 +27,7 @@ pub enum OverviewPage {
     #[default]
     Home,
     Diff,
+    Worktrees,
     Whiteboard,
     Barn,
 }
@@ -35,6 +37,7 @@ impl OverviewPage {
         match self {
             Self::Home => "Overview",
             Self::Diff => "Git Diff",
+            Self::Worktrees => "Worktrees",
             Self::Whiteboard => "Whiteboard",
             Self::Barn => "Barn & Mail",
         }
@@ -46,6 +49,7 @@ pub fn overview_panel_width(page: OverviewPage) -> f32 {
     match page {
         OverviewPage::Home => 316.0,
         OverviewPage::Diff => 460.0,
+        OverviewPage::Worktrees => 400.0,
         OverviewPage::Whiteboard | OverviewPage::Barn => 372.0,
     }
 }
@@ -216,6 +220,8 @@ impl ZmuxView {
         let t = self.theme;
         let git = active_ws.and_then(|w| w.git.as_ref());
         let git_files = git.map(|g| g.files.clone()).unwrap_or_default();
+        let worktrees = active_ws.map(|w| w.worktrees.clone()).unwrap_or_default();
+        let prs = active_ws.map(|w| w.prs.clone()).unwrap_or_default();
 
         let wb_notes: Vec<_> = active_ws
             .map(|w| {
@@ -353,6 +359,169 @@ impl ZmuxView {
                     }))
                     .when(!git_files.is_empty(), |el| {
                         el.child(see_all_link(t, "ov-see-diff", OverviewPage::Diff, cx))
+                    }),
+            )
+            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(
+                div()
+                    .p(Space::md())
+                    .flex()
+                    .flex_col()
+                    .gap(Space::xs())
+                    .child(clickable_section_header(
+                        t,
+                        SectionHeaderSpec {
+                            id: "ov-open-worktrees",
+                            title: "Worktrees",
+                            count: worktrees.len(),
+                            highlight: false,
+                            shortcut: None,
+                            target: OverviewPage::Worktrees,
+                        },
+                        cx,
+                    ))
+                    .when(worktrees.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px(Space::xs())
+                                .py(px(3.))
+                                .text_color(t.text_muted())
+                                .child("No git worktrees"),
+                        )
+                    })
+                    .children(worktrees.iter().take(3).enumerate().map(|(i, wt)| {
+                        let label = wt
+                            .branch
+                            .clone()
+                            .unwrap_or_else(|| "detached".to_string());
+                        let wt_click = wt.clone();
+                        div()
+                            .id(("ov-wt-item", i))
+                            .px(Space::xs())
+                            .py(px(3.))
+                            .rounded(Radius::sm())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(Space::xs())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_card_active()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_or_switch_worktree(wt_click.clone(), window, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family("Consolas")
+                                    .text_color(t.text_primary())
+                                    .child(label),
+                            )
+                            .when(wt.is_main, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(t.text_muted())
+                                        .child("main"),
+                                )
+                            })
+                    }))
+                    .when(!worktrees.is_empty(), |el| {
+                        el.child(see_all_link(t, "ov-see-wt", OverviewPage::Worktrees, cx))
+                    }),
+            )
+            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(
+                div()
+                    .p(Space::md())
+                    .flex()
+                    .flex_col()
+                    .gap(Space::xs())
+                    .child(clickable_section_header(
+                        t,
+                        SectionHeaderSpec {
+                            id: "ov-open-prs",
+                            title: "Pull Requests",
+                            count: prs.len(),
+                            highlight: false,
+                            shortcut: None,
+                            target: OverviewPage::Diff,
+                        },
+                        cx,
+                    ))
+                    .when(prs.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px(Space::xs())
+                                .py(px(3.))
+                                .text_color(t.text_muted())
+                                .child("No open pull requests"),
+                        )
+                    })
+                    .children(prs.iter().take(3).enumerate().map(|(i, pr)| {
+                        let url = pr.url.clone();
+                        div()
+                            .id(("ov-pr-item", i))
+                            .px(Space::xs())
+                            .py(px(3.))
+                            .rounded(Radius::sm())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(Space::xs())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_card_active()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    if let Some(valid) = crate::opener::validate_http_url(&url) {
+                                        cx.open_url(valid);
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_color(t.text_primary())
+                                    .child(format!("#{} {}", pr.number, pr.title)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(t.text_muted())
+                                    .child("↗"),
+                            )
+                    }))
+                    .when(!prs.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id("ov-see-prs")
+                                .px(Space::xs())
+                                .py(px(2.))
+                                .text_xs()
+                                .text_color(t.text_muted())
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(t.text_primary()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.diff_tab = DiffTab::PullRequests;
+                                        this.overview_page = OverviewPage::Diff;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("See all"),
+                        )
                     }),
             )
             .child(div().h(px(1.)).w_full().bg(t.border()))
@@ -689,6 +858,7 @@ impl ZmuxView {
         let body = match page {
             OverviewPage::Home => self.render_overview_home(active_ws, cx),
             OverviewPage::Diff => self.render_diff_drawer(active_ws, cx),
+            OverviewPage::Worktrees => self.render_worktrees_drawer(active_ws, cx),
             OverviewPage::Whiteboard => self.render_whiteboard_drawer(active_ws, cx),
             OverviewPage::Barn => self.render_barn_drawer(active_ws, cx),
         };

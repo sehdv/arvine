@@ -16,6 +16,7 @@ mod resize;
 mod tooltips;
 mod view_settings;
 mod whiteboard_view;
+mod worktrees_view;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -28,7 +29,7 @@ use gpui::{
     WindowOptions,
 };
 use zmux_mux::approval::Approvals;
-use zmux_mux::git::{allocate_worktree, inspect_git};
+use zmux_mux::git::{inspect_git, list_pull_requests, list_worktrees};
 use zmux_mux::ipc::IpcServer;
 use zmux_mux::osc::OscEvent;
 use zmux_mux::pane_io::PaneIo;
@@ -71,6 +72,9 @@ pub(super) struct ZmuxView {
     pub(super) wb_pinned_only: bool,
     pub(super) selected_wb_note: Option<String>,
     pub(super) selected_diff_file: Option<String>,
+    pub(super) diff_tab: diff_view::DiffTab,
+    pub(super) worktree_input: Option<worktrees_view::WorktreeInput>,
+    pub(super) worktree_status: Option<String>,
     pub(super) show_palette: bool,
     pub(super) show_menu: bool,
     pub(super) show_sidebar: bool,
@@ -219,6 +223,9 @@ impl ZmuxView {
             wb_pinned_only: false,
             selected_wb_note: None,
             selected_diff_file: None,
+            diff_tab: diff_view::DiffTab::default(),
+            worktree_input: None,
+            worktree_status: None,
             show_palette: false,
             show_menu: false,
             show_sidebar: false,
@@ -426,13 +433,27 @@ impl ZmuxView {
                 self.git_last = Some((id, now));
                 self.git_focus_gained = false;
                 let bg_mgr = Arc::clone(&self.manager);
-                // inspect_git spawns git children: keep it off the GPUI thread.
+                // inspect_git / list_worktrees / list_pull_requests spawn children: keep off GPUI thread.
                 self._runtime.spawn(async move {
-                    if let Ok(Ok(git)) =
-                        tokio::task::spawn_blocking(move || inspect_git(&cwd)).await
+                    if let Ok((git_res, wt_res, pr_res)) = tokio::task::spawn_blocking(move || {
+                        (
+                            inspect_git(&cwd),
+                            list_worktrees(&cwd),
+                            list_pull_requests(&cwd),
+                        )
+                    })
+                    .await
                     {
                         let mut m = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
-                        m.set_workspace_git(id, git);
+                        if let Ok(git) = git_res {
+                            m.set_workspace_git(id, git);
+                        }
+                        if let Ok(wts) = wt_res {
+                            m.set_workspace_worktrees(id, wts);
+                        }
+                        if let Ok(prs) = pr_res {
+                            m.set_workspace_prs(id, prs);
+                        }
                     }
                 });
             }
@@ -514,31 +535,8 @@ impl ZmuxView {
         cx.notify();
     }
 
-    pub(super) fn spawn_worktree_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (idx, live) = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            (mgr.workspaces().len() + 1, cwd::active_pane_cwd(&mgr))
-        };
-        let base_cwd = live
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let wt_name = format!("wt-{idx}");
-        let (cwd, wt_branch) = match allocate_worktree(&base_cwd, &wt_name) {
-            Ok(wt) => (wt.path, wt.branch),
-            Err(_) => (base_cwd, None),
-        };
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let (ws_id, _) = mgr.create_workspace(wt_name, cwd.clone());
-        if let Some(ws) = mgr.workspace_mut(ws_id) {
-            ws.worktree_branch = wt_branch;
-        }
-        if let Ok(git) = inspect_git(&cwd) {
-            mgr.set_workspace_git(ws_id, git);
-        }
-        drop(mgr);
-        self.poll_dirty_events();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
+    pub(super) fn spawn_worktree_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_new_worktree(cx);
     }
 
     pub(super) fn split_active(
@@ -893,6 +891,9 @@ impl ZmuxView {
             return;
         }
         if self.rename_key(event, window, cx) {
+            return;
+        }
+        if self.worktree_input_key(event, window, cx) {
             return;
         }
         if self.escape_closes_menu(event, cx) {

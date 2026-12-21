@@ -1,10 +1,19 @@
 //! Revamped Git Diff drawer: interactive changed-file filter, ratio bar, and line-numbered hunks.
 
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
+use zmux_mux::git::{repo_toplevel, CheckState};
 use zmux_mux::workspace::Workspace;
 
+use super::tooltips::tip;
 use super::ZmuxView;
-use crate::theme::{Radius, Space, Theme};
+use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DiffTab {
+    #[default]
+    Changes,
+    PullRequests,
+}
 
 /// Content width in px used for calculating the diff summary bar.
 const DIFF_DRAWER_W_PX: f32 = 460.0;
@@ -219,6 +228,8 @@ impl ZmuxView {
     ) -> gpui::AnyElement {
         let t = self.theme;
         let git = active_ws.and_then(|w| w.git.as_ref());
+        let prs = active_ws.map(|w| w.prs.clone()).unwrap_or_default();
+        let ws_cwd = active_ws.map(|w| w.cwd.clone());
         let branch = git
             .and_then(|g| g.branch.clone())
             .or_else(|| active_ws.and_then(|w| w.worktree_branch.clone()))
@@ -303,8 +314,166 @@ impl ZmuxView {
                                         .child(format!("-{total_del}")),
                                 )
                             }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("diff-tab-changes")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(Radius::sm())
+                                    .bg(if self.diff_tab == DiffTab::Changes {
+                                        t.bg_card_active()
+                                    } else {
+                                        t.bg_base()
+                                    })
+                                    .text_size(px(10.))
+                                    .text_color(if self.diff_tab == DiffTab::Changes {
+                                        t.text_primary()
+                                    } else {
+                                        t.text_muted()
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.diff_tab = DiffTab::Changes;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!("Changes ({})", files.len())),
+                            )
+                            .child(
+                                div()
+                                    .id("diff-tab-prs")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(Radius::sm())
+                                    .bg(if self.diff_tab == DiffTab::PullRequests {
+                                        t.bg_card_active()
+                                    } else {
+                                        t.bg_base()
+                                    })
+                                    .text_size(px(10.))
+                                    .text_color(if self.diff_tab == DiffTab::PullRequests {
+                                        t.text_primary()
+                                    } else {
+                                        t.text_muted()
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.diff_tab = DiffTab::PullRequests;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!("PRs ({})", prs.len())),
+                            ),
                     ),
             )
+            .when(self.diff_tab == DiffTab::PullRequests, |el| {
+                el.when(prs.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .p(Space::md())
+                            .rounded(Radius::md())
+                            .bg(t.bg_card())
+                            .border_1()
+                            .border_color(t.border())
+                            .text_color(t.text_muted())
+                            .child("No open pull requests (requires gh CLI)."),
+                    )
+                })
+                .children(prs.iter().enumerate().map(|(idx, pr)| {
+                    let url = pr.url.clone();
+                    let check_color = match pr.checks_state {
+                        CheckState::Passing => t.diff_add(),
+                        CheckState::Failing => t.diff_del(),
+                        CheckState::Pending => warm_yellow(0xff),
+                        CheckState::None => t.text_muted(),
+                    };
+                    div()
+                        .id(("diff-pr-card", idx))
+                        .p(Space::sm())
+                        .rounded(Radius::md())
+                        .bg(t.bg_card())
+                        .border_1()
+                        .border_color(t.border())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_card_active()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, _, cx| {
+                                if let Some(valid) = crate::opener::validate_http_url(&url) {
+                                    cx.open_url(valid);
+                                }
+                            }),
+                        )
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(Space::xs())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(Space::xs())
+                                        .child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded(Radius::pill())
+                                                .bg(check_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_color(warm_orange(0xff))
+                                                .child(format!("#{}", pr.number)),
+                                        )
+                                        .when(pr.is_draft, |d| {
+                                            d.child(
+                                                div()
+                                                    .px(px(4.))
+                                                    .rounded(Radius::sm())
+                                                    .bg(t.bg_base())
+                                                    .text_size(px(10.))
+                                                    .text_color(t.text_muted())
+                                                    .child("draft"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(t.text_muted())
+                                        .child("↗ Open"),
+                                ),
+                        )
+                        .child(div().text_color(t.text_primary()).child(pr.title.clone()))
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(10.))
+                                .text_color(t.text_muted())
+                                .child(pr.head_ref.clone()),
+                        )
+                }))
+            })
+            .when(self.diff_tab == DiffTab::Changes, |el| el
             .when(total_ins > 0 || total_del > 0, |el| {
                 el.child(
                     div()
@@ -394,6 +563,8 @@ impl ZmuxView {
                         .children(files.into_iter().enumerate().map(|(idx, f)| {
                             let is_sel = self.selected_diff_file.as_deref() == Some(f.path.as_str());
                             let click_path = f.path.clone();
+                            let open_path = f.path.clone();
+                            let open_cwd = ws_cwd.clone();
                             div()
                                 .id(("diff-file-row", idx))
                                 .px(px(6.))
@@ -454,6 +625,35 @@ impl ZmuxView {
                                             div()
                                                 .text_color(t.diff_del())
                                                 .child(format!("-{}", f.deletions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("diff-file-open", idx))
+                                                .px(px(4.))
+                                                .rounded(Radius::sm())
+                                                .text_color(t.text_muted())
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.bg_base()).text_color(t.text_primary()))
+                                                .tooltip(tip(t, "Open file".to_string()))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(cwd) = &open_cwd {
+                                                            let root = repo_toplevel(cwd)
+                                                                .unwrap_or_else(|| cwd.clone());
+                                                            if let Some(abs) =
+                                                                crate::opener::resolve_repo_file(
+                                                                    &root,
+                                                                    &open_path,
+                                                                )
+                                                            {
+                                                                cx.open_with_system(&abs);
+                                                            }
+                                                        }
+                                                    }),
+                                                )
+                                                .child("↗"),
                                         ),
                                 )
                         })),
@@ -496,7 +696,7 @@ impl ZmuxView {
                             "Showing first {MAX_RENDERED_LINES} lines ({truncated_lines} more truncated — click a file above to inspect)"
                         )),
                 )
-            })
+            }))
             .into_any_element()
     }
 }
