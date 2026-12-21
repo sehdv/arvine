@@ -1,15 +1,26 @@
-//! Floating Antigravity-style Overview panel: unified command/inspector hub over the right edge.
+//! Floating Antigravity-style Overview panel: unified live sections with drill-down views.
 
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 use zmux_mux::workspace::{AgentKind, Workspace};
 
 use super::feed_view::{self, parse_feed_entries};
 use super::panels::non_feed_barn_notes;
+use super::tooltips::tip_shortcut;
 use super::whiteboard_view::sorted_whiteboard_notes;
 use super::ZmuxView;
 use crate::gui::{MENUBAR_PX, STATUS_BAR_PX};
 use crate::mail_view::{rows as mail_rows, unread_count};
+use crate::shortcuts::long_label;
+use crate::terminal_input::AppShortcut;
 use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverviewMode {
+    Shown,
+    #[default]
+    Hidden,
+    Off,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OverviewPage {
@@ -26,7 +37,7 @@ impl OverviewPage {
             Self::Home => "Overview",
             Self::Diff => "Git Diff",
             Self::Whiteboard => "Whiteboard",
-            Self::Barn => "Barn",
+            Self::Barn => "Barn & Mail",
         }
     }
 }
@@ -40,47 +51,117 @@ pub fn overview_panel_width(page: OverviewPage) -> f32 {
     }
 }
 
-/// Toggle behavior for menubar / quick-nav actions targeting a specific Overview page.
-pub fn toggle_overview_page(
-    open: bool,
-    current: OverviewPage,
-    target: OverviewPage,
-) -> (bool, OverviewPage) {
-    if open && current == target {
-        (false, OverviewPage::Home)
-    } else {
-        (true, target)
+/// True when the floating Overview card should currently be painted.
+pub fn overview_visible(mode: OverviewMode, hovered: bool) -> bool {
+    match mode {
+        OverviewMode::Shown => true,
+        OverviewMode::Hidden => hovered,
+        OverviewMode::Off => false,
     }
 }
 
-fn count_pill(t: Theme, count: usize) -> gpui::AnyElement {
+/// Toggle behavior for the menubar/app-menu Overview toggle in normal vs Zen mode.
+/// Outside Zen: alternates between `Shown` and `Hidden` (and restores `Shown` from `Off`).
+/// Inside Zen: toggles between `Off` and `Hidden` only (never pins `Shown`).
+pub fn toggle_overview_mode(mode: OverviewMode, zen_mode: bool) -> OverviewMode {
+    if zen_mode {
+        match mode {
+            OverviewMode::Off => OverviewMode::Hidden,
+            OverviewMode::Hidden | OverviewMode::Shown => OverviewMode::Off,
+        }
+    } else {
+        match mode {
+            OverviewMode::Shown => OverviewMode::Hidden,
+            OverviewMode::Hidden | OverviewMode::Off => OverviewMode::Shown,
+        }
+    }
+}
+
+/// Overview mode transition when entering or leaving Zen mode.
+pub fn mode_on_zen_change(entering_zen: bool) -> OverviewMode {
+    if entering_zen {
+        OverviewMode::Off
+    } else {
+        OverviewMode::Hidden
+    }
+}
+
+fn count_pill(t: Theme, count: usize, highlight: bool) -> gpui::AnyElement {
     div()
         .px(px(6.))
         .py(px(1.))
         .rounded(Radius::pill())
-        .bg(t.bg_card())
+        .bg(if highlight {
+            rgba(0xfb923c22)
+        } else {
+            t.bg_card()
+        })
         .border_1()
-        .border_color(t.border())
+        .border_color(if highlight {
+            warm_orange(0x88)
+        } else {
+            t.border()
+        })
         .text_size(px(10.))
-        .text_color(t.text_muted())
+        .text_color(if highlight {
+            warm_orange(0xff)
+        } else {
+            t.text_muted()
+        })
         .child(format!("{count}"))
         .into_any_element()
 }
 
-fn section_header(t: Theme, title: &'static str, count: usize) -> gpui::AnyElement {
+struct SectionHeaderSpec {
+    id: &'static str,
+    title: &'static str,
+    count: usize,
+    highlight: bool,
+    shortcut: Option<String>,
+    target: OverviewPage,
+}
+
+fn clickable_section_header(
+    t: Theme,
+    spec: SectionHeaderSpec,
+    cx: &mut Context<ZmuxView>,
+) -> gpui::AnyElement {
+    let target = spec.target;
     div()
+        .id(spec.id)
+        .px(Space::xs())
+        .py(px(3.))
+        .rounded(Radius::sm())
         .flex()
         .flex_row()
         .items_center()
-        .gap(Space::xs())
+        .justify_between()
+        .cursor_pointer()
+        .hover(|s| s.bg(t.bg_card_active()))
+        .tooltip(tip_shortcut(t, spec.title, spec.shortcut))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.overview_page = target;
+                cx.notify();
+            }),
+        )
         .child(
             div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(t.text_secondary())
-                .child(title),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(Space::xs())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(t.text_primary())
+                        .child(spec.title),
+                )
+                .child(count_pill(t, spec.count, spec.highlight)),
         )
-        .child(count_pill(t, count))
+        .child(div().text_color(t.text_muted()).child("›"))
         .into_any_element()
 }
 
@@ -111,11 +192,42 @@ fn see_all_link(
 
 impl ZmuxView {
     pub(super) fn open_overview_page(&mut self, target: OverviewPage, cx: &mut Context<Self>) {
-        let (next_open, next_page) =
-            toggle_overview_page(self.show_overview, self.overview_page, target);
-        self.show_overview = next_open;
-        self.overview_page = next_page;
+        if self.zen_mode {
+            if self.overview_mode == OverviewMode::Hidden
+                && self.overview_hover
+                && self.overview_page == target
+            {
+                self.overview_hover = false;
+                self.overview_page = OverviewPage::Home;
+            } else {
+                self.overview_mode = OverviewMode::Hidden;
+                self.overview_hover = true;
+                self.overview_page = target;
+            }
+        } else if self.overview_mode == OverviewMode::Shown && self.overview_page == target {
+            self.overview_mode = OverviewMode::Hidden;
+            self.overview_hover = false;
+            self.overview_page = OverviewPage::Home;
+        } else {
+            self.overview_mode = OverviewMode::Shown;
+            self.overview_hover = false;
+            self.overview_page = target;
+        }
         cx.notify();
+    }
+
+    pub(super) fn render_overview_edge_hint(&self) -> gpui::AnyElement {
+        let t = self.theme;
+        div()
+            .id("overview-edge-hint")
+            .absolute()
+            .top(px(MENUBAR_PX + 140.0))
+            .right(px(2.))
+            .w(px(3.))
+            .h(px(44.))
+            .rounded(Radius::pill())
+            .bg(t.border_focus())
+            .into_any_element()
     }
 
     fn render_overview_home(
@@ -126,8 +238,6 @@ impl ZmuxView {
         let t = self.theme;
         let git = active_ws.and_then(|w| w.git.as_ref());
         let git_files = git.map(|g| g.files.clone()).unwrap_or_default();
-        let total_ins = git.map_or(0, |g| g.insertions);
-        let total_del = git.map_or(0, |g| g.deletions);
 
         let wb_notes: Vec<_> = active_ws
             .map(|w| {
@@ -177,156 +287,37 @@ impl ZmuxView {
             })
             .unwrap_or_default();
 
-        let nav_row = |id: &'static str,
-                       glyph: &'static str,
-                       label: &'static str,
-                       badge: Option<String>,
-                       highlight_badge: bool| {
-            div()
-                .id(id)
-                .px(Space::sm())
-                .py(px(6.))
-                .rounded(Radius::sm())
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .hover(|s| s.bg(t.bg_card_active()))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(Space::sm())
-                        .child(
-                            div()
-                                .w(px(16.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(t.text_muted())
-                                .child(glyph),
-                        )
-                        .child(div().text_color(t.text_primary()).child(label)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(Space::xs())
-                        .when_some(badge, |el, b| {
-                            el.child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(Radius::pill())
-                                    .bg(if highlight_badge {
-                                        rgba(0xfb923c22)
-                                    } else {
-                                        t.bg_card()
-                                    })
-                                    .border_1()
-                                    .border_color(if highlight_badge {
-                                        warm_orange(0x88)
-                                    } else {
-                                        t.border()
-                                    })
-                                    .font_family("Consolas")
-                                    .text_size(px(10.))
-                                    .text_color(if highlight_badge {
-                                        warm_orange(0xff)
-                                    } else {
-                                        t.text_secondary()
-                                    })
-                                    .child(b),
-                            )
-                        })
-                        .child(div().text_color(t.text_muted()).child("›")),
-                )
-        };
-
-        let diff_badge =
-            (total_ins > 0 || total_del > 0).then(|| format!("+{total_ins} -{total_del}"));
-        let wb_badge = (!wb_notes.is_empty()).then(|| format!("{}", wb_notes.len()));
-        let barn_badge = if unread_mail > 0 {
-            Some(format!("{unread_mail} new"))
-        } else if barn_total > 0 {
-            Some(format!("{barn_total}"))
-        } else {
-            None
-        };
-
         div()
             .id("overview-home-scroll")
             .flex_1()
             .min_h(px(0.))
             .w_full()
             .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .p(Space::sm())
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        nav_row("ov-nav-diff", "±", "Git Diff", diff_badge, false).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.overview_page = OverviewPage::Diff;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        nav_row("ov-nav-wb", "◫", "Whiteboard", wb_badge, false).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.overview_page = OverviewPage::Whiteboard;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        nav_row(
-                            "ov-nav-barn",
-                            "▦",
-                            "Barn & Mail",
-                            barn_badge,
-                            unread_mail > 0,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.overview_page = OverviewPage::Barn;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        nav_row("ov-nav-view", "⚙", "View Settings", None, false).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_view_settings = true;
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            )
-            .child(div().h(px(1.)).w_full().bg(t.border()))
             .child(
                 div()
                     .p(Space::md())
                     .flex()
                     .flex_col()
                     .gap(Space::xs())
-                    .child(section_header(t, "Git Changes", git_files.len()))
+                    .child(clickable_section_header(
+                        t,
+                        SectionHeaderSpec {
+                            id: "ov-open-diff",
+                            title: "Git Diff",
+                            count: git_files.len(),
+                            highlight: false,
+                            shortcut: long_label(AppShortcut::ToggleDiff),
+                            target: OverviewPage::Diff,
+                        },
+                        cx,
+                    ))
                     .when(git_files.is_empty(), |el| {
                         el.child(
                             div()
+                                .px(Space::xs())
                                 .py(px(3.))
                                 .text_color(t.text_muted())
                                 .child("Working tree clean"),
@@ -393,10 +384,22 @@ impl ZmuxView {
                     .flex()
                     .flex_col()
                     .gap(Space::xs())
-                    .child(section_header(t, "Whiteboard", wb_notes.len()))
+                    .child(clickable_section_header(
+                        t,
+                        SectionHeaderSpec {
+                            id: "ov-open-wb",
+                            title: "Whiteboard",
+                            count: wb_notes.len(),
+                            highlight: false,
+                            shortcut: None,
+                            target: OverviewPage::Whiteboard,
+                        },
+                        cx,
+                    ))
                     .when(wb_notes.is_empty(), |el| {
                         el.child(
                             div()
+                                .px(Space::xs())
                                 .py(px(3.))
                                 .text_color(t.text_muted())
                                 .child("No shared notes yet"),
@@ -461,10 +464,22 @@ impl ZmuxView {
                     .flex()
                     .flex_col()
                     .gap(Space::xs())
-                    .child(section_header(t, "Barn & Mail", barn_total))
+                    .child(clickable_section_header(
+                        t,
+                        SectionHeaderSpec {
+                            id: "ov-open-barn",
+                            title: "Barn & Mail",
+                            count: barn_total,
+                            highlight: unread_mail > 0,
+                            shortcut: long_label(AppShortcut::ToggleBarn),
+                            target: OverviewPage::Barn,
+                        },
+                        cx,
+                    ))
                     .when(barn_total == 0, |el| {
                         el.child(
                             div()
+                                .px(Space::xs())
                                 .py(px(3.))
                                 .text_color(t.text_muted())
                                 .child("No hook feed, mail, or notes"),
@@ -568,6 +583,7 @@ impl ZmuxView {
                         |el| {
                             el.child(
                                 div()
+                                    .px(Space::xs())
                                     .py(px(3.))
                                     .text_color(t.text_secondary())
                                     .child(format!("{kv_notes_count} barn note(s)")),
@@ -585,7 +601,22 @@ impl ZmuxView {
                     .flex()
                     .flex_col()
                     .gap(Space::xs())
-                    .child(section_header(t, "Panes", panes_list.len()))
+                    .child(
+                        div()
+                            .px(Space::xs())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(Space::xs())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.text_primary())
+                                    .child("Panes"),
+                            )
+                            .child(count_pill(t, panes_list.len(), false)),
+                    )
                     .children(panes_list.into_iter().map(
                         |(ws_id, pid, title, agent, active, unread, alive)| {
                             div()
@@ -686,19 +717,21 @@ impl ZmuxView {
 
         div()
             .id("floating-overview")
+            .occlude()
             .absolute()
             .top(px(MENUBAR_PX + 10.0))
             .right(px(12.0))
             .bottom(px(STATUS_BAR_PX + 10.0))
             .w(px(width))
             .rounded(Radius::lg())
-            .bg(t.bg_dropdown())
+            .bg(t.bg_floating())
             .border_1()
             .border_color(t.border_focus())
             .flex()
             .flex_col()
             .overflow_hidden()
             .text_xs()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -726,17 +759,13 @@ impl ZmuxView {
                             .child(
                                 div()
                                     .id("overview-back")
-                                    .px(Space::xs())
-                                    .py(px(2.))
+                                    .px(px(7.))
+                                    .py(px(3.))
                                     .rounded(Radius::sm())
-                                    .bg(t.bg_card())
-                                    .border_1()
-                                    .border_color(t.border())
-                                    .text_color(t.text_secondary())
+                                    .bg(t.bg_base())
+                                    .text_color(t.text_primary())
                                     .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(t.bg_card_active()).text_color(t.text_primary())
-                                    })
+                                    .hover(|s| s.bg(t.bg_card_active()))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -744,7 +773,7 @@ impl ZmuxView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child("← Overview"),
+                                    .child("←"),
                             )
                             .child(
                                 div()
@@ -767,8 +796,11 @@ impl ZmuxView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.show_overview = false;
+                                    this.overview_hover = false;
                                     this.overview_page = OverviewPage::Home;
+                                    if this.overview_mode == OverviewMode::Shown {
+                                        this.overview_mode = OverviewMode::Hidden;
+                                    }
                                     cx.notify();
                                 }),
                             )
@@ -785,19 +817,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggle_overview_page_switches_between_pages_or_closes_when_same() {
+    fn overview_mode_transitions_handle_shown_hidden_and_zen_off() {
+        assert!(!overview_visible(OverviewMode::Off, true));
+        assert!(!overview_visible(OverviewMode::Hidden, false));
+        assert!(overview_visible(OverviewMode::Hidden, true));
+        assert!(overview_visible(OverviewMode::Shown, false));
+
         assert_eq!(
-            toggle_overview_page(false, OverviewPage::Home, OverviewPage::Home),
-            (true, OverviewPage::Home)
+            toggle_overview_mode(OverviewMode::Hidden, false),
+            OverviewMode::Shown
         );
         assert_eq!(
-            toggle_overview_page(true, OverviewPage::Home, OverviewPage::Diff),
-            (true, OverviewPage::Diff)
+            toggle_overview_mode(OverviewMode::Shown, false),
+            OverviewMode::Hidden
         );
         assert_eq!(
-            toggle_overview_page(true, OverviewPage::Diff, OverviewPage::Diff),
-            (false, OverviewPage::Home)
+            toggle_overview_mode(OverviewMode::Off, false),
+            OverviewMode::Shown
         );
+
+        assert_eq!(mode_on_zen_change(true), OverviewMode::Off);
+        assert_eq!(
+            toggle_overview_mode(OverviewMode::Off, true),
+            OverviewMode::Hidden
+        );
+        assert_eq!(
+            toggle_overview_mode(OverviewMode::Hidden, true),
+            OverviewMode::Off
+        );
+        assert_eq!(mode_on_zen_change(false), OverviewMode::Hidden);
     }
 
     #[test]

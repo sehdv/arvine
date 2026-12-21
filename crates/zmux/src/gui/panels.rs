@@ -229,27 +229,32 @@ impl ZmuxView {
     ) -> gpui::AnyElement {
         let t = self.theme;
         let all = build_palette_entries(workspaces);
-        let matches: Vec<_> = filter_palette(&all, &self.palette_query)
+        let filtered = filter_palette(&all, &self.palette_query);
+        let total_matches = filtered.len();
+        let matches: Vec<_> = filtered
             .into_iter()
             .take(MAX_VISIBLE_PALETTE_ITEMS)
             .cloned()
             .collect();
         let selected = self.palette_selected.min(matches.len().saturating_sub(1));
         let query_display = if self.palette_query.is_empty() {
-            "Type a command, workspace, or pane... (Esc to close)".to_string()
+            "Type a command, workspace, or pane...".to_string()
         } else {
             format!("{}█", self.palette_query)
         };
 
         div()
+            .id("palette-backdrop")
+            .occlude()
             .absolute()
             .top(px(0.))
             .left(px(0.))
             .size_full()
-            .bg(rgba(0x00000088))
+            .bg(rgba(0x00000066))
             .flex()
             .justify_center()
-            .pt(px(72.))
+            .pt(px(64.))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -260,9 +265,10 @@ impl ZmuxView {
             )
             .child(
                 div()
-                    .w(px(560.))
-                    .max_h(px(460.))
-                    .bg(t.bg_panel())
+                    .id("palette-card")
+                    .w(px(580.))
+                    .max_h(px(480.))
+                    .bg(t.bg_floating())
                     .border_1()
                     .border_color(t.border_focus())
                     .rounded(Radius::lg())
@@ -270,6 +276,7 @@ impl ZmuxView {
                     .flex()
                     .flex_col()
                     .gap(Space::sm())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, _, _, cx| {
@@ -281,31 +288,96 @@ impl ZmuxView {
                             .px(Space::md())
                             .py(Space::sm())
                             .rounded(Radius::md())
-                            .bg(t.bg_card())
+                            .bg(t.bg_base())
                             .border_1()
                             .border_color(t.border_focus())
-                            .text_sm()
-                            .text_color(if self.palette_query.is_empty() {
-                                t.text_muted()
-                            } else {
-                                t.text_primary()
-                            })
-                            .child(query_display),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(Space::sm())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(Space::sm())
+                                    .child(div().text_sm().text_color(t.text_muted()).child("⌕"))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(if self.palette_query.is_empty() {
+                                                t.text_muted()
+                                            } else {
+                                                t.text_primary()
+                                            })
+                                            .child(query_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(Space::xs())
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(Radius::pill())
+                                            .bg(t.bg_card())
+                                            .border_1()
+                                            .border_color(t.border())
+                                            .text_size(px(10.))
+                                            .text_color(t.text_muted())
+                                            .child(format!("{total_matches}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(Radius::sm())
+                                            .bg(t.bg_card())
+                                            .border_1()
+                                            .border_color(t.border())
+                                            .font_family("Consolas")
+                                            .text_size(px(10.))
+                                            .text_color(t.text_muted())
+                                            .child("Esc"),
+                                    ),
+                            ),
                     )
+                    .child(div().h(px(1.)).w_full().bg(t.border()))
                     .child(
                         div()
                             .id("palette-list")
                             .flex_1()
+                            .min_h(px(0.))
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(Space::xs())
+                            .gap(px(4.))
+                            .when(matches.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py(Space::md())
+                                        .flex()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(t.text_muted())
+                                        .child("No matching commands, workspaces, or panes"),
+                                )
+                            })
                             .children(matches.into_iter().enumerate().map(|(idx, entry)| {
                                 let is_sel = idx == selected;
                                 let action = entry.action.clone();
                                 div()
+                                    .id(("palette-item", idx))
                                     .px(Space::md())
-                                    .py(Space::sm())
+                                    .py(px(7.))
                                     .rounded(Radius::md())
                                     .bg(if is_sel {
                                         t.bg_card_active()
@@ -319,6 +391,7 @@ impl ZmuxView {
                                         t.border()
                                     })
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_card_active()))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, window, cx| {
@@ -330,34 +403,58 @@ impl ZmuxView {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
+                                    .gap(Space::sm())
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.))
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(Space::sm())
+                                            .when(is_sel, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(3.))
+                                                        .h(px(22.))
+                                                        .rounded(Radius::pill())
+                                                        .bg(warm_orange(0xff)),
+                                                )
+                                            })
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(t.text_primary())
-                                                    .child(entry.title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(t.text_muted())
-                                                    .child(entry.subtitle),
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(t.text_primary())
+                                                            .child(entry.title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(t.text_muted())
+                                                            .child(entry.subtitle),
+                                                    ),
                                             ),
                                     )
                                     .when_some(entry.shortcut, |el, sc| {
                                         el.child(
                                             div()
-                                                .px(Space::xs())
+                                                .flex_shrink_0()
+                                                .px(px(6.))
                                                 .py(px(2.))
                                                 .rounded(Radius::sm())
                                                 .bg(t.bg_base())
                                                 .border_1()
                                                 .border_color(t.border())
-                                                .text_xs()
+                                                .font_family("Consolas")
+                                                .text_size(px(10.))
                                                 .text_color(t.text_muted())
                                                 .child(sc),
                                         )

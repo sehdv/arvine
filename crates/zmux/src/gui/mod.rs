@@ -63,7 +63,8 @@ pub(super) struct ZmuxView {
     pub(super) ptys: Arc<Mutex<BTreeMap<PaneId, PtySession>>>,
     /// Panes whose process failed to start; never retried until the pane closes.
     pub(super) spawn_failures: Arc<Mutex<BTreeMap<PaneId, String>>>,
-    pub(super) show_overview: bool,
+    pub(super) overview_mode: overview::OverviewMode,
+    pub(super) overview_hover: bool,
     pub(super) overview_page: overview::OverviewPage,
     pub(super) barn_tab: panels::BarnTab,
     pub(super) feed_filter: Option<u64>,
@@ -210,7 +211,8 @@ impl ZmuxView {
             manager,
             ptys,
             spawn_failures,
-            show_overview: false,
+            overview_mode: overview::OverviewMode::Hidden,
+            overview_hover: false,
             overview_page: overview::OverviewPage::Home,
             barn_tab: panels::BarnTab::default(),
             feed_filter: None,
@@ -686,6 +688,12 @@ impl ZmuxView {
         cx.notify();
     }
 
+    pub(super) fn toggle_zen_mode(&mut self) {
+        self.zen_mode = !self.zen_mode;
+        self.overview_mode = overview::mode_on_zen_change(self.zen_mode);
+        self.overview_hover = false;
+    }
+
     pub(super) fn execute_palette_action(
         &mut self,
         action: PaletteAction,
@@ -723,7 +731,7 @@ impl ZmuxView {
             }
             PaletteAction::ToggleZoom => self.toggle_zoom(cx),
             PaletteAction::ToggleZen => {
-                self.zen_mode = !self.zen_mode;
+                self.toggle_zen_mode();
                 cx.notify();
             }
             PaletteAction::NextUnread => self.jump_next_unread(window, cx),
@@ -906,9 +914,12 @@ impl ZmuxView {
                 cx.notify();
                 return;
             }
-            if !self.zen_mode && self.show_overview {
-                self.show_overview = false;
+            if overview::overview_visible(self.overview_mode, self.overview_hover) {
+                self.overview_hover = false;
                 self.overview_page = overview::OverviewPage::Home;
+                if self.overview_mode == overview::OverviewMode::Shown {
+                    self.overview_mode = overview::OverviewMode::Hidden;
+                }
                 cx.notify();
                 return;
             }
@@ -982,7 +993,7 @@ impl ZmuxView {
             }
             AppShortcut::ToggleZoom => self.toggle_zoom(cx),
             AppShortcut::ToggleZen => {
-                self.zen_mode = !self.zen_mode;
+                self.toggle_zen_mode();
                 cx.notify();
             }
             AppShortcut::ResizeShrink => self.adjust_root_ratio(-0.05, cx),
@@ -1293,11 +1304,12 @@ impl Render for ZmuxView {
                     || this.show_menu
                     || this.show_palette
                     || this.dragging_opacity;
+                let x = f32::from(ev.position.x);
+                let y = f32::from(ev.position.y);
+                let vp = window.viewport_size();
+                let bottom_edge = f32::from(vp.height) - STATUS_BAR_PX;
+                let in_band = y >= MENUBAR_PX && y <= bottom_edge;
                 if !this.zen_mode && !this.show_sidebar && !overlay_open {
-                    let x = f32::from(ev.position.x);
-                    let y = f32::from(ev.position.y);
-                    let bottom_edge = f32::from(window.viewport_size().height) - STATUS_BAR_PX;
-                    let in_band = y >= MENUBAR_PX && y <= bottom_edge;
                     let next_hover = if this.sidebar_hover {
                         in_band && (0.0..=SIDEBAR_W_PX).contains(&x)
                     } else {
@@ -1309,6 +1321,22 @@ impl Render for ZmuxView {
                     }
                 } else if this.sidebar_hover {
                     this.sidebar_hover = false;
+                    cx.notify();
+                }
+                if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
+                    let vp_w = f32::from(vp.width);
+                    let panel_w = overview::overview_panel_width(this.overview_page) + 20.0;
+                    let next_ov_hover = if this.overview_hover {
+                        in_band && x >= (vp_w - panel_w).max(0.0) && x <= vp_w
+                    } else {
+                        in_band && x >= (vp_w - 18.0).max(0.0) && x <= vp_w
+                    };
+                    if next_ov_hover != this.overview_hover {
+                        this.overview_hover = next_ov_hover;
+                        cx.notify();
+                    }
+                } else if this.overview_hover {
+                    this.overview_hover = false;
                     cx.notify();
                 }
                 this.drag_divider(ev, cx);
@@ -1341,8 +1369,10 @@ impl Render for ZmuxView {
             .child(body)
             .child(status_bar);
 
-        if !self.zen_mode && self.show_overview {
+        if overview::overview_visible(self.overview_mode, self.overview_hover) {
             root = root.child(self.render_floating_overview(active_ws.as_ref(), cx));
+        } else if self.overview_mode == overview::OverviewMode::Hidden {
+            root = root.child(self.render_overview_edge_hint());
         }
 
         if self.show_view_settings {

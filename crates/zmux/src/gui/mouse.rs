@@ -143,8 +143,11 @@ pub(super) fn wire_pane_mouse(
 }
 
 impl ZmuxView {
-    /// Wheel over a pane scrolls that pane's history (not the focused one).
+    /// Wheel over a pane scrolls that pane's history (ignored while modal overlays are open).
     pub(super) fn wheel_pane(&mut self, pid: PaneId, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.show_palette || self.show_menu || self.show_view_settings {
+            return;
+        }
         let delta = match ev.delta {
             ScrollDelta::Lines(p) => WheelDelta::Lines(p.y),
             ScrollDelta::Pixels(p) => WheelDelta::Pixels(f32::from(p.y)),

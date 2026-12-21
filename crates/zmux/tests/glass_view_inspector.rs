@@ -121,7 +121,7 @@ fn opacity_slider_drag_handles_mouse_up_out_pressed_button_and_escape() {
     let esc_section = between(
         &src,
         "if self.show_view_settings {",
-        "if !self.zen_mode && self.show_overview {",
+        "if overview::overview_visible(",
     );
     assert!(
         esc_section.contains("dragging_opacity"),
@@ -213,18 +213,17 @@ fn revamped_drawers_and_settings_menus_wire_all_controls() {
         "vs-liquid",
         "vs-solid",
         "vs-opacity-preset",
-        "vs-sidebar-pin",
-        "vs-zen-toggle",
-        "vs-drawer-overview",
-        "vs-drawer-barn",
-        "vs-drawer-board",
-        "vs-drawer-diff",
+        "view-settings-popover",
     ] {
         assert!(
             vs.contains(id),
             "view_settings.rs missing control id `{id}`"
         );
     }
+    assert!(
+        !vs.contains("vs-sidebar-pin") && !vs.contains("vs-drawer-"),
+        "view_settings.rs should be compact vertical without sidebar or drawer toggles"
+    );
 
     let menu = read("src/gui/menu.rs");
     for token in [
@@ -233,25 +232,68 @@ fn revamped_drawers_and_settings_menus_wire_all_controls() {
         "MenuItem::Whiteboard",
         "MenuItem::ViewSettings",
         "tb-overview",
+        "Toggle Zen",
+        "Toggle Overview Panel",
     ] {
         assert!(menu.contains(token), "menu.rs missing `{token}`");
     }
 
     let ov = read("src/gui/overview.rs");
     for token in [
+        "OverviewMode",
+        "toggle_overview_mode",
         "floating-overview",
         "overview-back",
         "overview-close",
+        "ov-open-diff",
+        "ov-open-wb",
+        "ov-open-barn",
         "render_diff_drawer",
         "render_whiteboard_drawer",
         "render_barn_drawer",
+        ".occlude()",
     ] {
         assert!(ov.contains(token), "overview.rs missing `{token}`");
     }
+    assert!(
+        !ov.contains("ov-nav-view"),
+        "View Settings should not live inside the Overview panel"
+    );
 
     let mod_src = read("src/gui/mod.rs");
     assert!(
-        mod_src.contains("render_floating_overview"),
-        "mod.rs must render the floating Overview panel when show_overview is enabled"
+        mod_src.contains("render_floating_overview") && mod_src.contains("toggle_zen_mode"),
+        "mod.rs must render floating Overview and wire toggle_zen_mode"
+    );
+}
+
+#[test]
+fn palette_and_overlays_stop_scroll_propagation_and_zen_hides_overview_reopenably() {
+    let panels = read("src/gui/panels.rs");
+    let pal = between(
+        &panels,
+        "fn render_palette_overlay(",
+        "fn render_barn_drawer(",
+    );
+    assert!(
+        pal.contains(".occlude()") && pal.contains("on_scroll"),
+        "Command palette must occlude and stop scroll propagation so panes underneath do not scroll"
+    );
+
+    let mouse = read("src/gui/mouse.rs");
+    assert!(
+        mouse.contains("self.show_palette") && mouse.contains("self.show_view_settings"),
+        "wheel_pane must ignore wheel events when modal overlays are open"
+    );
+
+    let mod_src = read("src/gui/mod.rs");
+    let esc_section = between(
+        &mod_src,
+        "if self.show_view_settings {",
+        "let ks = &event.keystroke;",
+    );
+    assert!(
+        esc_section.contains("overview_visible(self.overview_mode, self.overview_hover)"),
+        "Overview must dismiss on Escape even while Zen mode is active"
     );
 }

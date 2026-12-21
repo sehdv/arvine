@@ -191,9 +191,14 @@ impl Theme {
         with_alpha(BG_PANEL_HEX, self.scaled_alpha(12))
     }
 
-    /// Dropdown menus stay opaque even when frosted so text behind never shows through.
+    /// Dropdown menus & tooltips stay opaque so underlying text remains crisp.
     pub fn bg_dropdown(&self) -> Rgba {
         with_alpha(BG_PANEL_HEX, 0xff)
+    }
+
+    /// Floating glass panels (Overview, View Settings, Command Palette) remain translucent in glass modes.
+    pub fn bg_floating(&self) -> Rgba {
+        with_alpha(BG_PANEL_HEX, self.scaled_alpha(24))
     }
 
     pub fn bg_pane(&self) -> Rgba {

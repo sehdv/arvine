@@ -1,11 +1,10 @@
 use std::time::Instant;
 
-use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window};
+use gpui::{div, prelude::*, px, Context, MouseButton, Window};
 
-use crate::gui::overview::OverviewPage;
 use crate::gui::{panels, tooltips, ZmuxView, STATUS_BAR_PX};
 use crate::shortcuts::{leader_hint, leader_live};
-use crate::theme::{save_ui_prefs, warm_orange, GlassStyle, Radius, Space};
+use crate::theme::{save_ui_prefs, GlassStyle, Radius, Space};
 
 impl ZmuxView {
     pub(super) fn set_glass_mode(
@@ -83,7 +82,7 @@ impl ZmuxView {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .tooltip(tooltips::tip(t, "View settings".to_string()))
+                            .tooltip(tooltips::tip(t, "View Settings".to_string()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -111,65 +110,14 @@ impl ZmuxView {
     pub(super) fn render_view_settings_popover(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
         let current_pct = t.opacity_pct;
-        let live_summary = if !t.frosted {
-            "Solid".to_string()
-        } else {
-            match t.glass_style {
-                GlassStyle::FrostedLiquid => format!("Frosted · {current_pct}%"),
-                GlassStyle::Liquid => format!("Liquid · {current_pct}%"),
-            }
-        };
 
-        let mode_card =
-            |id: &'static str, icon: &'static str, label: &'static str, active: bool| {
-                div()
-                    .id(id)
-                    .flex_1()
-                    .py(px(6.))
-                    .px(Space::xs())
-                    .rounded(Radius::md())
-                    .bg(if active {
-                        t.bg_card_active()
-                    } else {
-                        t.bg_card()
-                    })
-                    .border_1()
-                    .border_color(if active { t.border_focus() } else { t.border() })
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(2.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.bg_card_active()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(if active {
-                                t.text_primary()
-                            } else {
-                                t.text_muted()
-                            })
-                            .child(icon),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if active {
-                                t.text_primary()
-                            } else {
-                                t.text_secondary()
-                            })
-                            .child(label),
-                    )
-            };
-
-        let chip = |id: &'static str, label: &'static str, active: bool| {
+        let mode_row = |id: &'static str, icon: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
-                .flex_1()
-                .px(Space::xs())
-                .py(px(4.))
-                .rounded(Radius::sm())
+                .w_full()
+                .px(Space::sm())
+                .py(px(6.))
+                .rounded(Radius::md())
                 .bg(if active {
                     t.bg_card_active()
                 } else {
@@ -178,29 +126,59 @@ impl ZmuxView {
                 .border_1()
                 .border_color(if active { t.border_focus() } else { t.border() })
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(if active {
-                    t.text_primary()
-                } else {
-                    t.text_secondary()
-                })
+                .justify_between()
                 .cursor_pointer()
                 .hover(|s| s.bg(t.bg_card_active()))
-                .child(label)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(Space::sm())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if active {
+                                    t.text_primary()
+                                } else {
+                                    t.text_muted()
+                                })
+                                .child(icon),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if active {
+                                    t.text_primary()
+                                } else {
+                                    t.text_secondary()
+                                })
+                                .child(label),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded(Radius::pill())
+                        .bg(if active { t.text_primary() } else { t.border() }),
+                )
         };
 
-        let slider_steps = (0u8..=20).map(|step| {
-            let pct = step * 5;
+        let thumb_pct = current_pct.min(100).div_ceil(2) * 2;
+        let slider_steps = (0u8..=50).map(|step| {
+            let pct = step * 2;
             let filled = pct <= current_pct;
-            let is_thumb = (i16::from(pct) - i16::from(current_pct)).abs() <= 2;
+            let is_thumb = pct == thumb_pct;
             div()
                 .id(("opacity-step", usize::from(step)))
                 .flex_1()
-                .h(px(18.))
+                .h(px(20.))
                 .flex()
                 .items_center()
+                .justify_center()
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -220,35 +198,42 @@ impl ZmuxView {
                         }
                     }
                 }))
-                .child(
+                .child(if is_thumb {
+                    div()
+                        .w(px(12.))
+                        .h(px(12.))
+                        .rounded(Radius::pill())
+                        .bg(t.text_primary())
+                        .into_any_element()
+                } else {
                     div()
                         .w_full()
-                        .h(if is_thumb { px(12.) } else { px(5.) })
-                        .rounded(Radius::pill())
-                        .bg(if is_thumb {
-                            t.text_primary()
-                        } else if filled {
-                            t.border_focus()
+                        .h(px(4.))
+                        .bg(if filled {
+                            t.text_secondary()
                         } else {
                             t.border()
-                        }),
-                )
+                        })
+                        .into_any_element()
+                })
         });
 
         let card = div()
             .id("view-settings-popover")
+            .occlude()
             .absolute()
             .left(Space::sm())
             .bottom(px(STATUS_BAR_PX + 8.0))
-            .w(px(312.))
+            .w(px(228.))
             .p(Space::md())
             .rounded(Radius::lg())
-            .bg(t.bg_dropdown())
+            .bg(t.bg_floating())
             .border_1()
             .border_color(t.border_focus())
             .flex()
             .flex_col()
             .gap(Space::md())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -276,24 +261,12 @@ impl ZmuxView {
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.text_primary())
                                     .child("View Settings"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(Radius::pill())
-                                    .bg(t.bg_card())
-                                    .border_1()
-                                    .border_color(t.border())
-                                    .text_size(px(10.))
-                                    .text_color(t.text_muted())
-                                    .child(live_summary),
                             ),
                     )
                     .child(
                         div()
                             .id("view-settings-close")
-                            .px(Space::sm())
+                            .px(Space::xs())
                             .py(px(2.))
                             .rounded(Radius::sm())
                             .text_xs()
@@ -324,10 +297,10 @@ impl ZmuxView {
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .gap(Space::xs())
+                            .flex_col()
+                            .gap(px(4.))
                             .child(
-                                mode_card(
+                                mode_row(
                                     "vs-frosted-liquid",
                                     "❄",
                                     "Frosted",
@@ -346,7 +319,7 @@ impl ZmuxView {
                                 ),
                             )
                             .child(
-                                mode_card(
+                                mode_row(
                                     "vs-liquid",
                                     "◈",
                                     "Liquid",
@@ -360,7 +333,7 @@ impl ZmuxView {
                                 ),
                             )
                             .child(
-                                mode_card("vs-solid", "■", "Solid", !t.frosted).on_mouse_down(
+                                mode_row("vs-solid", "■", "Solid", !t.frosted).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
                                         this.set_glass_mode(
@@ -389,7 +362,7 @@ impl ZmuxView {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(t.text_muted())
-                                    .child("SURFACE OPACITY"),
+                                    .child("OPACITY"),
                             )
                             .child(
                                 div()
@@ -410,17 +383,17 @@ impl ZmuxView {
                             .w_full()
                             .px(Space::xs())
                             .py(px(2.))
-                            .rounded(Radius::md())
+                            .rounded(Radius::pill())
                             .bg(t.bg_card())
                             .border_1()
                             .border_color(t.border())
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(2.))
+                            .gap(px(0.))
                             .children(slider_steps),
                     )
-                    .child(div().flex().flex_row().gap(Space::xs()).children(
+                    .child(div().flex().flex_row().gap(px(4.)).children(
                         [20u8, 36, 60, 85].into_iter().map(|preset| {
                             let active = current_pct == preset;
                             div()
@@ -455,133 +428,16 @@ impl ZmuxView {
                                 .child(format!("{preset}%"))
                         }),
                     )),
-            )
-            .child(
-                div()
-                    .pt(Space::sm())
-                    .border_t_1()
-                    .border_color(t.border())
-                    .flex()
-                    .flex_col()
-                    .gap(Space::xs())
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(t.text_muted())
-                            .child("LAYOUT & DRAWERS"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(Space::xs())
-                            .child(
-                                chip(
-                                    "vs-sidebar-pin",
-                                    if self.show_sidebar {
-                                        "Sidebar: Expanded"
-                                    } else {
-                                        "Sidebar: Compact"
-                                    },
-                                    self.show_sidebar,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.show_sidebar = !this.show_sidebar;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip(
-                                    "vs-zen-toggle",
-                                    if self.zen_mode { "Zen: On" } else { "Zen: Off" },
-                                    self.zen_mode,
-                                )
-                                .when(self.zen_mode, |el| {
-                                    el.border_color(warm_orange(0x88))
-                                        .bg(rgba(0xfb923c1f))
-                                        .text_color(warm_orange(0xff))
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.zen_mode = !this.zen_mode;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(Space::xs())
-                            .child(
-                                chip(
-                                    "vs-drawer-overview",
-                                    "Overview",
-                                    self.show_overview && self.overview_page == OverviewPage::Home,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_overview_page(OverviewPage::Home, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip(
-                                    "vs-drawer-barn",
-                                    "Barn",
-                                    self.show_overview && self.overview_page == OverviewPage::Barn,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_overview_page(OverviewPage::Barn, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip(
-                                    "vs-drawer-board",
-                                    "Board",
-                                    self.show_overview
-                                        && self.overview_page == OverviewPage::Whiteboard,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_overview_page(OverviewPage::Whiteboard, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                chip(
-                                    "vs-drawer-diff",
-                                    "Diff",
-                                    self.show_overview && self.overview_page == OverviewPage::Diff,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_overview_page(OverviewPage::Diff, cx);
-                                    }),
-                                ),
-                            ),
-                    ),
             );
 
         div()
             .id("view-settings-backdrop")
+            .occlude()
             .absolute()
             .top(px(0.))
             .left(px(0.))
             .size_full()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {

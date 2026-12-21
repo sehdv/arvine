@@ -1,13 +1,13 @@
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window, WindowControlArea};
 use zmux_mux::workspace::{AgentKind, SplitAxis, Workspace};
 
-use crate::gui::overview::OverviewPage;
+use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage};
 use crate::gui::panels::render_zmux_mark;
-use crate::gui::tooltips::tip as tip_for;
+use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
 use crate::gui::ZmuxView;
 use crate::mail_view::{rows as mail_rows, unread_count};
 use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
-use crate::shortcuts::{label as chord_label, tip as chord_tip};
+use crate::shortcuts::{label as chord_label, long_label};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{warm_orange, GlassStyle, Radius, Space};
 use crate::window_controls::{controls_for, Os, CONTROL_H, CONTROL_W};
@@ -123,9 +123,12 @@ impl ZmuxView {
             MenuItem::Sync => self.sync_input = !self.sync_input,
             MenuItem::Zoom => self.toggle_zoom(cx),
             MenuItem::Frosted => self.toggle_frosted(window, cx),
-            MenuItem::Overview => self.open_overview_page(OverviewPage::Home, cx),
+            MenuItem::Overview => {
+                self.overview_mode = toggle_overview_mode(self.overview_mode, self.zen_mode);
+                self.overview_hover = false;
+            }
             MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
-            MenuItem::Zen => self.zen_mode = !self.zen_mode,
+            MenuItem::Zen => self.toggle_zen_mode(),
             MenuItem::Barn => self.open_overview_page(OverviewPage::Barn, cx),
             MenuItem::Whiteboard => self.open_overview_page(OverviewPage::Whiteboard, cx),
             MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),
@@ -136,18 +139,21 @@ impl ZmuxView {
     }
 
     fn menu_item_live(&self, item: MenuItem) -> bool {
+        let ov_shown = if self.zen_mode {
+            self.overview_mode != OverviewMode::Off
+        } else {
+            self.overview_mode == OverviewMode::Shown
+        };
         match item {
             MenuItem::Sync => self.sync_input,
             MenuItem::Zoom => self.zoomed_pane.is_some(),
             MenuItem::Frosted => self.theme.frosted,
-            MenuItem::Overview => self.show_overview,
+            MenuItem::Overview => ov_shown,
             MenuItem::ViewSettings => self.show_view_settings,
             MenuItem::Zen => self.zen_mode,
-            MenuItem::Barn => self.show_overview && self.overview_page == OverviewPage::Barn,
-            MenuItem::Whiteboard => {
-                self.show_overview && self.overview_page == OverviewPage::Whiteboard
-            }
-            MenuItem::Diff => self.show_overview && self.overview_page == OverviewPage::Diff,
+            MenuItem::Barn => ov_shown && self.overview_page == OverviewPage::Barn,
+            MenuItem::Whiteboard => ov_shown && self.overview_page == OverviewPage::Whiteboard,
+            MenuItem::Diff => ov_shown && self.overview_page == OverviewPage::Diff,
             _ => false,
         }
     }
@@ -161,7 +167,11 @@ impl ZmuxView {
         let t = self.theme;
         let os = Os::current();
         let maximized = window.is_maximized();
-        let icon = |glyph: &'static str, active: bool, id: &'static str, tip: String| {
+        let icon = |glyph: &'static str,
+                    active: bool,
+                    id: &'static str,
+                    label: &'static str,
+                    shortcut: Option<String>| {
             div()
                 .id(id)
                 .w(px(26.))
@@ -182,7 +192,7 @@ impl ZmuxView {
                     t.bg_menubar()
                 })
                 .cursor_pointer()
-                .tooltip(tip_for(t, tip))
+                .tooltip(tip_shortcut(t, label, shortcut))
                 .child(glyph)
         };
         let overview_unread = active_ws.map_or(0, |w| {
@@ -277,22 +287,17 @@ impl ZmuxView {
                     )
                     .child(div().w(px(1.)).h(px(16.)).mx(Space::xs()).bg(t.border()))
                     .child(
-                        icon(
-                            "▤",
-                            self.show_sidebar,
-                            "tb-sidebar",
-                            "Toggle sidebar".into(),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_sidebar = !this.show_sidebar;
-                                cx.notify();
-                            }),
-                        ),
+                        icon("▤", self.show_sidebar, "tb-sidebar", "Toggle Sidebar", None)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_sidebar = !this.show_sidebar;
+                                    cx.notify();
+                                }),
+                            ),
                     )
                     .child(
-                        icon("←", false, "tb-prev", "Previous workspace".into()).on_mouse_down(
+                        icon("←", false, "tb-prev", "Previous Workspace", None).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 this.cycle_workspace(-1);
@@ -301,7 +306,7 @@ impl ZmuxView {
                         ),
                     )
                     .child(
-                        icon("→", false, "tb-next", "Next workspace".into()).on_mouse_down(
+                        icon("→", false, "tb-next", "Next Workspace", None).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 this.cycle_workspace(1);
@@ -314,7 +319,8 @@ impl ZmuxView {
                             "⌕",
                             self.show_palette,
                             "tb-palette",
-                            chord_tip("Command palette", Some(AppShortcut::TogglePalette)),
+                            "Command Palette",
+                            long_label(AppShortcut::TogglePalette),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -363,7 +369,8 @@ impl ZmuxView {
                             "⇄",
                             self.sync_input,
                             "tb-sync",
-                            chord_tip("Broadcast sync input", Some(AppShortcut::ToggleSync)),
+                            "Toggle Sync Input",
+                            long_label(AppShortcut::ToggleSync),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -378,12 +385,13 @@ impl ZmuxView {
                             "▣",
                             self.zen_mode,
                             "tb-zen",
-                            chord_tip("Zen focus mode", Some(AppShortcut::ToggleZen)),
+                            "Toggle Zen",
+                            long_label(AppShortcut::ToggleZen),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.zen_mode = !this.zen_mode;
+                                this.toggle_zen_mode();
                                 cx.notify();
                             }),
                         ),
@@ -394,14 +402,21 @@ impl ZmuxView {
                             .child(
                                 icon(
                                     "◫",
-                                    self.show_overview,
+                                    if self.zen_mode {
+                                        self.overview_mode == OverviewMode::Hidden
+                                    } else {
+                                        self.overview_mode == OverviewMode::Shown
+                                    },
                                     "tb-overview",
-                                    "Overview (Diff · Whiteboard · Barn)".to_string(),
+                                    "Toggle Overview Panel",
+                                    None,
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
-                                        this.show_overview = !this.show_overview;
+                                        this.overview_mode =
+                                            toggle_overview_mode(this.overview_mode, this.zen_mode);
+                                        this.overview_hover = false;
                                         cx.notify();
                                     }),
                                 ),
