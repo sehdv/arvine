@@ -12,6 +12,7 @@ pub mod mail_view;
 pub mod mcp;
 pub mod menu_state;
 pub mod metrics;
+pub mod opener;
 pub mod palette;
 pub mod paste;
 pub mod refresh;
