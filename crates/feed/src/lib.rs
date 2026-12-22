@@ -418,20 +418,100 @@ fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// Where a literal parameter default (`None`, `3`) ending in `,` or `)` stops.
-fn literal_end(c: &[char], v: usize) -> Option<usize> {
-    let e = v + c[v..].iter().position(|&x| !is_name(x))?;
-    let number = c[v..e].iter().find(|&&x| x != '-');
-    let literal = number.is_some_and(char::is_ascii_digit)
-        || ["none", "null", "nil", "undefined", "true", "false"]
+/// Whether `head` ends in a capitalised path (`pkg.Creds`, `Vec::<u8>`), so a `{` after it opens a
+/// composite literal and not a body.
+fn ends_in_type(head: &[char]) -> bool {
+    let mut e = head.len();
+    while e > 0 && head[e - 1].is_whitespace() {
+        e -= 1;
+    }
+    let mut angle = 0_usize;
+    while e > 0 && (angle > 0 || head[e - 1] == '>') {
+        angle += usize::from(head[e - 1] == '>');
+        angle = angle.saturating_sub(usize::from(head[e - 1] == '<'));
+        e -= 1;
+    }
+    let path = head[..e].iter().rev();
+    let last = path
+        .take_while(|&&x| is_name(x) || x == ':')
+        .collect::<Vec<_>>();
+    let last = last
+        .split(|&&x| x == '.' || x == ':')
+        .find(|s| !s.is_empty());
+    last.and_then(|s| s.last())
+        .is_some_and(|x| x.is_uppercase())
+}
+
+/// Whether the first non-blank line after the newline at `i` is indented deeper than the line of
+/// `v` and starts with an operator.
+fn continued(c: &[char], v: usize, i: usize) -> bool {
+    let next = skip_spaces(c, i);
+    let indent = |at: usize| {
+        let start = c[..at]
             .iter()
-            .any(|w| word_eq(c, v, e, w));
-    (literal && matches!(c.get(skip_spaces(c, e)), Some(',' | ')'))).then_some(e)
+            .rposition(|&x| x == '\n')
+            .map_or(0, |p| p + 1);
+        c[start..at]
+            .iter()
+            .take_while(|x| x.is_whitespace())
+            .count()
+    };
+    c.get(next).is_some_and(|&x| "|?+.&,-*/%^:".contains(x)) && indent(next) > indent(v)
+}
+
+/// Where an unquoted default starting at `v` ends: a `,` `)` `;` or spaced `{` outside its own
+/// brackets, or the line's end. `None` if it goes on: a bracket or quote still open, a trailing
+/// operator, or a continuation line.
+fn expr_end(c: &[char], v: usize) -> Option<usize> {
+    // Angles are counted apart so the `>` of `->` or `a > b` closes no paren.
+    let (mut depth, mut angle) = (0_usize, 0_usize);
+    let mut quote = None;
+    let mut i = v;
+    while i < c.len() && c[i] != '\n' {
+        // Bounded so repeated `key:` stays linear; a longer one goes with its block.
+        if i - v >= 1000 {
+            return None;
+        }
+        let x = c[i];
+        if let Some(q) = quote {
+            if x == '\\' {
+                i += 1;
+            } else if x == q {
+                quote = None;
+            }
+        } else {
+            match x {
+                ',' | ')' | ';' if depth == 0 && angle == 0 => break,
+                // A glued brace (`Creds{`) or one after a type is the expression's own.
+                '{' if depth == 0
+                    && angle == 0
+                    && c[i - 1].is_whitespace()
+                    && !ends_in_type(&c[v..i]) =>
+                {
+                    break;
+                }
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                '<' => angle += 1,
+                '>' => angle = angle.saturating_sub(1),
+                _ if is_quote(x) => quote = Some(x),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let mut e = i;
+    while e > v && c[e - 1].is_whitespace() {
+        e -= 1;
+    }
+    let at_line_end = i >= c.len() || c[i] == '\n';
+    let goes_on = at_line_end && (e > v && "\\+-*/%|&?.=".contains(c[e - 1]) || continued(c, v, i));
+    (depth == 0 && angle == 0 && quote.is_none() && !goes_on).then_some(e)
 }
 
 /// The value of `name: Type = value`, where `t` starts the type. The `=` is not the name's if an
-/// unbalanced `,` `)` or `;` comes first. A value that is not quoted, bracketed or a literal
-/// (`Some("x")`) goes with its whole block.
+/// unbalanced `,` `)` or `;` comes first. A value that is not quoted or bracketed is an
+/// expression; only one left open (`Some(`) goes with its whole block.
 fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
     let c = ends.c;
     // Bounded so repeated `key:` stays linear.
@@ -462,10 +542,7 @@ fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
         // Go's `[]byte("x")`: the empty brackets are a type, not the value.
         Some('[') if c.get(v + 1) == Some(&']') => (v, ends.blocks.end_of(v)),
         Some(&x) if is_quote(x) || x == '{' || x == '[' => ends.value_range_in(v, false, true),
-        Some(_) => (
-            v,
-            literal_end(c, v).unwrap_or_else(|| ends.blocks.end_of(v)),
-        ),
+        Some(_) => (v, expr_end(c, v).unwrap_or_else(|| ends.blocks.end_of(v))),
         None => return,
     };
     if e > s {

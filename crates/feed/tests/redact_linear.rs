@@ -76,7 +76,8 @@ fn results_match_the_previous_implementation() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    assert_eq!(hash, 8_428_047_834_945_448_842);
+    // Recorded again when a parameter default stopped taking its whole block.
+    assert_eq!(hash, 3_981_262_587_324_702_048);
 }
 
 #[test]
