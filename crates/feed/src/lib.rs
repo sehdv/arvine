@@ -118,6 +118,105 @@ fn skip_ws_escapes(c: &[char], mut i: usize) -> usize {
     }
 }
 
+/// Line facts for an opener whose closer is missing: its block is the opener line plus the
+/// following lines indented deeper. A diff's `+`/`-` column counts as indentation.
+struct Blocks<'a> {
+    line_of: Vec<usize>,
+    indent: Vec<Option<usize>>,
+    /// First later non-blank line indented no deeper than this one.
+    next: Vec<usize>,
+    /// End of each line's block.
+    end: Vec<usize>,
+    /// The `path:12:` prefix path of grep output, empty without one.
+    path: Vec<&'a [char]>,
+}
+
+/// Splits `path:12:text` or `path-12-text` (rg/grep output) into path and text.
+// shortcut: paths with spaces or quotes are not recognized, so their blocks end at the opener.
+fn grep_prefix(line: &[char]) -> (&[char], &[char]) {
+    let stop = line.iter().position(|&x| x.is_whitespace() || is_quote(x));
+    for (i, &sep) in line.iter().enumerate().take(stop.unwrap_or(line.len())) {
+        if i == 0 || !matches!(sep, ':' | '-') {
+            continue;
+        }
+        let digits = line[i + 1..]
+            .iter()
+            .take_while(|x| x.is_ascii_digit())
+            .count();
+        if digits > 0 && line.get(i + 1 + digits) == Some(&sep) {
+            return (&line[..i], &line[i + digits + 2..]);
+        }
+    }
+    (&[], line)
+}
+
+impl<'a> Blocks<'a> {
+    fn new(c: &'a [char]) -> Self {
+        let mut line_of = Vec::with_capacity(c.len() + 1);
+        let (mut indent, mut ends) = (Vec::new(), Vec::new());
+        let mut start = 0;
+        let mut path = Vec::new();
+        for line in c.split(|&x| x == '\n') {
+            let (file, text) = grep_prefix(line);
+            path.push(file);
+            let marker = usize::from(matches!(text.first(), Some('+' | '-')));
+            let first = text[marker..].iter().position(|x| !x.is_whitespace());
+            line_of.extend(std::iter::repeat_n(indent.len(), line.len() + 1));
+            indent.push(first.map(|p| p + marker));
+            ends.push(start + line.len() - usize::from(line.last() == Some(&'\r')));
+            start += line.len() + 1;
+        }
+        let n = indent.len();
+        let (mut next, mut end) = (vec![n; n], ends.clone());
+        let mut open: Vec<usize> = Vec::new();
+        // Last non-blank line before each line.
+        let mut prev = Vec::with_capacity(n + 1);
+        let mut last = 0;
+        for (l, i) in indent.iter().enumerate() {
+            prev.push(last);
+            if i.is_some() {
+                last = l;
+            }
+        }
+        prev.push(last);
+        for l in (0..n).rev() {
+            if indent[l].is_none() {
+                continue;
+            }
+            while open
+                .last()
+                .is_some_and(|&j| path[j] == path[l] && indent[j] > indent[l])
+            {
+                open.pop();
+            }
+            next[l] = open.last().copied().unwrap_or(n);
+            end[l] = ends[prev[next[l]].max(l)];
+            open.push(l);
+        }
+        Self {
+            line_of,
+            indent,
+            next,
+            end,
+            path,
+        }
+    }
+
+    fn end_of(&self, v: usize) -> usize {
+        self.end[self.line_of[v]]
+    }
+
+    /// Whether a closer at `k` still belongs to the block opened at `v`.
+    fn holds(&self, v: usize, k: usize) -> bool {
+        let (open, close) = (self.line_of[v], self.line_of[k]);
+        close == open
+            || close < self.next[open]
+            || (close == self.next[open]
+                && self.path[close] == self.path[open]
+                && self.indent[close] == self.indent[open])
+    }
+}
+
 /// Where a value ends from every position, built once so repeated lookups cannot rescan.
 struct Ends<'a> {
     c: &'a [char],
@@ -128,6 +227,7 @@ struct Ends<'a> {
     bracket: Vec<usize>,
     cookie: Vec<usize>,
     colon: Vec<usize>,
+    blocks: Blocks<'a>,
 }
 
 /// For every index, the first position at or after it where the scan stops, else `len`.
@@ -190,6 +290,7 @@ impl<'a> Ends<'a> {
             bracket,
             cookie,
             colon,
+            blocks: Blocks::new(c),
         }
     }
 
@@ -206,15 +307,26 @@ impl<'a> Ends<'a> {
         };
         if is_quote(first) {
             let q = usize::from(first == '\'');
-            if !escaped {
-                return (v + 1, self.quoted[q][v + 1]);
-            }
             // The backslash before the closing quote cannot be the opening quote itself.
-            let k = self.escaped[q][(v + 2).min(c.len())];
-            return (v + 1, if k < c.len() { k - 1 } else { k });
+            let k = if escaped {
+                self.escaped[q][(v + 2).min(c.len())]
+            } else {
+                self.quoted[q][v + 1]
+            };
+            let end = if k >= c.len() {
+                self.blocks.end_of(v).max(v + 1)
+            } else {
+                k - usize::from(escaped)
+            };
+            return (v + 1, end);
         }
         if first == '{' || first == '[' {
-            return (v, self.bracket[v]);
+            let e = self.bracket[v];
+            let closed = e > v && e <= c.len() && matches!(c[e - 1], '}' | ']');
+            if closed && self.blocks.holds(v, e - 1) {
+                return (v, e);
+            }
+            return (v, self.blocks.end_of(v));
         }
         (v, self.bare[v])
     }
@@ -274,6 +386,9 @@ fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
             out.push((v, e));
             v = skip_ws_escapes(c, e);
         }
+        if c[i] == ':' {
+            typed_value(ends, v, out);
+        }
         let mut escaped = false;
         while c.get(v) == Some(&'\\') {
             v += 1;
@@ -291,6 +406,57 @@ fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
         }
         if e > s {
             out.push((s, e));
+        }
+    }
+}
+
+/// The value of `name: Type = value`, where `t` starts the type. A value that is not quoted or
+/// bracketed (`Some("x")`) goes with its whole block.
+fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
+    let c = ends.c;
+    // Bounded so repeated `key:` stays linear.
+    let limit = c.len().min(t + 200);
+    let mut square = 0_usize;
+    while t < limit {
+        square += usize::from(c[t] == '[');
+        square = square.saturating_sub(usize::from(c[t] == ']'));
+        match (c[t], c.get(t + 1)) {
+            ('=', Some('>')) => t += 2,
+            ('=', Some('=')) => return,
+            ('=', _) => break,
+            // `[u8; 32]`
+            (';', _) if square > 0 => t += 1,
+            (x, _) if x.is_alphanumeric() || " \t_.:<>[](),&'|?*".contains(x) => t += 1,
+            _ => return,
+        }
+    }
+    if t >= limit {
+        return;
+    }
+    let v = skip_ws_escapes(c, t + 1);
+    let (s, e) = match c.get(v) {
+        // Go's `[]byte("x")`: the empty brackets are a type, not the value.
+        Some('[') if c.get(v + 1) == Some(&']') => (v, ends.blocks.end_of(v)),
+        Some(&x) if is_quote(x) || x == '{' || x == '[' => ends.value_range(v),
+        Some(_) => (v, ends.blocks.end_of(v)),
+        None => return,
+    };
+    if e > s {
+        out.push((s, e));
+    }
+}
+
+/// Go's `var password string = "x"`: the name and type have no `:` between them.
+fn go_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+    let c = ends.c;
+    for w in words(c).windows(3) {
+        let [(ks, ke), (s, e), (t, _)] = [w[0], w[1], w[2]];
+        if (word_eq(c, ks, ke, "var") || word_eq(c, ks, ke, "const"))
+            && c[s..e].iter().all(|&x| is_name(x))
+            && sensitive_name(&c[s..e])
+            && !matches!(c[t], '=' | ':')
+        {
+            typed_value(ends, t, out);
         }
     }
 }
@@ -608,6 +774,7 @@ pub fn redact_output(input: &str) -> String {
     let mut ranges = Vec::new();
     pem_ranges(&c, &mut ranges);
     assignment_ranges(&ends, &mut ranges);
+    go_ranges(&ends, &mut ranges);
     flag_ranges(&ends, &mut ranges);
     userinfo_ranges(&c, &mut ranges);
     short_flag_ranges(&ends, &mut ranges);
