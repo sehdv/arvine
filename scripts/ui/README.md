@@ -10,9 +10,9 @@ macOS or Linux.
 |---|---|---|
 | `ui-launch.ps1` | `-Exe <arvine.exe> [-ArvineHome <dir>] [-Cwd <dir>] [-WaitSeconds 15]` | prints only the pid; exit 2 if no window in time |
 | `ui-input.ps1` | `-TargetPid <pid> -Actions "<a>;<b>;..."` | exit 3 and `ABORT: foreground pid X is not Y` if the guard fails |
-| `ui-shot.ps1` | `-TargetPid <pid> -Out <png>` | prints the PNG path; creates the folder; does not change focus |
+| `ui-shot.ps1` | `-TargetPid <pid> -Out <png>` | prints the PNG path; creates the folder; does not change focus; exit 3 and no PNG if another window covers it |
 | `ui-pixel.ps1` | `-Image <png> -Points "x,y;x,y"` | `x,y=rrggbb` per point, lowercase hex; exit 2 if image missing or point outside |
-| `ui-focus.ps1` | `-Image <png> -Xs 500,1100 [-YMin 28] [-YMax 52] [-Y N] [-FocusColor 5c5c5c] [-IdleColor 2a2a2a]` | `x=focused`, `x=idle` or `x=unknown(rrggbb)` (pixel at the first scanned row); exit 2 if image missing or an x is outside the image |
+| `ui-focus.ps1` | `-Image <png> -Xs 500,1100 [-YMin 28] [-YMax 52] [-Y N] [-FocusColor 5c5c5c] [-IdleColor 2a2a2a] [-Tolerance 12]` (per channel) | `x=focused`, `x=idle` or `x=unknown(rrggbb)` (pixel at the first scanned row); exit 2 if image missing or an x is outside the image |
 | `ui-kill.ps1` | `-TargetPid <pid>` | `killed <pid>` or `not running`; exit 5 if the process is not named arvine |
 
 ui-focus defaults are theme.rs `BORDER_FOCUS_HEX` 0x5c5c5c and `BORDER_HEX` 0x2a2a2a, read at the top
@@ -20,10 +20,10 @@ border of the panes, scanning rows YMin..YMax (default 28..52); `-Y N` scans onl
 
 ### ui-input actions
 
-Separated by `;`. Coordinates are window-relative.
+Separated by `;`. Coordinates are relative to the visible window frame, the same pixels as a `ui-shot` PNG.
 
 - `move X Y`: smooth move (12 steps) plus a 1 px jiggle; rejected (exit 2) when X,Y fall outside the window
-- `down`, `up`: left button
+- `down`, `up`: left button; `down` and the wheels abort (exit 3) if the window under the cursor is not the target
 - `wheel N`, `hwheel N`: vertical or horizontal wheel, also behind the foreground guard
 - `wait MS`
 - `key CHORD`: modifiers `ctrl`, `shift`, `alt` then one key (letters, digits, enter, tab, esc, space,
