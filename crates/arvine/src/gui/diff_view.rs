@@ -51,17 +51,52 @@ fn parse_hunk_starts(header: &str) -> Option<(u32, u32)> {
     Some((old_start, new_start))
 }
 
+/// Undo git's C-style quoting of a path holding quotes, backslashes or control characters.
+fn unquote(path: &str) -> String {
+    let Some(inner) = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) else {
+        return path.to_string();
+    };
+    let mut out = Vec::new();
+    let mut bytes = inner.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        match bytes.next() {
+            Some(b'a') => out.push(7),
+            Some(b'b') => out.push(8),
+            Some(b't') => out.push(b'\t'),
+            Some(b'n') => out.push(b'\n'),
+            Some(b'v') => out.push(11),
+            Some(b'f') => out.push(12),
+            Some(b'r') => out.push(b'\r'),
+            Some(high @ b'0'..=b'3') => {
+                let low = bytes.by_ref().take(2);
+                out.push(low.fold(high - b'0', |n, d| n * 8 + d.wrapping_sub(b'0')));
+            }
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_git_header_path(line: &str) -> Option<String> {
     let rest = line.strip_prefix("diff --git ")?;
-    if let Some((_, b)) = rest.split_once(" b/") {
-        return Some(b.trim().to_string());
+    if let Some(at) = rest.rfind(" \"b/") {
+        let b = unquote(&rest[at + 1..]);
+        return b.strip_prefix("b/").map(str::to_string);
     }
-    rest.split_whitespace().last().map(|s| {
-        s.strip_prefix("b/")
-            .or_else(|| s.strip_prefix("a/"))
-            .unwrap_or(s)
-            .to_string()
-    })
+    // Both sides name the same file (`a/P b/P`), so split by length: P may itself hold " b/".
+    let n = rest.len().saturating_sub(5) / 2;
+    if let Some(path) = rest.get(2..2 + n) {
+        if rest.get(2 + n..).and_then(|s| s.strip_prefix(" b/")) == Some(path) {
+            return Some(path.to_string());
+        }
+    }
+    // Renames and copies are corrected by their `rename to` / `copy to` line.
+    rest.split_once(" b/").map(|(_, b)| b.to_string())
 }
 
 /// Parse unified `git diff` output into per-file sections with tracked old/new line numbers.
@@ -102,6 +137,12 @@ pub fn parse_unified_diff(raw: &str) -> Vec<FileDiffSection> {
         }
 
         if !in_hunk {
+            let moved_to = raw_line
+                .strip_prefix("rename to ")
+                .or_else(|| raw_line.strip_prefix("copy to "));
+            if let Some(path) = moved_to {
+                cur_path = unquote(path);
+            }
             cur_lines.push(ParsedDiffLine {
                 kind: DiffLineKind::Meta,
                 old_line: None,
@@ -648,7 +689,14 @@ impl ArvineView {
                                                                     &open_path,
                                                                 )
                                                             {
-                                                                cx.open_with_system(&abs);
+                                                                // Never execute repo content.
+                                                                if crate::opener::is_inert(&abs) {
+                                                                    cx.open_with_system(&abs);
+                                                                } else {
+                                                                    cx.reveal_path(
+                                                                        &crate::opener::shell_path(&abs),
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     }),
@@ -738,6 +786,26 @@ diff --git a/src/b.rs b/src/b.rs
         assert_eq!((lines[6].old_line, lines[6].new_line), (None, Some(11)));
         assert_eq!(lines[7].kind, DiffLineKind::Added);
         assert_eq!((lines[7].old_line, lines[7].new_line), (None, Some(12)));
+    }
+
+    #[test]
+    fn section_paths_survive_quoting_renames_and_missing_hunks() {
+        let sample = r#"diff --git "a/q\"uote\t.rs" "b/q\"uote\t.rs"
+old mode 100644
+diff --git a/a b/c.bin b/a b/c.bin
+Binary files a/a b/c.bin and b/a b/c.bin differ
+diff --git a/x b/y "b/new\\name"
+rename from x b/y
+rename to "new\\name"
+diff --git a/old b/new
+copy from old
+copy to new
+"#;
+        let paths: Vec<String> = parse_unified_diff(sample)
+            .into_iter()
+            .map(|s| s.path)
+            .collect();
+        assert_eq!(paths, ["q\"uote\t.rs", "a b/c.bin", "new\\name", "new"]);
     }
 
     #[test]
