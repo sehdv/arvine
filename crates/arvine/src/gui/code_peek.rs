@@ -467,8 +467,8 @@ fn button(
 
 fn diff_row(t: Theme, line: &ParsedDiffLine) -> impl IntoElement {
     let (bg, fg) = match line.kind {
-        DiffLineKind::Added => (rgba(0x73c9911a), t.diff_add()),
-        DiffLineKind::Removed => (rgba(0xe06c751a), t.diff_del()),
+        DiffLineKind::Added => (t.diff_add_bg(), t.diff_add()),
+        DiffLineKind::Removed => (t.diff_del_bg(), t.diff_del()),
         _ => (rgba(0x00000000), t.text_muted()),
     };
     let number = line.new_line.or(line.old_line);

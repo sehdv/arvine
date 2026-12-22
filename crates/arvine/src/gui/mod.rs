@@ -178,8 +178,14 @@ impl ArvineView {
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let theme = Theme::from_prefs(prefs);
+        let mut theme = Theme::from_prefs(prefs);
+        settings_overlay::apply_appearance(&mut theme, cx);
         window.set_background_appearance(theme.window_background());
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.theme.resolve(window.appearance());
+            cx.notify();
+        })
+        .detach();
 
         // Sleep until a PTY or the mux signals; the 16ms pause coalesces bursts to <= 60 redraws/s.
         let loop_wake = wake.clone();
@@ -1099,7 +1105,7 @@ impl ArvineView {
                 let border_color = if has_notif {
                     t.notify()
                 } else if self.sync_input {
-                    crate::theme::warm_orange(0x99)
+                    t.warm_orange(0x99)
                 } else if is_focused {
                     t.border_focus()
                 } else {
@@ -1109,7 +1115,7 @@ impl ArvineView {
                 let dot_color = if has_notif {
                     t.notify()
                 } else if is_pulsing {
-                    crate::theme::warm_yellow(0xff)
+                    t.warm_yellow(0xff)
                 } else if alive {
                     t.diff_add()
                 } else {

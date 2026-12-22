@@ -1,14 +1,12 @@
 use arvine_mux::workspace::{Workspace, WorkspaceId};
-use gpui::{
-    canvas, div, point, prelude::*, px, rgba, Context, MouseButton, MouseDownEvent, PathBuilder,
-};
+use gpui::{canvas, div, point, prelude::*, px, Context, MouseButton, MouseDownEvent, PathBuilder};
 
 use crate::gui::canvas::{agent_breakdown, ws_status, WsStatus};
 use crate::gui::tooltips::tip;
 use crate::gui::{feed_view, ArvineView};
 use crate::palette::{build_palette_entries, filter_palette, MAX_VISIBLE_PALETTE_ITEMS};
 use crate::terminal_input::AppShortcut;
-use crate::theme::{warm_orange, warm_yellow, Radius, Space};
+use crate::theme::{Radius, Space, Theme};
 
 /// Top-left titlebar brand mark: literally the text `Ar`.
 pub(super) fn render_arvine_mark(color: gpui::Rgba) -> gpui::AnyElement {
@@ -21,11 +19,8 @@ pub(super) fn render_arvine_mark(color: gpui::Rgba) -> gpui::AnyElement {
 }
 
 /// Detailed layered-glass vector icon for the bottom-bar View settings button.
-pub(super) fn render_layered_glass_icon(
-    primary: gpui::Rgba,
-    muted: gpui::Rgba,
-    size: f32,
-) -> gpui::AnyElement {
+pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement {
+    let (primary, muted, glass) = (t.text_primary(), t.text_muted(), t.glass_fill());
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -40,7 +35,7 @@ pub(super) fn render_layered_glass_icon(
             fill.line_to(p(1.8, 5.4));
             fill.close();
             if let Ok(path) = fill.build() {
-                window.paint_path(path, rgba(0xffffff38));
+                window.paint_path(path, glass);
             }
 
             // Top diamond outline.
@@ -133,7 +128,7 @@ impl ArvineView {
             .top(px(0.))
             .left(px(0.))
             .size_full()
-            .bg(rgba(0x00000066))
+            .bg(t.scrim(0x66))
             .flex()
             .justify_center()
             .pt(px(64.))
@@ -301,7 +296,7 @@ impl ArvineView {
                                                         .w(px(3.))
                                                         .h(px(22.))
                                                         .rounded(Radius::pill())
-                                                        .bg(warm_orange(0xff)),
+                                                        .bg(t.warm_orange(0xff)),
                                                 )
                                             })
                                             .child(
@@ -519,7 +514,7 @@ impl ArvineView {
                                 .then(|| format!("+{} -{}", g.insertions, g.deletions))
                         });
                         let dot_color = if has_unread {
-                            crate::theme::warm_orange(0xff)
+                            t.warm_orange(0xff)
                         } else if is_active {
                             t.text_primary()
                         } else {
@@ -734,8 +729,8 @@ impl ArvineView {
                             .border_1()
                             .border_color(match status {
                                 WsStatus::Unread => t.notify(),
-                                WsStatus::Review => warm_orange(0xff),
-                                WsStatus::Streaming => warm_yellow(0xff),
+                                WsStatus::Review => t.warm_orange(0xff),
+                                WsStatus::Streaming => t.warm_yellow(0xff),
                                 WsStatus::Idle if is_active => t.border_focus(),
                                 WsStatus::Idle => t.border(),
                             })
@@ -798,7 +793,7 @@ impl ArvineView {
                                         .w(px(7.))
                                         .h(px(7.))
                                         .rounded(Radius::pill())
-                                        .bg(crate::theme::warm_orange(0xff)),
+                                        .bg(t.warm_orange(0xff)),
                                 )
                             })
                     })),

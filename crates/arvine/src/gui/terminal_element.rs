@@ -60,9 +60,10 @@ impl Segment {
     }
 }
 
-fn cell_color_to_rgba(color: CellColor, fallback: Rgba) -> Rgba {
+fn cell_color_to_rgba(color: CellColor, fallback: Rgba, t: &Theme) -> Rgba {
     match color {
         CellColor::Default => fallback,
+        CellColor::Ansi(index) => t.ansi(index),
         CellColor::Rgb(r, g, b) => {
             rgba(((u32::from(r)) << 24) | ((u32::from(g)) << 16) | ((u32::from(b)) << 8) | 0xff)
         }
@@ -71,8 +72,8 @@ fn cell_color_to_rgba(color: CellColor, fallback: Rgba) -> Rgba {
 
 fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
     let default_bg = rgba(0x00000000);
-    let mut fg = cell_color_to_rgba(sp.fg, t.text_primary());
-    let mut bg = cell_color_to_rgba(sp.bg, default_bg);
+    let mut fg = cell_color_to_rgba(sp.fg, t.text_primary(), t);
+    let mut bg = cell_color_to_rgba(sp.bg, default_bg, t);
     if sp.inverse {
         let next_fg = if bg == default_bg { t.bg_base() } else { bg };
         bg = fg;
@@ -109,17 +110,13 @@ pub(super) fn highlight_segments(
         }
     }
     runs.into_iter()
-        .map(|(selected, underline, text)| Segment {
-            bg: selected.then(|| t.border_focus()),
-            underline,
-            ..Segment::plain(
-                text,
-                if selected {
-                    t.bg_base()
-                } else {
-                    t.text_primary()
-                },
-            )
+        .map(|(selected, underline, text)| {
+            let (bg, fg) = t.selection();
+            Segment {
+                bg: selected.then_some(bg),
+                underline,
+                ..Segment::plain(text, if selected { fg } else { t.text_primary() })
+            }
         })
         .collect()
 }
@@ -211,11 +208,7 @@ impl ArvineView {
         TerminalElement {
             rows,
             cursor: snap.and_then(|s| cursor_cell(s, is_focused)),
-            // Translucent so the glyph under the cursor stays readable.
-            cursor_color: Rgba {
-                a: 0.5,
-                ..t.text_primary()
-            },
+            cursor_color: t.cursor(),
             pid,
             grids: Rc::clone(&self.mouse.bounds),
         }

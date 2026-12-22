@@ -1,6 +1,6 @@
 use arvine_mux::review::ReviewMode;
 use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
-use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window, WindowControlArea};
+use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
 use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Section};
 use crate::gui::panels::render_arvine_mark;
@@ -9,7 +9,7 @@ use crate::gui::ArvineView;
 use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
 use crate::shortcuts::{label as chord_label, long_label};
 use crate::terminal_input::AppShortcut;
-use crate::theme::{warm_orange, GlassStyle, Radius, Space};
+use crate::theme::{GlassStyle, Radius, Space};
 use crate::window_controls::{controls_for, Os, CONTROL_H, CONTROL_W};
 
 #[derive(Clone, Copy)]
@@ -233,8 +233,8 @@ impl ArvineView {
                 .px(px(5.))
                 .rounded(Radius::sm())
                 .border_1()
-                .border_color(warm_orange(0xff))
-                .text_color(warm_orange(0xff))
+                .border_color(t.warm_orange(0xff))
+                .text_color(t.warm_orange(0xff))
                 .text_size(px(9.))
                 .child(label)
         };
@@ -601,7 +601,11 @@ impl ArvineView {
                         .cursor_pointer()
                         .hover(move |s| {
                             if is_quit {
-                                s.bg(rgba(0xe06c7522)).text_color(t.diff_del())
+                                s.bg(gpui::Rgba {
+                                    a: 0.13,
+                                    ..t.diff_del()
+                                })
+                                .text_color(t.diff_del())
                             } else {
                                 s.bg(t.bg_card_active())
                             }
@@ -626,7 +630,7 @@ impl ArvineView {
                                         .items_center()
                                         .justify_center()
                                         .text_color(if live {
-                                            warm_orange(0xff)
+                                            t.warm_orange(0xff)
                                         } else {
                                             t.text_muted()
                                         })
@@ -639,11 +643,11 @@ impl ArvineView {
                                             .px(px(5.))
                                             .py(px(1.))
                                             .rounded(Radius::pill())
-                                            .bg(rgba(0xfb923c24))
+                                            .bg(t.warm_orange(0x24))
                                             .border_1()
-                                            .border_color(warm_orange(0x88))
+                                            .border_color(t.warm_orange(0x88))
                                             .text_size(px(9.))
-                                            .text_color(warm_orange(0xff))
+                                            .text_color(t.warm_orange(0xff))
                                             .child("ON"),
                                     )
                                 }),

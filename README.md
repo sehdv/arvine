@@ -22,12 +22,12 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 - **Agent activity**: a per-workspace barn, the hook-fed log of tool use. Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for the CLI.
 - **Sidebar status**: each workspace's ring shows, most urgent first, an unread notification, a pending review or streaming output, and the sidebar counts the agents running in it (claude, codex, agy).
 - **Pane pages**: when pane columns overflow the window, dots at the bottom of the canvas jump between pages.
-- **View and review**: the View button at the bottom left picks the surface material and opacity; the app menu's Review entry picks the [Code Peek](#code-peek-review-gate) mode.
+- **View and review**: the View button at the bottom left picks the appearance (Dark by default, Light, or Auto to follow the system), surface material and opacity; the app menu's Review entry picks the [Code Peek](#code-peek-review-gate) mode.
 - **Image paste**: pasting when the clipboard holds an image and no text saves it as a PNG in the system temp directory and types its path into the pane.
 - **Tool-use feed and gate**: an opt-in hook posts every tool call an agent makes to the barn, with credentials redacted (see [Tool-use feed](#tool-use-feed)), and `arvine hook --gate` lets your own command allow or deny a call (see [Gate](#gate)).
 - **Scriptable**: a loopback IPC server and the CLI below let any shell or agent create workspaces, split and close panes, rename workspaces and read pane output.
 - **Terminal comfort**: mouse selection with word and line clicks, wheel scrolling of pane history, a right-click menu, clickable links, bracketed paste, and broadcast input to every pane in a workspace.
-- **Look**: black and neutral grey, with an optional frosted-glass window (`Ctrl+Shift+T`, remembered in `$ARVINE_HOME/ui.json`), window controls in the title bar and hover tooltips.
+- **Look**: black and neutral grey or warm off-white, with an optional frosted-glass window (`Ctrl+Shift+T`, remembered in `$ARVINE_HOME/ui.json`), window controls in the title bar and hover tooltips.
 
 ### Mouse
 

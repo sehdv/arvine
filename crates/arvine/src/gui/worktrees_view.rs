@@ -16,7 +16,7 @@ use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel,
 
 use super::tooltips::tip;
 use super::ArvineView;
-use crate::theme::{warm_orange, Radius, Space};
+use crate::theme::{Radius, Space};
 
 const NAME_LIMIT: usize = 100;
 const STATUS_TTL: Duration = Duration::from_secs(5);
@@ -584,7 +584,7 @@ impl ArvineView {
                 el.child(div().text_color(t.diff_del()).child(err))
             })
             .when_some(self.worktree_status.clone(), |el, status| {
-                el.child(div().text_color(warm_orange(0xff)).child(status))
+                el.child(div().text_color(t.warm_orange(0xff)).child(status))
             });
         super::menu::beside_row(flyout)
     }
@@ -624,8 +624,8 @@ impl ArvineView {
                         .rounded(Radius::sm())
                         .bg(t.bg_card())
                         .border_1()
-                        .border_color(warm_orange(0x88))
-                        .text_color(warm_orange(0xff))
+                        .border_color(t.warm_orange(0x88))
+                        .text_color(t.warm_orange(0xff))
                         .child(status.clone()),
                 )
             })
@@ -744,7 +744,7 @@ impl ArvineView {
                                                 .rounded(Radius::pill())
                                                 .bg(t.bg_base())
                                                 .text_size(px(10.))
-                                                .text_color(warm_orange(0xff))
+                                                .text_color(t.warm_orange(0xff))
                                                 .child("prunable"),
                                         )
                                     })

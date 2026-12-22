@@ -28,8 +28,9 @@ fn ansi_spans_extract_inverse_truecolor_256_16_and_text_attributes() {
 
     assert_eq!(row0[4].text, "BOTH");
     assert!(row0[4].inverse);
-    assert!(matches!(row0[4].fg, CellColor::Rgb(_, _, _)));
-    assert!(matches!(row0[4].bg, CellColor::Rgb(_, _, _)));
+    // Named colors stay indexes so the UI can theme them.
+    assert_eq!(row0[4].fg, CellColor::Ansi(1));
+    assert_eq!(row0[4].bg, CellColor::Ansi(4));
 
     // 2. Bold + italic + underline, dim + 256-color grayscale, and wide UTF-8 characters.
     let attrs = "\x1b[1;3;4m中文OK\x1b[0m \x1b[2;38;5;244mDIM\x1b[0m";

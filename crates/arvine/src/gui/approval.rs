@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 use arvine_mux::approval::{ApprovalRequest, Decision};
-use gpui::{div, prelude::*, px, rgba, Context, KeyDownEvent, Window};
+use gpui::{div, prelude::*, px, Context, KeyDownEvent, Window};
 
 use super::ArvineView;
 use crate::theme::{Radius, Space};
@@ -102,7 +102,7 @@ impl ArvineView {
                 .top(px(0.))
                 .left(px(0.))
                 .size_full()
-                .bg(rgba(0x000000aa))
+                .bg(self.theme.scrim(0xaa))
                 .flex()
                 .justify_center()
                 .items_center()

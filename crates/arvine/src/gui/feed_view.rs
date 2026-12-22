@@ -6,7 +6,7 @@ use arvine_mux::barn::BarnEntry;
 use gpui::{div, prelude::*, px, Context, MouseButton};
 
 use crate::gui::ArvineView;
-use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
+use crate::theme::{Radius, Space, Theme};
 
 pub const FEED_PREFIX: &str = "feed/";
 pub const MAX_SUMMARY_CHARS: usize = 120;
@@ -31,7 +31,7 @@ impl FeedOutcome {
 
     pub fn color(self, t: Theme) -> gpui::Rgba {
         match self {
-            Self::Requested => warm_yellow(0xff),
+            Self::Requested => t.warm_yellow(0xff),
             Self::Ok => t.diff_add(),
             Self::Failed => t.diff_del(),
             Self::Unknown => t.text_muted(),
@@ -260,7 +260,7 @@ pub(super) fn render_feed_section(
                             .px(px(4.))
                             .rounded(Radius::sm())
                             .bg(t.bg_base())
-                            .text_color(warm_orange(0xff))
+                            .text_color(t.warm_orange(0xff))
                             .child(r.tool),
                     )
                     .child(
@@ -448,7 +448,7 @@ mod tests {
         let t = Theme::from_frosted(false);
         assert_eq!(FeedOutcome::Ok.color(t), t.diff_add());
         assert_eq!(FeedOutcome::Failed.color(t), t.diff_del());
-        assert_eq!(FeedOutcome::Requested.color(t), warm_yellow(0xff));
+        assert_eq!(FeedOutcome::Requested.color(t), t.warm_yellow(0xff));
         assert_eq!(FeedOutcome::Unknown.color(t), t.text_muted());
     }
 }

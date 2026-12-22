@@ -6,11 +6,11 @@ use std::rc::Rc;
 use super::wiring::{changed_lines, peek_tip};
 use arvine_mux::git::{repo_toplevel, CheckState};
 use arvine_mux::workspace::Workspace;
-use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
+use gpui::{div, prelude::*, px, Context, MouseButton};
 
 use super::tooltips::tip;
 use super::ArvineView;
-use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
+use crate::theme::{Radius, Space, Theme};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DiffTab {
@@ -220,8 +220,8 @@ pub fn diff_ratio_widths(insertions: usize, deletions: usize, total_px: f32) -> 
 
 fn render_diff_line(t: Theme, line: ParsedDiffLine) -> gpui::AnyElement {
     let (bg, fg) = match line.kind {
-        DiffLineKind::Added => (Some(rgba(0x73c9911a)), t.diff_add()),
-        DiffLineKind::Removed => (Some(rgba(0xe06c751a)), t.diff_del()),
+        DiffLineKind::Added => (Some(t.diff_add_bg()), t.diff_add()),
+        DiffLineKind::Removed => (Some(t.diff_del_bg()), t.diff_del()),
         DiffLineKind::HunkHeader => (Some(t.bg_header()), t.diff_hunk()),
         DiffLineKind::Meta => (None, t.text_muted()),
         DiffLineKind::Context => (None, t.text_secondary()),
@@ -445,7 +445,7 @@ impl ArvineView {
                     let check_color = match pr.checks_state {
                         CheckState::Passing => t.diff_add(),
                         CheckState::Failing => t.diff_del(),
-                        CheckState::Pending => warm_yellow(0xff),
+                        CheckState::Pending => t.warm_yellow(0xff),
                         CheckState::None => t.text_muted(),
                     };
                     div()
@@ -491,7 +491,7 @@ impl ArvineView {
                                         .child(
                                             div()
                                                 .font_family("Consolas")
-                                                .text_color(warm_orange(0xff))
+                                                .text_color(t.warm_orange(0xff))
                                                 .child(format!("#{}", pr.number)),
                                         )
                                         .when(pr.is_draft, |d| {

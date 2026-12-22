@@ -13,7 +13,7 @@ use super::ArvineView;
 use crate::gui::{MENUBAR_PX, STATUS_BAR_PX};
 use crate::shortcuts::long_label;
 use crate::terminal_input::AppShortcut;
-use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
+use crate::theme::{Radius, Space, Theme};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OverviewMode {
@@ -118,7 +118,7 @@ fn count_label(t: Theme, count: usize, highlight: bool) -> gpui::AnyElement {
     div()
         .text_size(px(10.))
         .text_color(if highlight {
-            warm_orange(0xff)
+            t.warm_orange(0xff)
         } else {
             t.text_muted()
         })
@@ -659,7 +659,7 @@ impl ArvineView {
                                             .max_w(px(120.))
                                             .truncate()
                                             .font_family("Consolas")
-                                            .text_color(warm_orange(0xff))
+                                            .text_color(t.warm_orange(0xff))
                                             .child(r.tool.clone()),
                                     )
                                     .child(
@@ -747,7 +747,7 @@ impl ArvineView {
                                                 .flex_shrink_0()
                                                 .rounded(Radius::pill())
                                                 .bg(if unread {
-                                                    warm_yellow(0xff)
+                                                    t.warm_yellow(0xff)
                                                 } else if alive {
                                                     t.diff_add()
                                                 } else {
