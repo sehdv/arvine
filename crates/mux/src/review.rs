@@ -302,10 +302,7 @@ fn long_name(typed: &str) -> &str {
     };
     match (no, full) {
         (false, full) => full,
-        (true, "all") => "no-all",
         (true, "amend") => "no-amend",
-        (true, "include") => "no-include",
-        (true, "only") => "no-only",
         (true, "dry-run") => "no-dry-run",
         _ => typed,
     }
@@ -332,7 +329,7 @@ pub(crate) enum CommitArg<'a> {
     Long(&'a str),
     /// The flags of a `-abc` cluster, up to the first one that takes a value.
     Short(&'a str),
-    Path(&'a str),
+    Path,
 }
 
 /// The arguments after `commit`, read by git's option grammar: option values are dropped.
@@ -355,7 +352,7 @@ fn commit_values<'a>(
             arg = args.next()?;
         }
         if only_paths {
-            return Some((CommitArg::Path(arg), None));
+            return Some((CommitArg::Path, None));
         }
         if let Some(long) = arg.strip_prefix("--") {
             let (name, mut value) = match long.split_once('=') {
@@ -369,7 +366,7 @@ fn commit_values<'a>(
             return Some((CommitArg::Long(long_name(name)), value));
         }
         let Some(cluster) = arg.strip_prefix('-') else {
-            return Some((CommitArg::Path(arg), None));
+            return Some((CommitArg::Path, None));
         };
         let end = cluster.find(['m', 'F', 'C', 'c', 't', 'U', 'u', 'S']);
         // `-u` and `-S` only take an attached value.
@@ -403,7 +400,7 @@ pub(crate) fn reads_stdin(kind: ReviewKind, args: &[String]) -> bool {
                         CommitArg::Long(name) => ["file", "pathspec-from-file"]
                             .iter()
                             .any(|long| long.starts_with(name)),
-                        CommitArg::Path(_) => false,
+                        CommitArg::Path => false,
                     }
             })
         }
@@ -450,60 +447,6 @@ pub(crate) fn reads_stdin(kind: ReviewKind, args: &[String]) -> bool {
             false
         }
     }
-}
-
-/// What a `git commit` argv takes, beyond the index.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct CommitPlan {
-    pub all: bool,
-    pub include: bool,
-    pub only: bool,
-    pub amend: bool,
-    pub paths: Vec<String>,
-    pub paths_file: Option<String>,
-    pub paths_file_nul: bool,
-}
-
-pub fn commit_plan(argv: &[String]) -> CommitPlan {
-    let args = argv.iter().map(String::as_str);
-    let mut plan = CommitPlan::default();
-    for (arg, value) in commit_values(args.skip_while(|a| *a != "commit").skip(1)) {
-        match arg {
-            CommitArg::Long("all") => plan.all = true,
-            CommitArg::Long("no-all") => plan.all = false,
-            CommitArg::Long("include") => plan.include = true,
-            CommitArg::Long("only") => plan.only = true,
-            CommitArg::Long("amend") => plan.amend = true,
-            CommitArg::Long("no-amend") => plan.amend = false,
-            CommitArg::Long("pathspec-from-file") => plan.paths_file = value.map(str::to_owned),
-            CommitArg::Long("pathspec-file-nul") => plan.paths_file_nul = true,
-            CommitArg::Long(_) => {}
-            CommitArg::Short(flags) => {
-                plan.all |= flags.contains('a');
-                plan.include |= flags.contains('i');
-                plan.only |= flags.contains('o');
-            }
-            CommitArg::Path(path) => plan.paths.push(path.to_owned()),
-        }
-    }
-    plan
-}
-
-/// `(worktree, amend)` of a `git commit` argv: whether it takes worktree content (`-a`,
-/// pathspecs) rather than only the index, and whether it amends.
-pub fn commit_takes(argv: &[String]) -> (bool, bool) {
-    let args = argv.iter().map(String::as_str);
-    let (mut worktree, mut amend) = (false, false);
-    for arg in commit_args(args.skip_while(|a| *a != "commit").skip(1)) {
-        match arg {
-            CommitArg::Long("all" | "include" | "only" | "pathspec-from-file")
-            | CommitArg::Path(_) => worktree = true,
-            CommitArg::Long("amend") => amend = true,
-            CommitArg::Long(_) => {}
-            CommitArg::Short(flags) => worktree |= flags.contains(['a', 'i', 'o']),
-        }
-    }
-    (worktree, amend)
 }
 
 #[cfg(test)]
@@ -608,28 +551,23 @@ mod tests {
             "git commit -qU 3",
         ] {
             let argv: Vec<String> = line.split(' ').map(String::from).collect();
-            assert_eq!(commit_takes(&argv), (false, false), "{line}");
+            let args = commit_args(argv[2..].iter().map(String::as_str));
+            let paths = args.filter(|a| matches!(a, CommitArg::Path));
+            assert_eq!(paths.count(), 0, "{line}");
         }
-        let argv = ["git", "commit", "--pathspec-from-file", "f", "--amend"].map(String::from);
-        assert_eq!(commit_takes(&argv), (true, true));
     }
 
     #[test]
     fn abbreviated_options_read_as_the_full_ones() {
-        let plan = |line: &str| {
-            let argv: Vec<String> = line.split(' ').map(String::from).collect();
-            commit_plan(&argv)
-        };
-        let full = plan("git commit --amend --include --pathspec-from-file f a -- -b");
-        assert!(full.amend && full.include && !full.only);
-        assert_eq!(full.paths_file.as_deref(), Some("f"));
-        assert_eq!(full.paths, ["a", "-b"]);
-        assert_eq!(
-            plan("git commit --ame --inc --pathspec-from-fil f a -- -b"),
-            full
-        );
-        assert!(plan("git commit --am --onl").amend);
-        assert!(!plan("git commit --amend --no-amen").amend);
+        for (typed, full) in [
+            ("dry", "dry-run"),
+            ("no-dry", "no-dry-run"),
+            ("inter", "inter"),
+            ("intera", "interactive"),
+            ("pathspec-from-fil", "pathspec-from-file"),
+        ] {
+            assert_eq!(long_name(typed), full, "{typed}");
+        }
     }
 
     #[test]

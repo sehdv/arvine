@@ -12,7 +12,8 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  lint-and-test:
+  gates:
+    name: "lint: gates (${{ matrix.os }})"
     strategy:
       fail-fast: false
       matrix:
@@ -47,24 +48,60 @@ jobs:
       - name: Gate tests
         run: node --test "scripts/test/*.test.mjs"
 
-      - name: Rust toolchain (when Cargo.toml exists)
-        if: hashFiles('Cargo.toml') != ''
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+  fmt:
+    name: "lint: fmt"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Rust cache
-        if: hashFiles('Cargo.toml') != ''
-        uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Rust format check
-        if: hashFiles('Cargo.toml') != ''
         run: cargo fmt --all --check
 
-      - name: Rust clippy (-D warnings)
-        if: hashFiles('Cargo.toml') != ''
-        run: cargo clippy --workspace --all-targets -- -D warnings
+  clippy:
+    name: "lint: clippy: ${{ matrix.crate }} (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        crate: [arvine, arvine-mux, arvine-pty, arvine-feed, arvine-runner]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Rust workspace tests
-        if: hashFiles('Cargo.toml') != ''
-        run: cargo test --workspace
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy-${{ matrix.crate }}
+
+      - name: Rust clippy (-D warnings)
+        run: cargo clippy -p ${{ matrix.crate }} --all-targets -- -D warnings
+
+  test:
+    name: "test: ${{ matrix.crate }} (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        crate: [arvine, arvine-mux, arvine-pty, arvine-feed, arvine-runner]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.crate }}
+
+      - name: Tests
+        run: cargo test -p ${{ matrix.crate }} --no-fail-fast
