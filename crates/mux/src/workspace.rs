@@ -43,6 +43,42 @@ pub enum AgentKind {
 pub struct Notification {
     pub title: Option<String>,
     pub body: String,
+    #[serde(default)]
+    pub kind: NoticeKind,
+}
+
+/// What a notice asks of the user.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoticeKind {
+    NeedsInput,
+    #[default]
+    Finished,
+}
+
+/// Wording in unlabelled notices (OSC 9/99/777, `notify` without `--kind`) that waits on the user.
+const NEEDS_INPUT_PHRASES: [&str; 10] = [
+    "permission",
+    "approve",
+    "needs approval",
+    "requires approval",
+    "waiting for input",
+    "waiting for your input",
+    "needs your",
+    "needs input",
+    "could not start",
+    "could not detach",
+];
+
+impl NoticeKind {
+    fn classify(title: Option<&str>, body: &str) -> Self {
+        let text = format!("{} {body}", title.unwrap_or("")).to_ascii_lowercase();
+        if NEEDS_INPUT_PHRASES.iter().any(|p| text.contains(p)) {
+            Self::NeedsInput
+        } else {
+            Self::Finished
+        }
+    }
 }
 
 /// How a pane's process is started: program, arguments, extra environment, and whether the pane stays open after exit.
@@ -75,6 +111,18 @@ pub struct PaneState {
     pub alive: bool,
     #[serde(default)]
     pub launch: Option<LaunchSpec>,
+}
+
+impl PaneState {
+    /// Raises a notice; without `kind` the text decides. An unread NeedsInput is never downgraded.
+    pub fn notify(&mut self, title: Option<String>, body: String, kind: Option<NoticeKind>) {
+        let kind = kind.unwrap_or_else(|| NoticeKind::classify(title.as_deref(), &body));
+        let waiting = |n: &Notification| n.kind == NoticeKind::NeedsInput;
+        if kind == NoticeKind::Finished && self.notification.as_ref().is_some_and(waiting) {
+            return;
+        }
+        self.notification = Some(Notification { title, body, kind });
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -445,10 +493,12 @@ impl WorkspaceManager {
         (ws_id, pane_id)
     }
 
+    /// Shows the workspace; every pane is then on screen, so their notices are seen.
     pub fn select_workspace(&mut self, ws_id: WorkspaceId) -> Result<(), String> {
-        if !self.workspaces.contains_key(&ws_id) {
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
             return Err(format!("workspace {ws_id} not found"));
-        }
+        };
+        ws.panes.values_mut().for_each(|p| p.notification = None);
         self.active_workspace = Some(ws_id);
         self.bump();
         Ok(())
@@ -703,9 +753,20 @@ impl WorkspaceManager {
         pane.notification = None;
         ws.active_pane = pane_id;
         ws.follow_active_cwd();
-        self.active_workspace = Some(ws_id);
+        if self.active_workspace != Some(ws_id) {
+            return self.select_workspace(ws_id);
+        }
         self.bump();
         Ok(())
+    }
+
+    /// The user typed or pasted into the pane, so its notice is answered.
+    pub fn clear_notice(&mut self, ws_id: WorkspaceId, pane_id: PaneId) {
+        let pane = self.workspaces.get_mut(&ws_id);
+        let pane = pane.and_then(|ws| ws.panes.get_mut(&pane_id));
+        if pane.is_some_and(|p| p.notification.take().is_some()) {
+            self.bump();
+        }
     }
 
     pub fn resize_root(&mut self, ws_id: WorkspaceId, ratio: f32) -> Result<(), String> {
@@ -765,13 +826,25 @@ impl WorkspaceManager {
         title: Option<String>,
         body: String,
     ) -> Result<(), String> {
+        self.notify_pane_as(ws_id, pane_id, title, body, None)
+    }
+
+    /// `notify_pane` with the kind stated by the sender.
+    pub fn notify_pane_as(
+        &mut self,
+        ws_id: WorkspaceId,
+        pane_id: PaneId,
+        title: Option<String>,
+        body: String,
+        kind: Option<NoticeKind>,
+    ) -> Result<(), String> {
         let Some(ws) = self.workspaces.get_mut(&ws_id) else {
             return Err(format!("workspace {ws_id} not found"));
         };
         let Some(pane) = ws.panes.get_mut(&pane_id) else {
             return Err(format!("pane {pane_id} not found in workspace {ws_id}"));
         };
-        pane.notification = Some(Notification { title, body });
+        pane.notify(title, body, kind);
         self.bump();
         Ok(())
     }

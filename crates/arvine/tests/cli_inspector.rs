@@ -141,6 +141,7 @@ async fn ipc_only_commands_still_error_cleanly_without_ipc_json() {
             pane_id: Some(1),
             title: None,
             body: "ping".into(),
+            kind: None,
         },
     ];
 

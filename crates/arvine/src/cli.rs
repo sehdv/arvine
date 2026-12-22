@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use arvine_mux::git::inspect_git;
 use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse};
-use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
+use arvine_mux::workspace::{NoticeKind, PaneId, SplitAxis, WorkspaceId};
 
-const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] [--allow <program>]... | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
+const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] [--kind needs-input|finished] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] [--allow <program>]... | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
 
 pub const AGENT_SKILL_MARKDOWN: &str = r#"---
 name: arvine-tools
@@ -19,7 +19,7 @@ Every pane spawned by `arvine` receives `ARVINE_HOME`, `ARVINE_WORKSPACE`, and `
 ## Workspace & Git Overview
 - List workspaces and panes: `arvine ls --json`
 - Split active pane: `arvine split --right` or `arvine split --down`
-- Notify user with unread ring: `arvine notify --title Done "Tests passed"`
+- Notify user with unread ring: `arvine notify --title Done --kind finished "Tests passed"` (`--kind needs-input` when you are waiting on them)
 - Inspect staged + unstaged git diff: `arvine diff`
 - Or use the arvine MCP tools (`arvine mcp`, optional `--tools base|read|layout|launch|all` tiers) if your agent has them registered
 "#;
@@ -65,6 +65,7 @@ pub enum Command {
         pane_id: Option<PaneId>,
         title: Option<String>,
         body: String,
+        kind: Option<NoticeKind>,
     },
     PaneRun {
         workspace_id: Option<WorkspaceId>,
@@ -243,6 +244,7 @@ fn parse_notify(rest: &[&str]) -> Result<Command, String> {
     let mut workspace_id = None;
     let mut pane_id = None;
     let mut title = None;
+    let mut kind = None;
     let mut body_parts = Vec::new();
     let mut i = 0;
     while i < rest.len() {
@@ -269,6 +271,13 @@ fn parse_notify(rest: &[&str]) -> Result<Command, String> {
                 i += 1;
                 title = Some(rest.get(i).ok_or_else(|| USAGE.to_string())?.to_string());
             }
+            "--kind" => {
+                kind = Some(match flag_value(rest, &mut i)? {
+                    "needs-input" => NoticeKind::NeedsInput,
+                    "finished" => NoticeKind::Finished,
+                    _ => return Err(USAGE.to_string()),
+                });
+            }
             other if other.starts_with('-') => return Err(USAGE.to_string()),
             word => body_parts.push(word),
         }
@@ -283,6 +292,7 @@ fn parse_notify(rest: &[&str]) -> Result<Command, String> {
         pane_id,
         title,
         body,
+        kind,
     })
 }
 
@@ -627,6 +637,7 @@ pub async fn run_ipc_command(home: &Path, cmd: &Command) -> Result<String, Strin
             pane_id,
             title,
             body,
+            kind,
         } => {
             let (ws_id, p_id) = resolve_ws_pane(*workspace_id, *pane_id)?;
             client
@@ -635,6 +646,7 @@ pub async fn run_ipc_command(home: &Path, cmd: &Command) -> Result<String, Strin
                     pane_id: p_id,
                     title: title.clone(),
                     body: body.clone(),
+                    kind: *kind,
                 })
                 .await?;
             Ok(format!("notified workspace {ws_id} pane {p_id}"))

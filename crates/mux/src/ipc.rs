@@ -15,8 +15,8 @@ use crate::git::allocate_worktree;
 use crate::pane_io::PaneIo;
 use crate::review::{classify, reads_stdin, PendingReview};
 use crate::workspace::{
-    review_files, AgentLimits, LaunchSpec, MoveTarget, PaneId, SplitAxis, Workspace, WorkspaceId,
-    WorkspaceManager,
+    review_files, AgentLimits, LaunchSpec, MoveTarget, NoticeKind, PaneId, SplitAxis, Workspace,
+    WorkspaceId, WorkspaceManager,
 };
 
 /// Set when an agent (through the MCP server) asks for a launch; the GUI must confirm it.
@@ -103,6 +103,8 @@ pub enum IpcCommand {
         pane_id: PaneId,
         title: Option<String>,
         body: String,
+        #[serde(default)]
+        kind: Option<NoticeKind>,
     },
     FeedPost {
         workspace_id: WorkspaceId,
@@ -449,7 +451,13 @@ fn notice(body: &str) -> String {
 fn raise_notice(manager: &Arc<Mutex<WorkspaceManager>>, ws: WorkspaceId, pane: PaneId, body: &str) {
     let mut mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
     // The pane may be gone already; the notice is best effort.
-    let _ = mgr.notify_pane(ws, pane, Some("agent".to_string()), notice(body));
+    let _ = mgr.notify_pane_as(
+        ws,
+        pane,
+        Some("agent".to_string()),
+        notice(body),
+        Some(NoticeKind::Finished),
+    );
 }
 
 /// Keeps text and newlines; drops ESC and every other control byte so the paste cannot escape its wrapper.
@@ -872,11 +880,12 @@ fn dispatch_locked(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> I
             Ok(()) => {
                 if let Some(c) = as_pane {
                     // The caller may be gone already; the notice is best effort.
-                    let _ = mgr.notify_pane(
+                    let _ = mgr.notify_pane_as(
                         workspace_id,
                         c,
                         Some("agent".to_string()),
                         notice(&format!("agent closed pane {pane_id}")),
+                        Some(NoticeKind::Finished),
                     );
                 }
                 IpcResponse::Ok
@@ -894,7 +903,8 @@ fn dispatch_locked(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> I
             pane_id,
             title,
             body,
-        } => match mgr.notify_pane(workspace_id, pane_id, title, body) {
+            kind,
+        } => match mgr.notify_pane_as(workspace_id, pane_id, title, body, kind) {
             Ok(()) => IpcResponse::Ok,
             Err(message) => IpcResponse::Error { message },
         },

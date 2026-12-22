@@ -17,6 +17,7 @@ mod panels;
 mod pr_diffs;
 mod rename;
 mod resize;
+mod ring;
 mod settings_overlay;
 mod terminal_element;
 mod tooltips;
@@ -98,6 +99,7 @@ pub(super) struct ArvineView {
     last_rss_refresh: Instant,
     last_rss_bytes: u64,
     pub(super) last_activity: BTreeMap<PaneId, Instant>,
+    pulse: ring::Pulse,
     pub(super) cached_snapshots: BTreeMap<PaneId, (u64, Arc<ScreenSnapshot>)>,
     pub(super) palette_query: String,
     pub(super) palette_selected: usize,
@@ -230,6 +232,10 @@ impl ArvineView {
         })
         .detach();
 
+        // A restored window redraws, which restarts the ring pulse.
+        cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
+            .detach();
+
         cx.observe_window_activation(window, |this, window, _cx| {
             if window.is_window_active() {
                 this.git_focus_gained = true;
@@ -272,6 +278,7 @@ impl ArvineView {
             last_rss_refresh: Instant::now(),
             last_rss_bytes: process_rss_bytes().unwrap_or(0),
             last_activity: BTreeMap::new(),
+            pulse: Default::default(),
             canvas_scroll: gpui::ScrollHandle::new(),
             overview_scroll: gpui::ScrollHandle::new(),
             cached_snapshots: BTreeMap::new(),
@@ -430,11 +437,7 @@ impl ArvineView {
                                     }
                                     OscEvent::Cwd(path) => cwd_reports.push((*ws_id, pid, path)),
                                     OscEvent::Notification { title, body } => {
-                                        pane.notification =
-                                            Some(arvine_mux::workspace::Notification {
-                                                title,
-                                                body,
-                                            });
+                                        pane.notify(title, body, None);
                                     }
                                 }
                             }
@@ -805,17 +808,17 @@ impl ArvineView {
             return; // keys, pastes and drops never reach a hidden terminal
         }
         let targets: Vec<PaneId> = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.active_workspace_id()
-                .and_then(|id| mgr.workspace(id))
-                .map(|w| {
-                    if self.sync_input {
-                        w.panes.keys().copied().collect()
-                    } else {
-                        vec![w.active_pane]
-                    }
-                })
-                .unwrap_or_default()
+            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ws) = mgr.active_workspace_id() else {
+                return;
+            };
+            let targets: Vec<PaneId> = match mgr.workspace(ws) {
+                Some(w) if self.sync_input => w.panes.keys().copied().collect(),
+                Some(w) => vec![w.active_pane],
+                None => return,
+            };
+            targets.iter().for_each(|&p| mgr.clear_notice(ws, p));
+            targets
         };
 
         if !targets.is_empty() {
@@ -1252,6 +1255,7 @@ impl Render for ArvineView {
         }
 
         self.sync_pages();
+        self.sync_pulse(&workspaces, window.is_visible(), cx);
         self.sync_pr_diffs(active_ws.as_ref(), cx);
 
         let peek = self.wiring.tab.shown();
