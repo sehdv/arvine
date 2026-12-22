@@ -58,6 +58,28 @@ fn run(command: &mut Command) -> Result<String, String> {
     Ok(text(&out.stdout))
 }
 
+/// A hook script just written can still be held open by a process another thread is spawning.
+fn retry_busy(mut run: impl FnMut() -> Result<String, String>) -> Result<String, String> {
+    for _ in 0..4 {
+        match run() {
+            Err(e) if e.to_lowercase().contains("text file busy") => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+    run()
+}
+
+/// Puts a file back as it was; `None` means it did not exist.
+fn restore(path: &Path, saved: Option<Vec<u8>>) -> std::io::Result<()> {
+    match saved {
+        Some(bytes) => std::fs::write(path, bytes),
+        None if path.exists() => std::fs::remove_file(path),
+        None => Ok(()),
+    }
+}
+
 fn line(text: String) -> String {
     text.trim_end_matches(['\r', '\n']).to_string()
 }
@@ -272,7 +294,15 @@ impl CommitTree {
             .env("ARVINE_TREE_OUT", slashed(&out))
             .env("GIT_EDITOR", "true")
             .env("GIT_TERMINAL_PROMPT", "0");
-        let said = run(&mut command);
+        // git writes the message file before the hook stops it.
+        let message = self.path(&["--git-path", "COMMIT_EDITMSG"])?;
+        let saved = match std::fs::read(&message) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(failed(e)),
+        };
+        let said = retry_busy(|| run(&mut command));
+        restore(&message, saved).map_err(|e| format!("restore COMMIT_EDITMSG: {e}"))?;
         if self.head_now() != self.head {
             return Err("HEAD moved while the commit was previewed; check git log".into());
         }
@@ -355,6 +385,41 @@ mod tests {
             git(&line.replace("commit", "commit -q"));
             assert_eq!(git("rev-parse HEAD^{tree}"), got.tree, "{line}");
         }
+    }
+
+    #[test]
+    fn a_preview_leaves_the_commit_message_file_as_it_was_also_when_it_fails() {
+        let (repo, _) = repo();
+        let message = repo.path().join(".git/COMMIT_EDITMSG");
+        // `--short` fails as a dry run; both leave the file alone.
+        for line in ["commit -m new", "commit --short"] {
+            for saved in [Some("kept\n"), None] {
+                restore(&message, saved.map(|s| s.into())).unwrap();
+                let _ = CommitTree::new(repo.path(), &words(line));
+                let got = std::fs::read_to_string(&message).ok();
+                assert_eq!(got.as_deref(), saved, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_busy_hook_script_is_run_again() {
+        let mut runs = 0;
+        let got = retry_busy(|| {
+            runs += 1;
+            if runs < 3 {
+                Err("cannot exec 'x': Text file busy".into())
+            } else {
+                Ok("done".into())
+            }
+        });
+        assert_eq!((got.as_deref(), runs), (Ok("done"), 3));
+        let mut runs = 0;
+        let other = retry_busy(|| {
+            runs += 1;
+            Err("other".into())
+        });
+        assert!(other.is_err() && runs == 1);
     }
 
     #[test]
