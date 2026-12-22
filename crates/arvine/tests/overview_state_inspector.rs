@@ -104,6 +104,20 @@ fn create_error_stays_in_the_flyout_and_success_closes_the_menu() {
     assert!(flyout.contains("worktree_status") && flyout.contains("name, name:base or :branch"));
 }
 
+#[test]
+fn a_creation_in_flight_blocks_a_second_one() {
+    let src: String = read(WORKTREES).split_whitespace().collect();
+    assert!(
+        src.contains(
+            "if!std::mem::replace(&mutself.worktree_creating,true){self.create_worktree_async("
+        ),
+        "Enter must be guarded by the in-flight flag, not by the status text"
+    );
+    assert!(src.contains("this.worktree_creating=false;matchres{"));
+    // Reopening the prompt or another action must not touch the flag.
+    assert_eq!(src.matches("worktree_creating").count(), 2);
+}
+
 /// Fields that an opener assigns, apart from the ones the hover code already overwrites.
 fn open_markers(body: &str) -> Vec<String> {
     let known = [

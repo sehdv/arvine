@@ -2,6 +2,25 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::window_controls::Os;
+
+/// macOS launches a bundle it is asked to open, and a bundle is just a directory.
+fn macos_reveals(os: Os) -> bool {
+    os == Os::MacOs
+}
+
+/// Show a folder in the file manager. Anything that is not a directory is ignored.
+pub fn show_folder(cx: &gpui::App, dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    if macos_reveals(Os::current()) {
+        cx.reveal_path(dir);
+    } else {
+        cx.open_with_system(&shell_path(dir));
+    }
+}
+
 /// Return `Some(trimmed)` if `raw` is an `http://` or `https://` URL with a non-empty host
 /// and no whitespace or control characters.
 pub fn validate_http_url(raw: &str) -> Option<&str> {
@@ -86,6 +105,13 @@ mod tests {
         assert_eq!(validate_http_url("file:///etc/passwd"), None);
         assert_eq!(validate_http_url("https://"), None);
         assert_eq!(validate_http_url("https://foo bar.com"), None);
+    }
+
+    #[test]
+    fn only_macos_reveals_a_folder_instead_of_opening_it() {
+        assert!(macos_reveals(Os::MacOs));
+        assert!(!macos_reveals(Os::Windows));
+        assert!(!macos_reveals(Os::Linux));
     }
 
     #[test]

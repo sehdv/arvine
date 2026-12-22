@@ -192,10 +192,10 @@ impl ArvineView {
                 cx.notify();
             }
             WorktreeInputOutcome::Submit(slug) => {
-                // A second Enter must not create it twice.
-                if self.worktree_status.as_deref() != Some(CREATING) {
-                    self.worktree_status = Some(CREATING.to_string());
-                    cx.notify();
+                self.worktree_status = Some(CREATING.to_string());
+                cx.notify();
+                // A second Enter must not create it twice, even from a reopened prompt.
+                if !std::mem::replace(&mut self.worktree_creating, true) {
                     self.create_worktree_async(slug, window, cx);
                 }
             }
@@ -230,6 +230,7 @@ impl ArvineView {
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
+                this.worktree_creating = false;
                 match res {
                     Ok((alloc, git, wts)) => {
                         let name = alloc
@@ -766,10 +767,7 @@ impl ArvineView {
                                 MouseButton::Left,
                                 cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    // `reveal_path` would open the parent. Only a directory is safe to open.
-                                    if reveal.is_dir() {
-                                        cx.open_with_system(&crate::opener::shell_path(&reveal));
-                                    }
+                                    crate::opener::show_folder(cx, &reveal);
                                 }),
                             )
                             .child("⧉"),
