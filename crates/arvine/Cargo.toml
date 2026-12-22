@@ -9,6 +9,7 @@ publish.workspace = true
 arvine-feed = { path = "../feed" }
 arvine-mux = { path = "../mux" }
 arvine-pty = { path = "../pty" }
+arvine-runner = { path = "../runner" }
 gpui.workspace = true
 gpui_platform.workspace = true
 serde.workspace = true

@@ -161,6 +161,7 @@ dependencies = [
  "arvine-feed",
  "arvine-mux",
  "arvine-pty",
+ "arvine-runner",
  "embed-resource",
  "gpui",
  "gpui_platform",

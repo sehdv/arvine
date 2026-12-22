@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
 
 use crate::cli::{resolve_ws, run_ipc_command, Command};
+use crate::mcp_run::{self, RUN_TOOLS};
 use arvine_mux::workspace::{AgentLimits, SplitAxis};
 
 pub const TOOLS: [&str; 1] = ["pane_tail"];
@@ -33,6 +34,8 @@ pub enum Tier {
     Read,
     Layout,
     Launch,
+    /// Adds run and run_batch: any program, with no allowlist or confirmation.
+    All,
 }
 
 impl Tier {
@@ -41,7 +44,8 @@ impl Tier {
             "base" => Ok(Tier::Base),
             "read" => Ok(Tier::Read),
             "layout" => Ok(Tier::Layout),
-            "launch" | "all" => Ok(Tier::Launch),
+            "launch" => Ok(Tier::Launch),
+            "all" => Ok(Tier::All),
             _ => Err(format!(
                 "unknown tier '{s}': use base, read, layout, launch or all"
             )),
@@ -263,6 +267,8 @@ fn tool_tier(name: &str) -> Option<Tier> {
         Some(Tier::Layout)
     } else if LAUNCH_TOOLS.contains(&name) {
         Some(Tier::Launch)
+    } else if RUN_TOOLS.contains(&name) {
+        Some(Tier::All)
     } else {
         None
     }
@@ -270,13 +276,13 @@ fn tool_tier(name: &str) -> Option<Tier> {
 
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const MAX_LINE: usize = 1024 * 1024;
-const MAX_OUT: usize = 32768;
+pub(crate) const MAX_OUT: usize = 32768;
 
 fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
     let s = |d: &str| json!({"type": "string", "description": d});
     let obj =
         |props: Value, req: Value| json!({"type": "object", "properties": props, "required": req});
-    vec![
+    let mut table = vec![
         (
             "pane_tail",
             "Read the last lines of a pane's output.",
@@ -361,7 +367,9 @@ fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
                 json!(["pane", "text"]),
             ),
         ),
-    ]
+    ];
+    table.extend(mcp_run::tools());
+    table
 }
 
 fn pick_version(client: Option<&str>) -> &'static str {
@@ -373,7 +381,7 @@ fn pick_version(client: Option<&str>) -> &'static str {
 }
 
 /// The longest prefix of s that fits max bytes and ends on a char boundary.
-fn cap_bytes(s: &str, max: usize) -> &str {
+pub(crate) fn cap_bytes(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -417,7 +425,7 @@ fn req_u64(a: &Map<String, Value>, k: &str) -> Result<u64, String> {
 
 /// Err is an invalid-params message (-32602).
 /// Absolute form of `c` against the server's cwd; must be an existing directory.
-fn abs_dir(c: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn abs_dir(c: &str) -> Result<std::path::PathBuf, String> {
     let p = std::path::absolute(c).map_err(|e| format!("cwd is not usable: {e}"))?;
     if p.is_dir() {
         Ok(p)
@@ -480,7 +488,7 @@ fn panes_of(ls_json: &str, ws: Option<&str>) -> Result<String, String> {
         .ok_or_else(|| "ARVINE_WORKSPACE not found".to_string())
 }
 
-fn tool_result(text: &str, is_error: bool) -> Value {
+pub(crate) fn tool_result(text: &str, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
@@ -595,6 +603,9 @@ async fn call_tool(
     }
     if LAUNCH_TOOLS.contains(&name) {
         return launch_tool(home, name, args, opts).await;
+    }
+    if RUN_TOOLS.contains(&name) {
+        return mcp_run::call(name, args).await;
     }
     if name == "pane_split" || name == "pane_close" {
         return agent_layout(home, name, args, opts).await;
@@ -884,6 +895,7 @@ mod tests {
             .chain(&READ_TOOLS)
             .chain(&LAYOUT_TOOLS)
             .chain(&LAUNCH_TOOLS)
+            .chain(&RUN_TOOLS)
             .copied()
             .collect();
         assert_eq!(names, all);
@@ -899,10 +911,13 @@ mod tests {
         assert_eq!(Tier::parse("read"), Ok(Tier::Read));
         assert_eq!(Tier::parse("layout"), Ok(Tier::Layout));
         assert_eq!(Tier::parse("launch"), Ok(Tier::Launch));
-        assert_eq!(Tier::parse("all"), Ok(Tier::Launch));
+        assert_eq!(Tier::parse("all"), Ok(Tier::All));
         assert!(Tier::parse("x").unwrap_err().contains("launch or all"));
         assert!(
-            Tier::Base < Tier::Read && Tier::Read < Tier::Layout && Tier::Layout < Tier::Launch
+            Tier::Base < Tier::Read
+                && Tier::Read < Tier::Layout
+                && Tier::Layout < Tier::Launch
+                && Tier::Launch < Tier::All
         );
     }
 
@@ -918,7 +933,7 @@ mod tests {
         assert!(parse_flags(&["--tools", "read", "--tools", "read"]).is_err());
         assert_eq!(
             parse_flags(&["--tools", "all"]).map(|o| o.tools),
-            Ok(Tier::Launch)
+            Ok(Tier::All)
         );
     }
 

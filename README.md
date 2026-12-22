@@ -101,7 +101,7 @@ arvine rename <ws> <name>                                           # Rename a w
 arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body>
 arvine hook --gate --check <command> [--wait N] [--json]          # Let a command allow or deny a tool call: it gets the hook JSON on stdin, exit 0 allows, any other exit denies with its output as the reason; a timeout or error allows
 arvine mcp [--tools base|read|layout] [--max-panes N] [--max-depth N] # Run a stdio MCP server exposing pane tools; --tools picks the tool tier; --allow lists a program an agent may launch (repeatable); --max-panes (default 8) and --max-depth (default 3) bound the panes an agent may spawn
-arvine mcp --tools launch --allow <cmd> # Launch tier (also --tools all): --allow is repeatable and lists each program an agent may start; the GUI asks you before the first launch of each
+arvine mcp --tools launch --allow <cmd> # Launch tier (also --tools all, which adds run and run_batch): --allow is repeatable and lists each program an agent may start; the GUI asks you before the first launch of each
 arvine diff [path]                                                  # Inspect git diff without requiring GUI
 arvine hook [--json]                                                # Agent hook: post a tool use from stdin to the barn (always exits 0; --json prints {})
 arvine skill                                                        # Print agent-ready SKILL.md for the arvine CLI
@@ -111,7 +111,7 @@ arvine shell-init zsh                                               # Print a pr
 
 ### MCP server
 
-`arvine mcp` runs a stdio MCP server with one tool at the default tier: `pane_tail`. The calling workspace comes from `ARVINE_WORKSPACE` and `ARVINE_PANE`. It opens no network port. At the default `base` tier it has no tool that types into or launches a pane; the `layout` tier adds `pane_split` and `pane_close`, which act only on the caller's own workspace and (for close) only on panes the caller spawned. The `launch` and `all` tiers add `pane_run` and `pane_send`, described below.
+`arvine mcp` runs a stdio MCP server with one tool at the default tier: `pane_tail`. The calling workspace comes from `ARVINE_WORKSPACE` and `ARVINE_PANE`. It opens no network port. At the default `base` tier it has no tool that types into or launches a pane; the `layout` tier adds `pane_split` and `pane_close`, which act only on the caller's own workspace and (for close) only on panes the caller spawned. The `launch` and `all` tiers add `pane_run` and `pane_send`, described below; `all` alone adds `run` and `run_batch`.
 
 Tiers (`--tools`, fixed by the registration):
 
@@ -119,7 +119,7 @@ Tiers (`--tools`, fixed by the registration):
 - `read`: base plus `ws_list`, `pane_list`.
 - `layout`: read plus `ws_new` (with optional worktree), `pane_split`, `pane_close` (only panes the caller itself spawned), `pane_focus`, `ws_rename`.
 - `launch`: layout plus `pane_run` and `pane_send`.
-- `all`: every tool (currently the same as `launch`).
+- `all`: launch plus `run {program, args?, cwd?, timeout_ms?}` and `run_batch {commands}`. They start any program directly (no shell), with no allowlist and no GUI confirmation, so register `all` only for an agent you would let run anything. `rg`, `fd`, `outline`, `slice`, `cat`, `ls` and `diff` run in process.
 
 `pane_split` and `pane_close` are scoped by lineage: an agent can close only panes it spawned, and spawning is limited by `--max-panes` and `--max-depth` (hard ceilings 32 and 6).
 
