@@ -237,3 +237,69 @@ fn only_successful_conclusions_count_as_passing() {
         assert_eq!(state_of(&raw), CheckState::Passing, "{good}");
     }
 }
+
+/// A process whose working directory is `cwd`, like the shell of a pane opened there.
+struct Shell(std::process::Child);
+
+impl Shell {
+    fn in_dir(cwd: &Path) -> Self {
+        let mut cmd = if cfg!(windows) {
+            Command::new("cmd")
+        } else {
+            Command::new("sh")
+        };
+        // With no input the shell just waits, holding its directory.
+        let child = cmd
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn shell");
+        Self(child)
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Removal must either succeed or leave the checkout as it was.
+fn removal_problem(repo: &Path, wt: &Path, shell_in: &Path) -> Option<String> {
+    let _shell = Shell::in_dir(shell_in);
+    let err = remove_worktree(repo, wt, false).err()?;
+    let kept = wt.join("src/deep/a.txt").exists() && wt.join(".git").exists();
+    (!kept).then(|| format!("reported {err:?} but deleted the files of {}", wt.display()))
+}
+
+#[test]
+fn failed_removal_of_a_worktree_open_in_a_pane_keeps_its_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let wt = allocate_worktree(&repo, "open").expect("alloc").path;
+    assert_eq!(removal_problem(&repo, &wt, &wt), None);
+}
+
+#[test]
+fn removal_is_all_or_nothing_wherever_the_pane_or_caller_is() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let mut bad = Vec::new();
+    for (slug, sub, from_inside) in [
+        ("root", "", false),
+        ("sub", "src", false),
+        ("deep", "src/deep", false),
+        ("inside", "", true),
+    ] {
+        let wt = allocate_worktree(&repo, slug).expect(slug).path;
+        let caller = if from_inside {
+            wt.clone()
+        } else {
+            repo.clone()
+        };
+        bad.extend(removal_problem(&caller, &wt, &wt.join(sub)));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
