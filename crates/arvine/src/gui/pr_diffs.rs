@@ -29,7 +29,7 @@ const PEEK_GAP_PX: f32 = 10.0;
 const CORRIDOR_PX: f32 = 16.0;
 const MAX_FILES: usize = 100;
 const MAX_PEEK_LINES: usize = 500;
-const MAX_PEEK_COLUMNS: usize = 400;
+const MAX_LINE_BYTES: usize = 4000;
 /// `gh pr diff` processes at once; the rest wait for a later render.
 const MAX_FETCHES: usize = 3;
 /// How long the pointer must stay elsewhere before an open peek switches or closes.
@@ -184,10 +184,10 @@ fn peek_after_move(open: Option<FileId>, row: Option<FileId>, on_way: bool) -> O
     row.or(open.filter(|_| on_way))
 }
 
-/// The card's width, or what is left of a narrow window.
+/// Twice the card's width, or what is left of a narrow window.
 pub(super) fn peek_width(viewport_w: f32) -> f32 {
     let card = overview_panel_width(OverviewPage::Home);
-    (viewport_w - PANEL_RIGHT_PX - card - 2.0 * PEEK_GAP_PX).clamp(0.0, card)
+    (viewport_w - PANEL_RIGHT_PX - card - 2.0 * PEEK_GAP_PX).clamp(0.0, 2.0 * card)
 }
 
 /// How much further left the pointer may go while the peek is open.
@@ -201,14 +201,20 @@ fn cut_note(lines: &[ParsedDiffLine]) -> Option<String> {
     if lines.len() > MAX_PEEK_LINES {
         cuts.push(format!("first {MAX_PEEK_LINES} of {} lines", lines.len()));
     }
-    let shown = lines.iter().take(MAX_PEEK_LINES);
-    if shown
-        .map(|l| l.text.chars().nth(MAX_PEEK_COLUMNS))
-        .any(|c| c.is_some())
-    {
-        cuts.push(format!("long lines at {MAX_PEEK_COLUMNS} columns"));
+    let mut shown = lines.iter().take(MAX_PEEK_LINES);
+    if shown.any(|l| l.text.len() > MAX_LINE_BYTES) {
+        cuts.push(format!("long lines at {MAX_LINE_BYTES} bytes"));
     }
     (!cuts.is_empty()).then(|| format!("Cut: {}", cuts.join(", ")))
+}
+
+/// The start of a line, at most `MAX_LINE_BYTES` and never inside a character.
+fn cap_line(text: &str) -> &str {
+    let mut end = text.len().min(MAX_LINE_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn more_files(total: usize) -> Option<String> {
@@ -476,13 +482,10 @@ impl ArvineView {
             .iter()
             .take(MAX_PEEK_LINES)
             .map(|l| ParsedDiffLine {
-                text: l.text.chars().take(MAX_PEEK_COLUMNS).collect(),
+                text: cap_line(&l.text).to_string(),
                 ..l.clone()
             })
             .collect();
-        // Rows clip their text, so the scrolled content is sized to the longest one.
-        let columns = lines.iter().map(|l| l.text.chars().count()).max();
-        let content_w = (columns.unwrap_or(0) as f32 * 7.0 + 90.0).max(width - 2.0);
         let card = overview_panel_width(OverviewPage::Home);
         Some(
             div()
@@ -524,14 +527,8 @@ impl ArvineView {
                         .id(SharedString::from(format!("pr-peek-{number}-{path}")))
                         .flex_1()
                         .min_h(px(0.))
-                        .overflow_scroll()
-                        .child(
-                            div()
-                                .w(px(content_w))
-                                .flex()
-                                .flex_col()
-                                .children(lines.into_iter().map(|l| render_diff_line(t, l))),
-                        ),
+                        .overflow_y_scroll()
+                        .children(lines.into_iter().map(|l| render_diff_line(t, l, true))),
                 )
                 .children(cut_note(&file.lines).map(|note| {
                     div()
@@ -549,6 +546,7 @@ impl ArvineView {
 
 #[cfg(test)]
 mod tests {
+    use super::super::overview::hover_after_move;
     use super::*;
 
     const DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
@@ -666,6 +664,23 @@ mod tests {
     }
 
     #[test]
+    fn hover_reach_covers_the_whole_peek() {
+        let card = overview_panel_width(OverviewPage::Home);
+        for vp in [700.0, 900.0, 1400.0] {
+            let left_edge = PANEL_RIGHT_PX + card + PEEK_GAP_PX + peek_width(vp);
+            let reach = card + 20.0 + peek_reach(vp);
+            let mut pinned = false;
+            assert!(hover_after_move(true, &mut pinned, Some(left_edge), reach));
+            assert!(!hover_after_move(
+                true,
+                &mut pinned,
+                Some(left_edge + 20.0),
+                reach
+            ));
+        }
+    }
+
+    #[test]
     fn open_dropdown_chevron_points_down() {
         assert_eq!(chevron_angle(false).0, 0.0);
         assert!((chevron_angle(true).0 - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
@@ -679,7 +694,7 @@ mod tests {
             new_line: None,
             text,
         };
-        let fits = vec![line("x".repeat(MAX_PEEK_COLUMNS)); MAX_PEEK_LINES];
+        let fits = vec![line("x".repeat(MAX_LINE_BYTES)); MAX_PEEK_LINES];
         assert_eq!(cut_note(&fits), None);
         let mut long = fits.clone();
         long.push(line(String::new()));
@@ -687,11 +702,16 @@ mod tests {
             cut_note(&long).as_deref(),
             Some("Cut: first 500 of 501 lines")
         );
-        long = vec![line("x".repeat(MAX_PEEK_COLUMNS + 1))];
+        long = vec![line("x".repeat(MAX_LINE_BYTES + 1))];
         assert_eq!(
             cut_note(&long).as_deref(),
-            Some("Cut: long lines at 400 columns")
+            Some("Cut: long lines at 4000 bytes")
         );
+        assert_eq!(cap_line("short"), "short");
+        let wide = "é".repeat(MAX_LINE_BYTES);
+        assert_eq!(cap_line(&wide).len(), MAX_LINE_BYTES);
+        let odd = format!("x{wide}");
+        assert_eq!(cap_line(&odd).len(), MAX_LINE_BYTES - 1);
         assert_eq!(more_files(MAX_FILES), None);
         assert_eq!(
             more_files(MAX_FILES + 2).as_deref(),
@@ -702,10 +722,10 @@ mod tests {
     #[test]
     fn peek_stays_inside_the_window() {
         let card = overview_panel_width(OverviewPage::Home);
-        assert_eq!(peek_width(1400.0), card);
-        for vp in [200.0, 500.0, 660.0] {
+        assert_eq!(peek_width(1400.0), 2.0 * card);
+        for vp in [200.0, 500.0, 660.0, 900.0] {
             let w = peek_width(vp);
-            assert!(w <= card && (w == 0.0 || PANEL_RIGHT_PX + card + PEEK_GAP_PX + w <= vp));
+            assert!(w <= 2.0 * card && (w == 0.0 || PANEL_RIGHT_PX + card + PEEK_GAP_PX + w <= vp));
         }
     }
 }
