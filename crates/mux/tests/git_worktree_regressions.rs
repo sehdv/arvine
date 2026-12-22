@@ -1,0 +1,239 @@
+//! Regressions for worktree allocation, worktree removal and pull request check states.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use arvine_mux::git::{
+    allocate_worktree, parse_pull_requests_json, remove_worktree, CheckState, WorktreeAllocation,
+};
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn commit_file(repo: &Path, rel: &str) {
+    let file = repo.join(rel);
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&file, rel).expect("write");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", rel]);
+}
+
+fn demo_repo(dir: &Path) -> PathBuf {
+    let repo = dir.join("demo");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    git(&repo, &["init", "-q"]);
+    commit_file(&repo, "src/deep/a.txt");
+    repo
+}
+
+fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn assert_beside_repo(alloc: &WorktreeAllocation, dir: &Path, slug: &str) {
+    let want = canon(dir).join("demo-wt").join(format!("arvine-{slug}"));
+    assert_eq!(
+        canon(&alloc.path),
+        want,
+        "worktree must sit beside the repository"
+    );
+}
+
+#[test]
+fn worktree_from_a_subdirectory_is_created_beside_the_repo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let alloc = allocate_worktree(&repo.join("src"), "one").expect("alloc");
+    assert_beside_repo(&alloc, dir.path(), "one");
+}
+
+#[test]
+fn worktree_location_does_not_depend_on_where_in_the_repo_the_pane_is() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let linked = allocate_worktree(&repo, "linked").expect("linked").path;
+    let starts = [
+        ("root", repo.clone()),
+        ("sub", repo.join("src")),
+        ("deep", repo.join("src").join("deep")),
+        ("linkedroot", linked.clone()),
+        ("linkeddeep", linked.join("src").join("deep")),
+    ];
+    for (slug, cwd) in starts {
+        let alloc = allocate_worktree(&cwd, slug).expect(slug);
+        assert_beside_repo(&alloc, dir.path(), slug);
+    }
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn worktree_from_a_linked_worktree_starts_at_its_head() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let alpha = allocate_worktree(&repo, "alpha").expect("alpha").path;
+    commit_file(&alpha, "alpha.txt");
+    let beta = allocate_worktree(&alpha, "beta").expect("beta").path;
+    assert_eq!(
+        git(&beta, &["rev-parse", "HEAD"]),
+        git(&alpha, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn new_worktree_always_starts_at_the_callers_head() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let alpha = allocate_worktree(&repo, "alpha").expect("alpha").path;
+    commit_file(&alpha, "sub/alpha.txt");
+    let detached = dir.path().join("detached");
+    git(
+        &alpha,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &detached.to_string_lossy(),
+        ],
+    );
+    commit_file(&detached, "detached.txt");
+    commit_file(&repo, "main.txt");
+    for (slug, cwd) in [
+        ("from-main", repo.clone()),
+        ("from-linked", alpha.clone()),
+        ("from-linked-sub", alpha.join("sub")),
+        ("from-detached", detached.clone()),
+    ] {
+        let made = allocate_worktree(&cwd, slug).expect(slug).path;
+        assert_eq!(
+            git(&made, &["rev-parse", "HEAD"]),
+            git(&cwd, &["rev-parse", "HEAD"]),
+            "{slug}"
+        );
+    }
+}
+
+fn linked_of_bare(dir: &Path) -> PathBuf {
+    let repo = demo_repo(dir);
+    let bare = dir.join("store.git");
+    git(
+        dir,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &repo.to_string_lossy(),
+            &bare.to_string_lossy(),
+        ],
+    );
+    let linked = dir.join("linked-bare");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "x",
+            &linked.to_string_lossy(),
+        ],
+    );
+    linked
+}
+
+#[test]
+fn linked_worktree_of_a_bare_repo_is_not_the_main_worktree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let linked = linked_of_bare(dir.path());
+    assert_eq!(remove_worktree(&linked, &linked, false), Ok(()));
+    assert!(!linked.exists());
+}
+
+#[test]
+fn linked_worktree_is_removable_from_inside_for_every_git_dir_layout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bare = linked_of_bare(dir.path());
+
+    let plain = dir.path().join("linked-plain");
+    let demo = dir.path().join("demo");
+    git(
+        &demo,
+        &["worktree", "add", "-q", "-b", "p", &plain.to_string_lossy()],
+    );
+
+    let split = dir.path().join("split");
+    std::fs::create_dir_all(&split).expect("mkdir");
+    let meta = dir.path().join("meta");
+    git(
+        &split,
+        &["init", "-q", "--separate-git-dir", &meta.to_string_lossy()],
+    );
+    commit_file(&split, "s.txt");
+    let apart = dir.path().join("linked-split");
+    git(
+        &split,
+        &["worktree", "add", "-q", "-b", "s", &apart.to_string_lossy()],
+    );
+
+    let failed: Vec<String> = [plain, bare, apart]
+        .iter()
+        .filter_map(|wt| {
+            remove_worktree(wt, wt, false)
+                .err()
+                .map(|e| format!("{}: {e}", wt.display()))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+fn state_of(checks: &str) -> CheckState {
+    let raw = format!(
+        r#"[{{"number":1,"title":"t","state":"OPEN","url":"https://example.com/1","headRefName":"b","statusCheckRollup":{checks}}}]"#
+    );
+    parse_pull_requests_json(&raw).expect("parse")[0].checks_state
+}
+
+#[test]
+fn startup_failure_is_not_a_passing_check() {
+    assert_eq!(
+        state_of(r#"[{"status":"COMPLETED","conclusion":"STARTUP_FAILURE"}]"#),
+        CheckState::Failing
+    );
+}
+
+#[test]
+fn only_successful_conclusions_count_as_passing() {
+    for bad in [
+        "FAILURE",
+        "STARTUP_FAILURE",
+        "TIMED_OUT",
+        "CANCELLED",
+        "ACTION_REQUIRED",
+        "STALE",
+    ] {
+        let alone = format!(r#"[{{"status":"COMPLETED","conclusion":"{bad}"}}]"#);
+        let mixed = format!(
+            r#"[{{"status":"COMPLETED","conclusion":"SUCCESS"}},{{"status":"COMPLETED","conclusion":"{bad}"}}]"#
+        );
+        assert_ne!(state_of(&alone), CheckState::Passing, "{bad}");
+        assert_ne!(state_of(&mixed), CheckState::Passing, "{bad} with success");
+    }
+    for good in ["SUCCESS", "NEUTRAL", "SKIPPED"] {
+        let raw = format!(r#"[{{"status":"COMPLETED","conclusion":"{good}"}}]"#);
+        assert_eq!(state_of(&raw), CheckState::Passing, "{good}");
+    }
+}
