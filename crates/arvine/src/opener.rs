@@ -181,6 +181,31 @@ fn find_exe(dirs: impl Iterator<Item = PathBuf>, name: &str) -> Option<PathBuf> 
     None
 }
 
+/// Whether `path` may be handed to the system default app. The default verb runs scripts and
+/// programs, so only inert text and image types pass; anything else is revealed instead.
+/// A trailing dot or space makes the extension miss the list, so it is revealed too.
+pub fn is_inert(path: &Path) -> bool {
+    const INERT: &[&str] = &[
+        "rs", "toml", "md", "txt", "json", "yaml", "yml", "lock", "c", "h", "cpp", "hpp", "go",
+        "java", "kt", "cs", "swift", "css", "scss", "ts", "tsx", "jsx", "log", "csv", "ini", "cfg",
+        "conf", "png", "jpg", "jpeg", "gif", "webp",
+    ];
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| INERT.iter().any(|i| e.eq_ignore_ascii_case(i)))
+}
+
+/// Drop the Windows `\\?\` prefix that `canonicalize` adds; the file manager cannot parse it.
+pub fn shell_path(path: &Path) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(rest),
+        },
+        None => path.to_path_buf(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +224,47 @@ mod tests {
         assert_eq!(validate_http_url("file:///etc/passwd"), None);
         assert_eq!(validate_http_url("https://"), None);
         assert_eq!(validate_http_url("https://foo bar.com"), None);
+    }
+
+    #[test]
+    fn only_inert_extensions_are_opened() {
+        for (name, open) in [
+            ("src/main.rs", true),
+            ("README.MD", true),
+            ("Cargo.lock", true),
+            ("shot.PnG", true),
+            ("a.cmd.txt", true),
+            ("a.cmd", false),
+            ("A.BAT", false),
+            ("a.exe", false),
+            ("a.ps1", false),
+            ("a.js", false),
+            ("a.py", false),
+            ("a.html", false),
+            ("a.svg", false),
+            ("a.lnk", false),
+            ("a.txt.cmd", false),
+            ("a.cmd ", false),
+            ("a.cmd.", false),
+            ("a.txt.", false),
+            ("a.txt ", false),
+            ("Makefile", false),
+            (".gitignore", false),
+            ("txt", false),
+        ] {
+            assert_eq!(is_inert(Path::new(name)), open, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn shell_path_drops_the_verbatim_prefix() {
+        for (input, want) in [
+            (r"\\?\C:\repo\a.cmd", r"C:\repo\a.cmd"),
+            (r"\\?\UNC\host\share\a.cmd", r"\\host\share\a.cmd"),
+            ("/repo/a.cmd", "/repo/a.cmd"),
+        ] {
+            assert_eq!(shell_path(Path::new(input)), PathBuf::from(want));
+        }
     }
 
     #[test]

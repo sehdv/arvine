@@ -700,7 +700,14 @@ impl ArvineView {
                                                                     &open_path,
                                                                 )
                                                             {
-                                                                cx.open_with_system(&abs);
+                                                                // Never execute repo content.
+                                                                if crate::opener::is_inert(&abs) {
+                                                                    cx.open_with_system(&abs);
+                                                                } else {
+                                                                    cx.reveal_path(
+                                                                        &crate::opener::shell_path(&abs),
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     }),
