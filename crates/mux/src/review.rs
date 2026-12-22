@@ -302,6 +302,7 @@ fn long_name(typed: &str) -> &str {
     };
     match (no, full) {
         (false, full) => full,
+        (true, "amend") => "no-amend",
         (true, "dry-run") => "no-dry-run",
         _ => typed,
     }

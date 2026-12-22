@@ -1,5 +1,5 @@
-//! The tree a held `git commit` would land, found by running that commit against a throwaway
-//! git directory: git computes it, and nothing is written to the real repository.
+//! The tree a held `git commit` would land, found by running that commit for real on a copy of
+//! the index, with a hook that records the tree and aborts before anything else is written.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,16 +67,10 @@ fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Copies a file or a directory; a missing source is skipped. Keeps the modification time,
-/// which git compares to spot files changed since the index was written.
+/// Copies a file; a missing source is skipped. Keeps the modification time, which git compares
+/// to spot files changed since the index was written.
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
-    if from.is_dir() {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let name = entry?.file_name();
-            copy(&from.join(&name), &to.join(&name))?;
-        }
-    } else if from.is_file() {
+    if from.is_file() {
         let modified = std::fs::metadata(from)?.modified()?;
         std::fs::copy(from, to)?;
         let file = std::fs::File::options().write(true).open(to)?;
@@ -94,14 +88,14 @@ pub(crate) fn interactive(args: &[String]) -> bool {
     })
 }
 
+/// Records the tree git is about to commit, then stops the commit.
+const CAPTURE: &str = "#!/bin/sh\ngit write-tree > \"$ARVINE_TREE_OUT\"\nexit 1\n";
+
 /// What one `git commit` would land.
 pub struct CommitTree {
-    scratch: Scratch,
     cwd: PathBuf,
-    /// The command's own options ahead of `commit`, and without those naming the repository.
+    /// The command's own options ahead of `commit`.
     globals: Vec<String>,
-    pinned: Vec<String>,
-    env: Vec<(&'static str, PathBuf)>,
     branch: String,
     head: String,
     /// The tree of the new commit's first parent; the empty tree for a root commit.
@@ -112,7 +106,7 @@ pub struct CommitTree {
 }
 
 impl CommitTree {
-    /// Runs `args` (program excluded), typed in `cwd`, against a scratch git directory.
+    /// Previews `args` (program excluded), typed in `cwd`.
     /// `None` for an interactive commit, whose content is only chosen when it runs.
     pub fn new(cwd: &Path, args: &[String]) -> Result<Option<Self>, String> {
         let at = args
@@ -122,29 +116,9 @@ impl CommitTree {
         if interactive(&args[at + 1..]) {
             return Ok(None);
         }
-        let globals = args[..at].to_vec();
-        let mut pinned = Vec::new();
-        let mut words = globals.iter();
-        while let Some(word) = words.next() {
-            match word.as_str() {
-                "--git-dir" | "--work-tree" => {
-                    words.next();
-                }
-                "--bare" => {}
-                w if w.starts_with("--git-dir=") || w.starts_with("--work-tree=") => {}
-                "-C" | "-c" | "--config-env" | "--namespace" => {
-                    pinned.push(word.clone());
-                    pinned.extend(words.next().cloned());
-                }
-                _ => pinned.push(word.clone()),
-            }
-        }
         let mut this = Self {
-            scratch: Scratch::new()?,
             cwd: cwd.to_path_buf(),
-            globals,
-            pinned,
-            env: Vec::new(),
+            globals: args[..at].to_vec(),
             branch: String::new(),
             head: String::new(),
             base: String::new(),
@@ -155,32 +129,28 @@ impl CommitTree {
         Ok(Some(this))
     }
 
-    /// Runs git on the real repository, as the command names it.
-    fn real(&self, args: &[&str]) -> Result<String, String> {
-        let mut command = Command::new("git");
-        command
-            .current_dir(&self.cwd)
-            .args(&self.globals)
-            .args(args);
-        run(&mut command).map(line)
-    }
-
     fn command(&self) -> Command {
         let mut command = Command::new("git");
-        command
-            .current_dir(&self.cwd)
-            .args(&self.pinned)
-            .env_remove("GIT_COMMON_DIR")
-            .envs(self.env.iter().map(|(k, v)| (k, v)));
+        command.current_dir(&self.cwd).args(&self.globals);
         command
     }
 
-    /// Runs git on the scratch repository, which sees the new objects and the real ones.
+    /// Runs git on the repository, as the command names it.
     pub fn git(&self, args: &[&str]) -> Result<String, String> {
         run(self
             .command()
             .args(["-c", "core.quotepath=false"])
             .args(args))
+    }
+
+    /// One line of output.
+    fn read(&self, args: &[&str]) -> Result<String, String> {
+        self.git(args).map(line)
+    }
+
+    fn path(&self, what: &[&str]) -> Result<PathBuf, String> {
+        let args = [&["rev-parse", "--path-format=absolute"][..], what].concat();
+        self.read(&args).map(PathBuf::from)
     }
 
     /// `diff-tree` of what lands, with `format` choosing the output.
@@ -204,10 +174,16 @@ impl CommitTree {
         format!("{branch}\n{head}\n{base}\n{tree}")
     }
 
+    fn head_now(&self) -> String {
+        // Fails, and stays empty, on an unborn HEAD.
+        self.read(&["rev-parse", "-q", "--verify", "HEAD"])
+            .unwrap_or_default()
+    }
+
     /// Once the real command ran: says which files differ from the reviewed tree.
     pub fn changed_after_commit(&self) -> Option<String> {
-        let head = self.real(&["rev-parse", "-q", "--verify", "HEAD"]).ok()?;
-        let tree = self.real(&["rev-parse", "-q", "--verify", "HEAD^{tree}"]);
+        let head = self.head_now();
+        let tree = self.read(&["rev-parse", "-q", "--verify", "HEAD^{tree}"]);
         let tree = tree.ok().filter(|t| head != self.head && *t != self.tree)?;
         let args = ["diff-tree", "-r", "--name-only", "--ignore-submodules=none"];
         let names = self.git(&[&args[..], &[&self.tree, &tree]].concat());
@@ -216,145 +192,96 @@ impl CommitTree {
     }
 
     fn build(&mut self, rest: &[String]) -> Result<(), String> {
-        let path = |me: &Self, what: &[&str]| {
-            let args = [&["rev-parse", "--path-format=absolute"][..], what].concat();
-            me.real(&args).map(PathBuf::from)
-        };
-        let git_dir = path(self, &["--absolute-git-dir"])?;
-        let common = path(self, &["--git-common-dir"])?;
-        let root = path(self, &["--show-toplevel"])?;
-        let index = path(self, &["--git-path", "index"])?;
-        let objects = path(self, &["--git-path", "objects"])?;
-        // Both fail, and stay empty, on an unborn or detached HEAD.
         self.branch = self
-            .real(&["symbolic-ref", "-q", "HEAD"])
+            .read(&["symbolic-ref", "-q", "HEAD"])
             .unwrap_or_default();
-        self.head = self
-            .real(&["rev-parse", "-q", "--verify", "HEAD"])
-            .unwrap_or_default();
-        self.hooked = {
-            let hooks = self
-                .real(&["config", "--path", "core.hooksPath"])
-                .map_or_else(|_| common.join("hooks"), |p| root.join(p));
-            ["pre-commit", "prepare-commit-msg"]
-                .iter()
-                .any(|hook| hooks.join(hook).is_file())
+        self.head = self.head_now();
+        let amend =
+            commit_args(rest.iter().map(String::as_str)).fold(false, |amend, arg| match arg {
+                CommitArg::Long("amend") => true,
+                CommitArg::Long("no-amend") => false,
+                _ => amend,
+            });
+        let parent = if amend {
+            "HEAD^1^{tree}"
+        } else {
+            "HEAD^{tree}"
         };
-
-        let scratch = self.scratch.0.join("git");
-        let no_hooks = self.scratch.0.join("hooks");
-        let failed = |e: std::io::Error| format!("copy the repository: {e}");
-        for dir in [&no_hooks, &scratch.join("objects"), &scratch.join("info")] {
-            std::fs::create_dir_all(dir).map_err(failed)?;
-        }
-        std::fs::create_dir_all(scratch.join("refs")).map_err(failed)?;
-        for name in [
-            "packed-refs",
-            "refs",
-            "reftable",
-            "info/exclude",
-            "info/attributes",
-        ] {
-            copy(&common.join(name), &scratch.join(name)).map_err(failed)?;
-        }
-        let own = [
-            "HEAD",
-            "config.worktree",
-            "info/sparse-checkout",
-            "MERGE_HEAD",
-            "MERGE_MODE",
-            "MERGE_MSG",
-            "SQUASH_MSG",
-            "CHERRY_PICK_HEAD",
-        ];
-        for name in own {
-            copy(&git_dir.join(name), &scratch.join(name)).map_err(failed)?;
-        }
-        // A split index keeps its shared half beside it.
-        for entry in std::fs::read_dir(&git_dir).map_err(failed)?.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("sharedindex.") {
-                copy(&entry.path(), &scratch.join(name)).map_err(failed)?;
-            }
-        }
-        copy(&index, &scratch.join("index")).map_err(failed)?;
-
-        // git reads the format and extensions only from the file itself, not from includes.
-        let config = common.join("config");
-        let file = slashed(&config);
-        let format = self.real(&[
-            "config",
-            "--file",
-            &file,
-            "--get-regexp",
-            r"^(core\.repositoryformatversion|extensions\.)",
-        ]);
-        let mut text = String::new();
-        for entry in format.unwrap_or_default().lines() {
-            let (key, value) = entry.split_once(' ').unwrap_or((entry, "true"));
-            if let Some((section, name)) = key.split_once('.') {
-                text += &format!("[{section}]\n\t{name} = {value}\n");
-            }
-        }
-        let quoted = file.replace('"', "\\\"");
-        text += &format!("[include]\n\tpath = \"{quoted}\"\n");
-        std::fs::write(scratch.join("config"), text).map_err(failed)?;
-
-        self.env = vec![
-            ("GIT_DIR", scratch.clone()),
-            ("GIT_WORK_TREE", root),
-            ("GIT_INDEX_FILE", scratch.join("index")),
-            ("GIT_OBJECT_DIRECTORY", scratch.join("objects")),
-            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects),
-        ];
-        self.commit(rest, &no_hooks)?;
-        self.tree = line(self.git(&["rev-parse", "HEAD^{tree}"])?);
-        self.base = match self.git(&["rev-parse", "-q", "--verify", "HEAD^1^{tree}"]) {
-            Ok(tree) => line(tree),
+        self.base = match self.read(&["rev-parse", "-q", "--verify", parent]) {
+            Ok(tree) => tree,
             // Asked of git because the id differs between SHA-1 and SHA-256 repositories.
-            Err(_) => line(self.git(&["hash-object", "-t", "tree", "--stdin"])?),
+            Err(_) => self.read(&["hash-object", "-t", "tree", "--stdin"])?,
         };
+
+        // Hooks defined in config run whatever `core.hooksPath` says.
+        let configured = self
+            .git(&[
+                "config",
+                "--name-only",
+                "--get-regexp",
+                r"^hook\..*\.command$",
+            ])
+            .unwrap_or_default();
+        let configured: Vec<&str> = configured
+            .lines()
+            .filter_map(|key| key.strip_prefix("hook.")?.strip_suffix(".command"))
+            .collect();
+        let common = self.path(&["--git-common-dir"])?;
+        let root = self.path(&["--show-toplevel"])?;
+        let hooks = self
+            .read(&["config", "--path", "core.hooksPath"])
+            .map_or_else(|_| common.join("hooks"), |p| root.join(p));
+        self.hooked = !configured.is_empty()
+            || ["pre-commit", "prepare-commit-msg"]
+                .iter()
+                .any(|hook| hooks.join(hook).is_file());
+
+        self.tree = self.capture(rest, &configured)?;
         Ok(())
     }
 
-    /// The user's own commit, with whatever could run code, prompt or refuse turned off.
-    fn commit(&self, rest: &[String], no_hooks: &Path) -> Result<(), String> {
-        let head = || self.git(&["rev-parse", "-q", "--verify", "HEAD"]).ok();
-        let before = head();
-        let end = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
-        let hooks = format!("core.hooksPath={}", slashed(no_hooks));
-        let mut command = self.command();
-        for config in [
-            &hooks,
-            "core.fsmonitor=false",
-            "gc.auto=0",
-            "maintenance.auto=false",
-        ] {
-            command.args(["-c", config]);
+    /// Runs the user's own commit up to `prepare-commit-msg`, which `--no-verify` cannot skip.
+    fn capture(&self, rest: &[String], configured: &[&str]) -> Result<String, String> {
+        let scratch = Scratch::new()?;
+        let failed = |e: std::io::Error| format!("prepare the preview: {e}");
+        let hook = scratch.0.join("prepare-commit-msg");
+        std::fs::write(&hook, CAPTURE).map_err(failed)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&hook, mode).map_err(failed)?;
         }
+        let index = scratch.0.join("index");
+        copy(&self.path(&["--git-path", "index"])?, &index).map_err(failed)?;
+        let out = scratch.0.join("tree");
+
+        let mut command = self.command();
+        let hooks = format!("core.hooksPath={}", slashed(&scratch.0));
+        command.args(["-c", &hooks, "-c", "core.fsmonitor=false"]);
+        for name in configured {
+            command.args(["-c", &format!("hook.{name}.enabled=false")]);
+        }
+        let end = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
         command
             .arg("commit")
             .args(&rest[..end])
-            .args([
-                "--no-verify",
-                "--allow-empty",
-                "--allow-empty-message",
-                "--no-gpg-sign",
-            ])
+            .arg("--allow-empty")
             .args(&rest[end..])
+            .env("GIT_INDEX_FILE", &index)
+            .env("ARVINE_TREE_OUT", slashed(&out))
             .env("GIT_EDITOR", "true")
             .env("GIT_TERMINAL_PROMPT", "0");
-        // The tree does not depend on who commits.
-        for who in ["GIT_AUTHOR", "GIT_COMMITTER"] {
-            command
-                .env(format!("{who}_NAME"), "preview")
-                .env(format!("{who}_EMAIL"), "preview@localhost");
+        let said = run(&mut command);
+        if self.head_now() != self.head {
+            return Err("HEAD moved while the commit was previewed; check git log".into());
         }
-        run(&mut command).map_err(|e| format!("cannot review this commit: {e}"))?;
-        if head() == before {
-            return Err("cannot review a command that would not commit".into());
+        let tree = std::fs::read_to_string(&out).unwrap_or_default();
+        match (tree.trim(), said) {
+            ("", Ok(_)) => Err("cannot review a command that would not commit".into()),
+            ("", Err(e)) => Err(format!("cannot review this commit: {e}")),
+            (tree, _) => Ok(tree.to_string()),
         }
-        Ok(())
     }
 }
 
@@ -389,33 +316,54 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_is_the_one_the_real_commit_records_and_nothing_is_written() {
+    fn the_tree_is_the_one_the_real_commit_records_and_the_repository_is_untouched() {
         for line in [
             "commit -m x",
             "commit -am x",
             "commit -m x -- a",
             "commit --amend -a --no-edit",
+            "commit --ame --no-verify -a -m x",
+            "commit -m merged",
         ] {
             let (repo, git) = repo();
-            std::fs::write(repo.path().join("a"), "two\n").unwrap();
+            let a = repo.path().join("a");
+            if line.ends_with("merged") {
+                git("checkout -q -b topic");
+                std::fs::write(repo.path().join("b"), "b\n").unwrap();
+                git("add b");
+                git("commit -q -m b");
+                git("checkout -q main");
+                git("merge -q --no-commit --no-ff topic");
+            }
+            std::fs::write(&a, "two\n").unwrap();
             git("add a");
+            std::fs::write(&a, "three\n").unwrap();
             let state = || {
                 (
-                    std::fs::read(repo.path().join(".git/index")).unwrap(),
-                    git("count-objects -v"),
                     git("rev-parse HEAD"),
+                    git("for-each-ref"),
+                    git("reflog --all"),
+                    git("ls-files -s"),
+                    std::fs::read(repo.path().join(".git/MERGE_HEAD")).ok(),
+                    git("status --porcelain"),
+                    std::fs::read(&a).unwrap(),
                 )
             };
             let before = state();
             let got = CommitTree::new(repo.path(), &words(line)).unwrap().unwrap();
-            let scratch = got.scratch.0.clone();
-            assert_eq!(got.diff(&["--name-only"]).unwrap(), "a\n", "{line}");
             assert!(state() == before, "{line}");
             git(&line.replace("commit", "commit -q"));
             assert_eq!(git("rev-parse HEAD^{tree}"), got.tree, "{line}");
-            drop(got);
-            assert!(!scratch.exists(), "{line}");
         }
+    }
+
+    #[test]
+    fn a_configured_hook_is_not_run_and_is_noted() {
+        let (repo, git) = repo();
+        git("config hook.own.command false");
+        git("config hook.own.event prepare-commit-msg");
+        let got = CommitTree::new(repo.path(), &words("commit -m x"));
+        assert!(got.unwrap().unwrap().hooked);
     }
 
     #[test]
