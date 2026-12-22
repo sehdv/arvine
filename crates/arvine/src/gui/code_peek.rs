@@ -379,7 +379,11 @@ fn load_diff(
 ) -> Result<Vec<ParsedDiffLine>, String> {
     let root = repo_root(cwd, argv);
     let (program, args) = match kind {
-        ReviewKind::GitCommit => ("git", commit_diff_args(argv, path)),
+        ReviewKind::GitCommit => {
+            let mut args = commit_diff_args(argv, path);
+            empty_tree_if_missing(&root, &mut args)?;
+            ("git", args)
+        }
         ReviewKind::GhPrMerge => ("gh", pr_diff_args(argv)?),
     };
     // shortcut: no timeout; a stalled `gh` only leaves this file "Loading".
@@ -403,10 +407,25 @@ fn load_diff(
 /// `-a` and pathspec commits.
 fn commit_diff_args(argv: &[String], path: &str) -> Vec<String> {
     let (worktree, amend) = commit_takes(argv);
-    let mut out: Vec<String> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"]
-        .map(String::from)
-        .to_vec();
-    out.push("-U1000000".into());
+    // The user's config must not change what `parse_unified_diff` reads.
+    let mut out: Vec<String> = [
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--submodule=short",
+        "-U1000000",
+    ]
+    .map(String::from)
+    .to_vec();
     if !worktree {
         out.push("--cached".into());
     }
@@ -418,6 +437,30 @@ fn commit_diff_args(argv: &[String], path: &str) -> Vec<String> {
     out.push("--".into());
     out.push(format!(":(top,literal){path}"));
     out
+}
+
+/// A root commit has no `HEAD^` and a new repository no `HEAD`: diff those against nothing.
+fn empty_tree_if_missing(root: &Path, args: &mut [String]) -> Result<(), String> {
+    let Some(base) = args.iter_mut().find(|a| *a == "HEAD" || *a == "HEAD^") else {
+        return Ok(());
+    };
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("run git: {e}"))
+    };
+    if !git(&["rev-parse", "-q", "--verify", base])?
+        .status
+        .success()
+    {
+        // Asked of git because the id differs between SHA-1 and SHA-256 repositories.
+        let tree = git(&["hash-object", "-t", "tree", "--stdin"])?;
+        *base = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+    }
+    Ok(())
 }
 
 /// `gh pr diff` of the PR the merge names. Unknown flags give no preview rather than
@@ -439,7 +482,7 @@ fn pr_diff_args(argv: &[String]) -> Result<Vec<String>, String> {
             _ => words.push(arg.clone()),
         }
     }
-    let mut out = vec!["pr".to_string(), "diff".to_string()];
+    let mut out: Vec<String> = ["pr", "diff", "--color=never"].map(String::from).to_vec();
     if let Some(repo) = repo {
         out.extend(["--repo".to_string(), repo.clone()]);
     }
@@ -804,15 +847,39 @@ mod tests {
             ("git commit --amend", "--cached HEAD^"),
         ] {
             let args = commit_diff_args(&words(line), "f");
-            let got = args[5..args.len() - 2].join(" ");
+            let start = args.iter().position(|a| a == "-U1000000").unwrap() + 1;
+            let got = args[start..args.len() - 2].join(" ");
             assert_eq!(got, want, "{line}");
         }
     }
 
     #[test]
+    fn commits_without_a_parent_are_previewed_against_nothing() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &str| {
+            let out = Command::new("git")
+                .current_dir(repo.path())
+                .args(words(args))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args}");
+        };
+        let shows = |line: &str| {
+            let lines = load_diff(ReviewKind::GitCommit, repo.path(), &words(line), "a").unwrap();
+            assert!(lines.iter().any(|l| l.text == "+one"), "{line}");
+        };
+        git("init -q");
+        std::fs::write(repo.path().join("a"), "one\n").unwrap();
+        git("add a");
+        shows("git commit -am x");
+        git("-c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -q -m x");
+        shows("git commit --amend --no-edit");
+    }
+
+    #[test]
     fn pr_diff_names_the_merged_pr_or_gives_up() {
         let got = pr_diff_args(&words("gh -R o/r pr merge 5 --squash -b text"));
-        assert_eq!(got.unwrap().join(" "), "pr diff --repo o/r 5");
+        assert_eq!(got.unwrap().join(" "), "pr diff --color=never --repo o/r 5");
         assert!(pr_diff_args(&words("gh pr merge -sd 5")).is_err());
     }
 

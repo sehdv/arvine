@@ -607,6 +607,14 @@ async fn shim(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> IpcRes
     else {
         return err("not a shim call");
     };
+    // Classify first: a command nobody asked to review must run, whatever pane it came from.
+    let mode = manager
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .review_mode();
+    let Some((kind, dir)) = classify(mode, &program, &args, &cwd) else {
+        return IpcResponse::PassThrough;
+    };
     if let Some(message) = validate_run(&program, &args, &BTreeMap::new()) {
         return err(message);
     }
@@ -619,13 +627,6 @@ async fn shim(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> IpcRes
     let argv: Vec<String> = std::iter::once(program.clone())
         .chain(args.iter().cloned())
         .collect();
-    let (kind, dir) = {
-        let mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(queued) = classify(mgr.review_mode(), &program, &args, &cwd) else {
-            return IpcResponse::PassThrough;
-        };
-        queued
-    };
     let from = cwd.clone();
     let words = argv.clone();
     let listed = tokio::task::spawn_blocking(move || {

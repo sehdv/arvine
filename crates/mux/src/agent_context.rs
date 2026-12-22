@@ -72,9 +72,11 @@ pub fn discover_context(workspace_root: &Path, home: &Path) -> Vec<ContextEntry>
     }
 
     for (scope, root) in [(Project, workspace_root), (Global, home)] {
-        add_skills(&mut found, scope, &root.join(".agents/skills"));
-        for path in markdown_files(&root.join(".agents/rules")) {
-            add_file(&mut found, ContextKind::Rule, scope, path);
+        for agent in [".claude", ".agents"] {
+            add_skills(&mut found, scope, &root.join(agent).join("skills"));
+            for path in markdown_files(&root.join(agent).join("rules")) {
+                add_file(&mut found, ContextKind::Rule, scope, path);
+            }
         }
         for name in [
             ".claude/settings.json",

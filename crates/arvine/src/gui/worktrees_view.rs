@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arvine_mux::git::{
-    allocate_worktree, allocate_worktree_from, checkout_worktree, inspect_git, list_worktrees,
-    primary_repo_root, prune_worktrees, remove_worktree, sanitize_slug, worktree_status,
-    WorktreeInfo, WorktreeStatus,
+    allocate_worktree, allocate_worktree_from, check_removable, checkout_worktree, inspect_git,
+    list_worktrees, primary_repo_root, prune_worktrees, remove_worktree, sanitize_slug,
+    worktree_status, WorktreeInfo, WorktreeStatus,
 };
 use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId, WorkspaceManager};
 use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel, Window};
@@ -344,7 +344,34 @@ impl ArvineView {
         .detach();
     }
 
+    /// Asks git's refusal conditions first: a refused removal must not cost any pane.
     fn close_panes_and_remove(
+        &mut self,
+        target: PathBuf,
+        main: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.worktree_status = Some("Removing worktree...".to_string());
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let path = target.clone();
+            let check = cx
+                .background_executor()
+                .spawn(async move { check_removable(&path) })
+                .await;
+            let _ = view.update_in(cx, |this, window, cx| match check {
+                Ok(()) => this.close_checked_panes_and_remove(target, main, window, cx),
+                Err(err) => {
+                    this.worktree_status = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn close_checked_panes_and_remove(
         &mut self,
         target: PathBuf,
         main: PathBuf,
@@ -366,7 +393,6 @@ impl ArvineView {
         for (ws, pane) in panes {
             self.close_pane_or_workspace(ws, pane, window, cx);
         }
-        self.worktree_status = Some("Removing worktree...".to_string());
         self.run_worktree_action(
             move |_| {
                 let first = remove_worktree(&target, &target, false);

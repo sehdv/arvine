@@ -7,7 +7,8 @@ use std::time::Duration;
 use super::{PaneId, WorkspaceId, WorkspaceManager};
 use crate::git::WorktreeInfo;
 use crate::review::{
-    commit_takes, FileVerdict, PendingReview, ReviewFile, ReviewKind, ReviewMode, VerdictError,
+    commit_args, commit_takes, CommitArg, FileVerdict, PendingReview, ReviewFile, ReviewKind,
+    ReviewMode, VerdictError,
 };
 
 impl WorkspaceManager {
@@ -227,35 +228,11 @@ fn commit_files(cwd: &Path, args: &[String]) -> Result<(Vec<String>, Vec<String>
 
 /// `-p`, `--patch` or `--interactive` among the arguments after `commit`.
 fn interactive(args: &[String]) -> bool {
-    let mut args = args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        match arg {
-            "--" => break,
-            "--message" | "--file" | "--reuse-message" | "--reedit-message" | "--template" => {
-                args.next();
-            }
-            long if long.starts_with("--") => {
-                if long.starts_with("--int") || long.starts_with("--patc") {
-                    return true;
-                }
-            }
-            _ => {
-                let Some(cluster) = arg.strip_prefix('-') else {
-                    continue;
-                };
-                // From the first flag that takes a value on, the cluster is that value.
-                let end = cluster.find(|c| "mFCctuS".contains(c));
-                if cluster[..end.unwrap_or(cluster.len())].contains('p') {
-                    return true;
-                }
-                let last = end.filter(|i| i + 1 == cluster.len());
-                if last.is_some_and(|i| !matches!(&cluster[i..], "u" | "S")) {
-                    args.next();
-                }
-            }
-        }
-    }
-    false
+    commit_args(args.iter().map(String::as_str)).any(|arg| match arg {
+        CommitArg::Long(name) => name.starts_with("int") || name.starts_with("patc"),
+        CommitArg::Short(flags) => flags.contains('p'),
+        CommitArg::Path => false,
+    })
 }
 
 /// The `gh pr diff` arguments for the PR a `gh pr merge` command names.

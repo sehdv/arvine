@@ -364,6 +364,39 @@ pub fn remove_worktree(cwd: &Path, target: &Path, force: bool) -> Result<(), Str
     Ok(())
 }
 
+/// Why git would refuse to remove the linked worktree `target`, found without touching it, so a
+/// caller can ask before it closes anything that works there.
+pub fn check_removable(target: &Path) -> Result<(), String> {
+    let (dir, common) =
+        git_dirs(target).ok_or_else(|| "not inside a git repository".to_string())?;
+    if dir == common {
+        return Err("cannot remove main worktree".to_string());
+    }
+    if dir.join("locked").exists() {
+        return Err("worktree is locked".to_string());
+    }
+    // Explicit, so that `status.showUntrackedFiles=no` cannot hide files from the check.
+    let args = [
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ];
+    if !run_git(target, &args)?.is_empty() {
+        return Err("worktree has modified or untracked files".to_string());
+    }
+    let index = run_git(target, &["ls-files", "--stage"])?;
+    let submodule = index
+        .lines()
+        .filter(|l| l.starts_with("160000 "))
+        .filter_map(|l| l.split_once('\t'))
+        .any(|(_, path)| target.join(path).join(".git").exists());
+    if submodule || dir.join("modules").is_dir() {
+        return Err("worktree contains submodules".to_string());
+    }
+    Ok(())
+}
+
 /// `git worktree remove` deletes the files before it fails on a directory Windows holds open, so
 /// first prove the directory can be renamed, which Windows refuses while anything is inside it.
 fn ensure_not_in_use(target: &Path) -> Result<(), String> {
@@ -748,6 +781,48 @@ prunable gitdir file points to non-existent location\r\n\
             remove_worktree(&repo, &repo, false),
             Err("cannot remove main worktree".to_string())
         );
+    }
+
+    #[test]
+    fn removal_check_names_every_reason_git_would_refuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("demo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        run_git(&repo, &["init"]).expect("git init");
+        run_git(&repo, &["config", "user.email", "t@example.com"]).expect("email");
+        run_git(&repo, &["config", "user.name", "Tester"]).expect("name");
+        run_git(&repo, &["config", "status.showUntrackedFiles", "no"]).expect("config");
+        std::fs::write(repo.join("a.txt"), "hi\n").expect("write");
+        run_git(&repo, &["add", "a.txt"]).expect("add");
+        run_git(&repo, &["commit", "-m", "init"]).expect("commit");
+        let wt = allocate_worktree(&repo, "check").expect("alloc").path;
+        let refusal = || check_removable(&wt).err().unwrap_or_default();
+
+        assert_eq!(check_removable(&wt), Ok(()));
+        assert!(check_removable(&repo).is_err());
+        assert!(check_removable(&dir.path().join("gone")).is_err());
+
+        std::fs::write(wt.join("new.txt"), "x").expect("write");
+        assert!(refusal().contains("untracked"));
+        std::fs::remove_file(wt.join("new.txt")).expect("rm");
+
+        std::fs::write(wt.join("a.txt"), "changed\n").expect("write");
+        assert!(refusal().contains("modified"));
+        run_git(&wt, &["checkout", "a.txt"]).expect("restore");
+
+        let target = wt.to_string_lossy().to_string();
+        run_git(&repo, &["worktree", "lock", &target]).expect("lock");
+        assert!(refusal().contains("locked"));
+        run_git(&repo, &["worktree", "unlock", &target]).expect("unlock");
+
+        let head = run_git(&wt, &["rev-parse", "HEAD"]).expect("head");
+        let sub = wt.join("sub");
+        run_git(&wt, &["clone", "-q", &repo.to_string_lossy(), "sub"]).expect("clone");
+        let entry = format!("160000,{head},sub");
+        run_git(&wt, &["update-index", "--add", "--cacheinfo", &entry]).expect("gitlink");
+        run_git(&wt, &["commit", "-m", "sub"]).expect("commit");
+        assert!(sub.join(".git").exists());
+        assert!(refusal().contains("submodules"));
     }
 
     #[test]

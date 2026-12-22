@@ -207,8 +207,17 @@ pub fn classify(
                     _ => return None,
                 }
             }
-            let harmless = matches!(args.next(), Some("-h" | "--help" | "--dry-run"));
-            (!harmless).then_some((ReviewKind::GitCommit, dir))
+            let (mut dry_run, mut help) = (false, false);
+            for arg in commit_args(args) {
+                match arg {
+                    CommitArg::Long("dry-run") => dry_run = true,
+                    CommitArg::Long("no-dry-run") => dry_run = false,
+                    CommitArg::Long("help") => help = true,
+                    CommitArg::Short(flags) => help |= flags.contains('h'),
+                    _ => {}
+                }
+            }
+            (!dry_run && !help).then_some((ReviewKind::GitCommit, dir))
         }
         "gh" => {
             for word in ["pr", "merge"] {
@@ -230,28 +239,76 @@ pub fn classify(
     }
 }
 
+/// Long `git commit` options whose value may be the next argument.
+const VALUE_LONGS: [&str; 13] = [
+    "message",
+    "file",
+    "author",
+    "date",
+    "reedit-message",
+    "reuse-message",
+    "fixup",
+    "squash",
+    "trailer",
+    "template",
+    "cleanup",
+    "pathspec-from-file",
+    "unified",
+];
+
+pub(crate) enum CommitArg<'a> {
+    /// Name without `--` and any `=value`.
+    Long(&'a str),
+    /// The flags of a `-abc` cluster, up to the first one that takes a value.
+    Short(&'a str),
+    Path,
+}
+
+/// The arguments after `commit`, read by git's option grammar: option values are dropped.
+pub(crate) fn commit_args<'a>(
+    mut args: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = CommitArg<'a>> {
+    std::iter::from_fn(move || {
+        let arg = args.next()?;
+        if arg == "--" {
+            // Everything left is pathspecs; drain it so one `Path` ends the iteration.
+            return (args.by_ref().count() > 0).then_some(CommitArg::Path);
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (long, false),
+            };
+            // git accepts abbreviated long options.
+            if !attached && VALUE_LONGS.iter().any(|v| v.starts_with(name)) {
+                args.next();
+            }
+            return Some(CommitArg::Long(name));
+        }
+        let Some(cluster) = arg.strip_prefix('-') else {
+            return Some(CommitArg::Path);
+        };
+        let end = cluster.find(['m', 'F', 'C', 'c', 't', 'U', 'u', 'S']);
+        // `-u` and `-S` only take an attached value.
+        if end.is_some_and(|i| i + 1 == cluster.len() && !cluster.ends_with(['u', 'S'])) {
+            args.next();
+        }
+        Some(CommitArg::Short(&cluster[..end.unwrap_or(cluster.len())]))
+    })
+}
+
 /// `(worktree, amend)` of a `git commit` argv: whether it takes worktree content (`-a`,
 /// pathspecs) rather than only the index, and whether it amends.
 pub fn commit_takes(argv: &[String]) -> (bool, bool) {
-    let mut args = argv.iter().skip_while(|a| *a != "commit").skip(1);
+    let args = argv.iter().map(String::as_str);
     let (mut worktree, mut amend) = (false, false);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--all" | "--include" | "--only" => worktree = true,
-            "--amend" => amend = true,
-            "--" => worktree |= args.next().is_some(),
-            "--message" | "--file" | "--author" | "--date" => {
-                args.next();
-            }
-            long if long.starts_with("--") => {}
-            flags if flags.starts_with('-') => {
-                let end = flags.find(['m', 'F', 'C', 'c', 't']);
-                worktree |= flags[..end.unwrap_or(flags.len())].contains(['a', 'i', 'o']);
-                if end == Some(flags.len() - 1) {
-                    args.next();
-                }
-            }
-            _ => worktree = true,
+    for arg in commit_args(args.skip_while(|a| *a != "commit").skip(1)) {
+        match arg {
+            CommitArg::Long("all" | "include" | "only" | "pathspec-from-file")
+            | CommitArg::Path => worktree = true,
+            CommitArg::Long("amend") => amend = true,
+            CommitArg::Long(_) => {}
+            CommitArg::Short(flags) => worktree |= flags.contains(['a', 'i', 'o']),
         }
     }
     (worktree, amend)
@@ -326,6 +383,43 @@ mod tests {
         ] {
             assert_eq!(run(ReviewMode::Heavy, line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn dry_run_and_help_are_read_as_options_not_values() {
+        let gated = |line: &str| run(ReviewMode::Heavy, line).is_some();
+        for line in [
+            "git commit -m x --dry-run",
+            "git commit -a --dry-run",
+            "git commit -m x --help",
+            "git commit -qh",
+        ] {
+            assert!(!gated(line), "{line}");
+        }
+        for line in [
+            "git commit -m --dry-run",
+            "git commit --trailer --dry-run",
+            "git commit --mess --dry-run",
+            "git commit -m -h",
+            "git commit -m x -- --dry-run",
+            "git commit --dry-run --no-dry-run",
+        ] {
+            assert!(gated(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn abbreviated_and_attached_values_are_consumed() {
+        for line in [
+            "git commit --trail k:v",
+            "git commit -mfoo",
+            "git commit -qU 3",
+        ] {
+            let argv: Vec<String> = line.split(' ').map(String::from).collect();
+            assert_eq!(commit_takes(&argv), (false, false), "{line}");
+        }
+        let argv = ["git", "commit", "--pathspec-from-file", "f", "--amend"].map(String::from);
+        assert_eq!(commit_takes(&argv), (true, true));
     }
 
     #[test]
