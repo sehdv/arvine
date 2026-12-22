@@ -8,7 +8,7 @@ use std::time::Duration;
 use arvine_mux::git::{pull_request_diff, PullRequestInfo};
 use arvine_mux::workspace::Workspace;
 use gpui::{
-    div, percentage, prelude::*, px, Context, MouseButton, MouseMoveEvent, SharedString,
+    div, prelude::*, px, turns, Context, MouseButton, MouseMoveEvent, Radians, SharedString,
     Transformation, Window,
 };
 
@@ -215,6 +215,11 @@ fn more_files(total: usize) -> Option<String> {
     (total > MAX_FILES).then(|| format!("{} more files not shown", total - MAX_FILES))
 }
 
+/// The right-pointing chevron, turned a quarter to point down while open.
+fn chevron_angle(open: bool) -> Radians {
+    turns(if open { 0.25 } else { 0.0 })
+}
+
 /// Diff paths and `gh` messages are untrusted: keep them on one line.
 fn one_line(text: &str) -> String {
     text.replace(|c: char| c.is_control(), " ")
@@ -308,7 +313,6 @@ impl ArvineView {
             let url = pr.url.clone();
             let toggle = (ws.cwd.clone(), pr.number);
             let open = !self.pr_diffs.collapsed.contains(&toggle);
-            let turn = if open { 0.25 } else { 0.0 };
             let header = div()
                 .id(("ov-pr-item", i))
                 .px(Space::xs())
@@ -331,7 +335,7 @@ impl ArvineView {
                 )
                 .child(
                     icons::icon(icons::CHEVRON_RIGHT, 10., t.text_muted())
-                        .with_transformation(Transformation::rotate(percentage(turn))),
+                        .with_transformation(Transformation::rotate(chevron_angle(open))),
                 )
                 .child(icons::icon(
                     icons::PULL_REQUEST,
@@ -659,6 +663,12 @@ mod tests {
         assert!(d.claim(repo, &prs).is_empty(), "dropped entries still run");
         d.finish(&first[0], Ok(Vec::new()));
         assert_eq!(d.claim(repo, &prs).len(), 1);
+    }
+
+    #[test]
+    fn open_dropdown_chevron_points_down() {
+        assert_eq!(chevron_angle(false).0, 0.0);
+        assert!((chevron_angle(true).0 - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
     }
 
     #[test]
