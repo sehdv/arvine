@@ -229,7 +229,8 @@ pub(super) fn pr_color(t: Theme, state: CheckState) -> gpui::Rgba {
     }
 }
 
-fn render_diff_line(t: Theme, line: ParsedDiffLine) -> gpui::AnyElement {
+/// `wrap` shows a long line on several rows; otherwise it is clipped to one.
+pub(super) fn render_diff_line(t: Theme, line: ParsedDiffLine, wrap: bool) -> gpui::AnyElement {
     let (bg, fg) = match line.kind {
         DiffLineKind::Added => (Some(t.diff_add_bg()), t.diff_add()),
         DiffLineKind::Removed => (Some(t.diff_del_bg()), t.diff_del()),
@@ -268,8 +269,7 @@ fn render_diff_line(t: Theme, line: ParsedDiffLine) -> gpui::AnyElement {
         div()
             .flex_1()
             .min_w(px(0.))
-            .whitespace_nowrap()
-            .overflow_hidden()
+            .when(!wrap, |d| d.whitespace_nowrap().overflow_hidden())
             .text_color(fg)
             .child(line.text),
     )
@@ -770,7 +770,7 @@ impl ArvineView {
                             .child(icons::file_icon(t, &path))
                             .child(path),
                     )
-                    .children(lines.into_iter().map(|line| render_diff_line(t, line)))
+                    .children(lines.into_iter().map(|line| render_diff_line(t, line, false)))
             }))
             .when(truncated_lines > 0, |el| {
                 el.child(

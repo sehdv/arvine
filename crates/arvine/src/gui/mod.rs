@@ -12,6 +12,7 @@ mod overview;
 mod pane_header;
 mod pane_io;
 mod panels;
+mod pr_diffs;
 mod rename;
 mod resize;
 mod settings_overlay;
@@ -73,6 +74,7 @@ pub(super) struct ArvineView {
     pub(super) overview_pinned: bool,
     pub(super) overview_page: overview::OverviewPage,
     pub(super) overview_expanded: HashSet<overview::Section>,
+    pr_diffs: pr_diffs::PrDiffs,
     pub(super) feed_filter: Option<u64>,
     pub(super) selected_diff_file: Option<String>,
     pub(super) diff_tab: diff_view::DiffTab,
@@ -244,6 +246,7 @@ impl ArvineView {
             overview_pinned: false,
             overview_page: overview::OverviewPage::Home,
             overview_expanded: HashSet::new(),
+            pr_diffs: Default::default(),
             feed_filter: None,
             selected_diff_file: None,
             diff_tab: diff_view::DiffTab::default(),
@@ -468,6 +471,7 @@ impl ArvineView {
             if let Some((id, cwd)) = target {
                 self.git_last = Some((id, now));
                 self.git_focus_gained = false;
+                dirty |= self.pr_diffs.retry_failed();
                 let bg_mgr = Arc::clone(&self.manager);
                 let git_gen = Arc::clone(&self.git_gen);
                 let gen = git_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -936,6 +940,10 @@ impl ArvineView {
                 cx.notify();
                 return;
             }
+            if self.pr_diffs.close_peek() {
+                cx.notify();
+                return;
+            }
             if overview::overview_visible(self.overview_mode, self.overview_hover) {
                 self.overview_hover = false;
                 self.overview_page = overview::OverviewPage::Home;
@@ -1225,6 +1233,7 @@ impl Render for ArvineView {
         }
 
         self.sync_pages();
+        self.sync_pr_diffs(active_ws.as_ref(), cx);
 
         let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
         let sidebar = if self.show_sidebar || self.sidebar_hover {
@@ -1351,7 +1360,10 @@ impl Render for ArvineView {
                     // Typing a deny reason: the panel stays.
                 } else if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
                     let vp_w = f32::from(vp.width);
-                    let panel_w = overview::overview_panel_width(this.overview_page) + 20.0;
+                    let mut panel_w = overview::overview_panel_width(this.overview_page) + 20.0;
+                    if this.pr_diffs.peek_open() {
+                        panel_w += pr_diffs::peek_reach(vp_w);
+                    }
                     let next_ov_hover = overview::hover_after_move(
                         this.overview_hover,
                         &mut this.overview_pinned,
@@ -1362,6 +1374,7 @@ impl Render for ArvineView {
                         this.overview_hover = next_ov_hover;
                         cx.notify();
                     }
+                    this.peek_outside_move(in_band.then_some(vp_w - x), cx);
                 } else if this.overview_hover {
                     this.overview_hover = false;
                     cx.notify();
@@ -1398,6 +1411,8 @@ impl Render for ArvineView {
 
         if overview::overview_visible(self.overview_mode, self.overview_hover) {
             root = root.child(self.render_floating_overview(active_ws.as_ref(), cx));
+            let width = f32::from(window.viewport_size().width);
+            root = root.children(self.render_pr_peek(active_ws.as_ref(), width, cx));
         } else if self.overview_mode == overview::OverviewMode::Hidden {
             root = root.child(self.render_overview_edge_hint());
         }

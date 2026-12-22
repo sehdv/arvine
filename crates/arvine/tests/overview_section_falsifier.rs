@@ -58,7 +58,7 @@ fn barn_command_brings_the_barn_section_on_screen() {
     let src = read(OVERVIEW);
     assert!(
         reveals(function(&src, "open_overview_section")),
-        "the barn is the fourth section: with Worktrees or Git Diff expanded above it, the Barn \
+        "the barn is the third section: with Worktrees or Pull Requests expanded above it, the Barn \
          shortcut opens the panel at the top and the barn stays below the fold"
     );
 }
@@ -98,11 +98,12 @@ fn worktree_row_name_does_not_run_over_the_row_buttons() {
 #[test]
 fn every_single_line_row_text_on_the_home_page_is_clipped() {
     let (overview, worktrees) = (read(OVERVIEW), read(WORKTREES));
+    let pr_diffs = read("src/gui/pr_diffs.rs");
     let bad: Vec<&str> = [
         (&worktrees, ".child(label)"),
         (&worktrees, ".child(path_str)"),
         (&overview, ".child(label)"),
-        (&overview, ".child(f.path.clone())"),
+        (&pr_diffs, ".child(path)"),
         (&overview, ".child(r.summary.clone())"),
     ]
     .into_iter()
