@@ -93,3 +93,34 @@ fn user_input_clears_only_that_panes_notice() {
         "typing without a notice costs nothing"
     );
 }
+
+#[test]
+fn showing_a_workspace_clears_all_its_notices() {
+    let mut m = WorkspaceManager::new();
+    let (ws, a) = m.create_workspace("w", PathBuf::from("."));
+    let b = m
+        .split_pane(ws, a, arvine_mux::workspace::SplitAxis::Horizontal)
+        .expect("split");
+    let (other, c) = m.create_workspace("x", PathBuf::from("."));
+    let raise = |m: &mut WorkspaceManager| {
+        for (w, p) in [(ws, a), (ws, b), (other, c)] {
+            m.notify_pane_as(w, p, None, "?".into(), Some(NeedsInput))
+                .expect("notify");
+        }
+    };
+    raise(&mut m);
+    m.select_workspace(ws).expect("select");
+    assert_eq!((kind_of(&m, ws, a), kind_of(&m, ws, b)), (None, None));
+    assert_eq!(kind_of(&m, other, c), Some(NeedsInput));
+
+    // Focusing a pane in another workspace shows that whole workspace.
+    m.select_workspace(other).expect("select");
+    raise(&mut m);
+    m.focus_pane(ws, a).expect("focus");
+    assert_eq!((kind_of(&m, ws, a), kind_of(&m, ws, b)), (None, None));
+
+    // Focusing inside the shown workspace clears only that pane.
+    raise(&mut m);
+    m.focus_pane(ws, a).expect("focus");
+    assert_eq!(kind_of(&m, ws, b), Some(NeedsInput));
+}

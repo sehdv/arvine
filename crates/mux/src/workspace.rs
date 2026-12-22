@@ -493,10 +493,12 @@ impl WorkspaceManager {
         (ws_id, pane_id)
     }
 
+    /// Shows the workspace; every pane is then on screen, so their notices are seen.
     pub fn select_workspace(&mut self, ws_id: WorkspaceId) -> Result<(), String> {
-        if !self.workspaces.contains_key(&ws_id) {
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
             return Err(format!("workspace {ws_id} not found"));
-        }
+        };
+        ws.panes.values_mut().for_each(|p| p.notification = None);
         self.active_workspace = Some(ws_id);
         self.bump();
         Ok(())
@@ -751,7 +753,9 @@ impl WorkspaceManager {
         pane.notification = None;
         ws.active_pane = pane_id;
         ws.follow_active_cwd();
-        self.active_workspace = Some(ws_id);
+        if self.active_workspace != Some(ws_id) {
+            return self.select_workspace(ws_id);
+        }
         self.bump();
         Ok(())
     }
