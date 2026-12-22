@@ -97,10 +97,10 @@ pub fn allocate_worktree(repo_dir: &Path, slug: &str) -> Result<WorktreeAllocati
     let parent = root.parent().unwrap_or(&root);
     let clean = sanitize_slug(slug);
     // legacy wire name: shared with out-of-repo plugin (existing worktrees keep this prefix)
-    let branch = format!("zmux/{clean}");
+    let branch = format!("arvine/{clean}");
     let wt_dir = parent
         .join(format!("{repo_name}-wt"))
-        .join(format!("zmux-{clean}"));
+        .join(format!("arvine-{clean}"));
 
     if wt_dir.exists() {
         return Err(format!(
@@ -389,9 +389,9 @@ worktree C:/repo/app\r\n\
 HEAD 1111111111111111111111111111111111111111\r\n\
 branch refs/heads/main\r\n\
 \r\n\
-worktree C:/repo/app-wt/zmux-feat\r\n\
+worktree C:/repo/app-wt/arvine-feat\r\n\
 HEAD 2222222222222222222222222222222222222222\r\n\
-branch refs/heads/zmux/feat\r\n\
+branch refs/heads/arvine/feat\r\n\
 locked\r\n\
 \r\n\
 worktree C:/repo/app-wt/detached\r\n\
@@ -404,7 +404,7 @@ prunable gitdir file points to non-existent location\r\n\
         assert!(list[0].is_main);
         assert_eq!(list[0].branch.as_deref(), Some("main"));
         assert!(!list[1].is_main);
-        assert_eq!(list[1].branch.as_deref(), Some("zmux/feat"));
+        assert_eq!(list[1].branch.as_deref(), Some("arvine/feat"));
         assert!(list[1].locked);
         assert!(!list[2].is_main);
         assert!(list[2].detached);
@@ -419,7 +419,7 @@ prunable gitdir file points to non-existent location\r\n\
                 "number": 42,
                 "title": "Add worktree manager",
                 "state": "OPEN",
-                "url": "https://github.com/sehdv/zmux/pull/42",
+                "url": "https://github.com/sehdv/arvine/pull/42",
                 "headRefName": "feat/worktrees",
                 "isDraft": false,
                 "reviewDecision": "APPROVED",
@@ -429,7 +429,7 @@ prunable gitdir file points to non-existent location\r\n\
                 "number": 43,
                 "title": "WIP glass",
                 "state": "OPEN",
-                "url": "https://github.com/sehdv/zmux/pull/43",
+                "url": "https://github.com/sehdv/arvine/pull/43",
                 "headRefName": "wip/glass",
                 "isDraft": true,
                 "reviewDecision": "",
@@ -439,7 +439,7 @@ prunable gitdir file points to non-existent location\r\n\
                 "number": 44,
                 "title": "Broken CI",
                 "state": "OPEN",
-                "url": "https://github.com/sehdv/zmux/pull/44",
+                "url": "https://github.com/sehdv/arvine/pull/44",
                 "headRefName": "fix/ci",
                 "isDraft": false,
                 "reviewDecision": null,
@@ -471,7 +471,7 @@ prunable gitdir file points to non-existent location\r\n\
 
         let alloc = allocate_worktree(&repo, "alpha").expect("alloc");
         assert!(alloc.isolated);
-        assert_eq!(alloc.branch.as_deref(), Some("zmux/alpha"));
+        assert_eq!(alloc.branch.as_deref(), Some("arvine/alpha"));
         assert!(alloc.path.exists());
 
         // From inside the linked worktree, primary_repo_root must resolve to `repo`, not `alloc.path`.

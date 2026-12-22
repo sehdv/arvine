@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::mailbox::{MailRecipient, MAX_BODY_BYTES, MAX_MESSAGES_PER_WORKSPACE};
+use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 use tempfile::tempdir;
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::mailbox::{MailRecipient, MAX_BODY_BYTES, MAX_MESSAGES_PER_WORKSPACE};
-use zmux_mux::workspace::{SplitAxis, WorkspaceManager};
 
 #[test]
 fn direct_and_broadcast_mail_stay_scoped_to_workspace_and_support_ack() {

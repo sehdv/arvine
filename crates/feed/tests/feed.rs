@@ -1,5 +1,5 @@
+use arvine_feed::{entry_key, parse_hook, redact, to_value, Outcome};
 use serde_json::{json, Value};
-use zmux_feed::{entry_key, parse_hook, redact, to_value, Outcome};
 
 struct Lcg(u64);
 impl Lcg {
@@ -300,15 +300,15 @@ fn id_is_in_the_value_only_when_present() {
     assert!(v.get("id").is_none());
 }
 
-const CODEX_PRE: &str = r#"{"session_id":"01a2","turn_id":"01a2-b","transcript_path":"C:\\x\\rollout.jsonl","cwd":"C:\\x","hook_event_name":"PreToolUse","model":"gpt-6.3-astra","permission_mode":"bypassPermissions","tool_name":"Bash","tool_input":{"command":"echo zmux-probe"},"tool_use_id":"exec-d10e2935-b44d-43e8-9e1d-77f3a5f8ffe9"}"#;
-const AGY_PRE: &str = r#"{"conversationId":"73e2","cwd":"C:\\x","hookEventName":"PreToolUse","modelName":"gemini-4-neon-high","rootConversationId":"73e2","stepIdx":2,"toolCall":{"args":{"CommandLine":"echo zmux-probe","WaitMsBeforeAsync":5000,"toolSummary":"Echo zmux-probe"},"id":"call_12698742865729411551","name":"run_command"}}"#;
-const AGY_POST: &str = r#"{"conversationId":"73e2","cwd":"C:\\x","hookEventName":"PostToolUse","modelName":"gemini-4-neon-high","rootConversationId":"73e2","stepIdx":2,"toolCall":{"args":{"CommandLine":"echo zmux-probe","WaitMsBeforeAsync":5000,"toolSummary":"Echo zmux-probe"},"id":"call_12698742865729411551","name":"run_command"},"error":"","result":"Command exited with code 0.\n\nCommand output:\n...zmux-probe\r\n"}"#;
+const CODEX_PRE: &str = r#"{"session_id":"01a2","turn_id":"01a2-b","transcript_path":"C:\\x\\rollout.jsonl","cwd":"C:\\x","hook_event_name":"PreToolUse","model":"gpt-6.3-astra","permission_mode":"bypassPermissions","tool_name":"Bash","tool_input":{"command":"echo arvine-probe"},"tool_use_id":"exec-d10e2935-b44d-43e8-9e1d-77f3a5f8ffe9"}"#;
+const AGY_PRE: &str = r#"{"conversationId":"73e2","cwd":"C:\\x","hookEventName":"PreToolUse","modelName":"gemini-4-neon-high","rootConversationId":"73e2","stepIdx":2,"toolCall":{"args":{"CommandLine":"echo arvine-probe","WaitMsBeforeAsync":5000,"toolSummary":"Echo arvine-probe"},"id":"call_12698742865729411551","name":"run_command"}}"#;
+const AGY_POST: &str = r#"{"conversationId":"73e2","cwd":"C:\\x","hookEventName":"PostToolUse","modelName":"gemini-4-neon-high","rootConversationId":"73e2","stepIdx":2,"toolCall":{"args":{"CommandLine":"echo arvine-probe","WaitMsBeforeAsync":5000,"toolSummary":"Echo arvine-probe"},"id":"call_12698742865729411551","name":"run_command"},"error":"","result":"Command exited with code 0.\n\nCommand output:\n...arvine-probe\r\n"}"#;
 
 #[test]
 fn real_codex_pre_payload() {
     let e = parse_hook(CODEX_PRE).unwrap();
     assert_eq!(e.tool, "Bash");
-    assert_eq!(e.summary, "echo zmux-probe");
+    assert_eq!(e.summary, "echo arvine-probe");
     assert_eq!(e.outcome, Outcome::Requested);
     assert_eq!(
         e.call_id.as_deref(),
@@ -331,7 +331,7 @@ fn codex_post_with_string_and_object_responses_is_ok() {
 fn real_agy_pre_payload() {
     let e = parse_hook(AGY_PRE).unwrap();
     assert_eq!(e.tool, "run_command");
-    assert_eq!(e.summary, "echo zmux-probe");
+    assert_eq!(e.summary, "echo arvine-probe");
     assert_eq!(e.outcome, Outcome::Requested);
     assert_eq!(e.call_id.as_deref(), Some("call_12698742865729411551"));
 }
@@ -430,7 +430,7 @@ fn claude_outcomes_are_unchanged() {
 #[test]
 fn mcp_board_tool_topic_is_shown_not_masked() {
     let sum = |input: Value| {
-        let raw = json!({"hook_event_name":"PostToolUse","tool_name":"mcp__zmux__board_set","tool_input":input,"tool_response":{}})
+        let raw = json!({"hook_event_name":"PostToolUse","tool_name":"mcp__arvine__board_set","tool_input":input,"tool_response":{}})
             .to_string();
         parse_hook(&raw).expect("event").summary
     };

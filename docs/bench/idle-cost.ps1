@@ -1,5 +1,5 @@
-# Idle cost of a running zmux, as % of one core at the nominal clock, plus memory.
-# Usage: powershell -File idle-cost.ps1 -ProcId <zmux pid> [-Secs 30]
+# Idle cost of a running arvine, as % of one core at the nominal clock, plus memory.
+# Usage: powershell -File idle-cost.ps1 -ProcId <arvine pid> [-Secs 30]
 # Metric: QueryProcessCycleTime (not quantised like process CPU time) over the sample window.
 param([Parameter(Mandatory)][int]$ProcId, [int]$Secs = 30)
 Add-Type @"

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use zmux_mux::mailbox::MailRecipient;
-use zmux_mux::workspace::{PaneState, SplitAxis, WorkspaceManager};
+use arvine_mux::mailbox::MailRecipient;
+use arvine_mux::workspace::{PaneState, SplitAxis, WorkspaceManager};
 
 fn setup() -> (WorkspaceManager, u64, u64, u64) {
     let mut mgr = WorkspaceManager::new();

@@ -1,6 +1,6 @@
-<p align="center"><img src="assets/zmux-icon-256.png" alt="zmux" width="160"></p>
+<!-- Icon slot: drop assets/arvine-icon-256.png and uncomment: <p align="center"><img src="assets/arvine-icon-256.png" alt="arvine" width="160"></p> -->
 
-# zmux
+# arvine
 
 Terminal multiplexer for running Claude, Codex and agy side by side, with a hook-fed workspace barn, mailbox and live tool-use feed.
 
@@ -15,12 +15,12 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 ## What it does
 
 - **Workspaces and panes**: vertical workspaces in a sidebar, each with split panes. Split right adds a full-height column; split down stacks panes inside a column, at most 3 per column. Drag the dividers to resize (double-click a divider to reset it), zoom one pane to the full canvas, or hide everything else in zen mode.
-- **Git-aware**: one-click isolated git worktree workspaces, live branch and `+insertions / -deletions` counters in the sidebar, and a Git Diff drawer for staged and unstaged changes. Panes that report their directory (OSC 7, see `zmux shell-init`) keep the workspace and its git status in step with where the shell actually is.
-- **Agents that talk to each other**: an in-memory mailbox (`zmux mail`) and a per-workspace barn, the hook-fed log of tool use (inspect with `zmux barn ls`, prune with `barn rm` and `barn clear`). Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `zmux skill` prints agent-ready instructions for using both.
+- **Git-aware**: one-click isolated git worktree workspaces, live branch and `+insertions / -deletions` counters in the sidebar, and a Git Diff drawer for staged and unstaged changes. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the workspace and its git status in step with where the shell actually is.
+- **Agents that talk to each other**: an in-memory mailbox (`arvine mail`) and a per-workspace barn, the hook-fed log of tool use (inspect with `arvine barn ls`, prune with `barn rm` and `barn clear`). Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for using both.
 - **Tool-use feed**: an opt-in hook posts every tool call an agent makes to the barn, with credentials redacted (see below).
 - **Scriptable**: a loopback IPC server and the CLI below let any shell or agent create workspaces, split and close panes, rename workspaces, send and read mail, and read and prune the barn.
 - **Terminal comfort**: mouse selection with word and line clicks, wheel scrolling of pane history, a right-click menu, clickable links, bracketed paste, and broadcast input to every pane in a workspace.
-- **Look**: black and neutral grey, with an optional frosted-glass window (`Ctrl+Shift+T`, remembered in `$ZMUX_HOME/ui.json`), window controls in the title bar and hover tooltips.
+- **Look**: black and neutral grey, with an optional frosted-glass window (`Ctrl+Shift+T`, remembered in `$ARVINE_HOME/ui.json`), window controls in the title bar and hover tooltips.
 
 ### Mouse
 
@@ -76,59 +76,59 @@ Press `Ctrl+Space`, then one key. `Esc` or any other key cancels, and the leader
 Needs a recent stable Rust toolchain. There are no prebuilt releases yet.
 
 ```bash
-git clone https://github.com/sehdv/zmux.git && cd zmux
-cargo run -p zmux --release          # launch the GUI
-cargo install --path crates/zmux     # or install the `zmux` binary
+git clone https://github.com/sehdv/arvine.git && cd arvine
+cargo run -p arvine --release          # launch the GUI
+cargo install --path crates/arvine     # or install the `arvine` binary
 ```
 
-State lives under `$ZMUX_HOME` (default `~/.zmux`). Workspaces, mailbox, barn and feed are in memory and are gone when zmux exits and are never written to disk. Settings such as the glass toggle are saved in `ui.json`.
+State lives under `$ARVINE_HOME` (default `~/.arvine`). Workspaces, mailbox, barn and feed are in memory and are gone when arvine exits and are never written to disk. Settings such as the glass toggle are saved in `ui.json`.
 
 ## CLI Commands
 
 ```bash
-zmux                                                              # Launch native GPUI multiplexer
-zmux new [name] [--worktree <slug>] [--cwd <dir>]                 # Create a workspace (optionally in a git worktree)
-zmux split [--right|--down]                                       # Split the active pane
-zmux ls [--json]                                                  # List workspaces & panes
-zmux pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V] -- <program> [args]   # Split a pane and run a program in it
-zmux pane send [--workspace <ws>] [--enter] <pane> <text>        # Type text into a pane
-zmux pane wake [--workspace <ws>] 2 on                            # Opt pane 2 in to mail wake (also: off)
-zmux pane tail [--workspace <ws>] [--lines N] [--json] <pane>      # Last lines of a pane's output (redacted)
-zmux focus <ws> <pane>                                            # Focus a workspace and pane
-zmux close <ws> <pane>                                            # Close a pane
-zmux move <ws> <pane> --to <ws>                                   # Move a pane to another workspace (its program keeps running)
-zmux detach <ws> <pane> [--name <n>]                              # Move a pane into its own new workspace
-zmux rename <ws> <name>                                           # Rename a workspace (trimmed, at most 48 characters)
-zmux notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body>
-zmux mail send [--workspace <ws>] [--from <pane>] --to <pane> [--subject <t>] <body>   # --pane works like --from; --to also takes all
-zmux mail inbox [--workspace <ws>] [--pane <pane>] [--unread] [--json]
-zmux mail ack [--workspace <ws>] [--pane <pane>] ID
-zmux barn ls [--workspace <ws>] [--json]
-zmux barn rm [--workspace <ws>] <key>
-zmux barn clear [--workspace <ws>]
-zmux board set [--workspace <ws>] [--pane <pane>] [--pin] <key> <text> # Whiteboard: shared notes and discussion that agents write and read; not the tool-use log
-zmux board reply [--workspace <ws>] [--pane <pane>] <key> <text>   # Reply on a whiteboard note
-zmux board show [--workspace <ws>] [--json] <key>                  # Show a note and its replies
-zmux board ls [--workspace <ws>] [--json]                          # List notes
-zmux board rm [--workspace <ws>] <key>                             # Remove a note
-zmux board clear [--workspace <ws>]                                # Remove all notes
-zmux board digest [--workspace <ws>]                               # Print the whiteboard digest
-zmux hook --gate --check <command> [--wait N] [--json]          # Let a command allow or deny a tool call: it gets the hook JSON on stdin, exit 0 allows, any other exit denies with its output as the reason; a timeout or error allows
-zmux hook --mail                                                   # Agent hook: hand this pane's unread mail to the agent (prompt-submit, session-start and stop hooks)
-zmux hook --digest                                                 # Agent session-start hook: inject the whiteboard digest
-zmux mcp [--tools base|read|layout] [--max-panes N] [--max-depth N] # Run a stdio MCP server exposing mail, whiteboard and pane tools; --tools picks the tool tier; --allow lists a program an agent may launch (repeatable); --max-panes (default 8) and --max-depth (default 3) bound the panes an agent may spawn
-zmux mcp --tools launch --allow <cmd> # Launch tier (also --tools all): --allow is repeatable and lists each program an agent may start; the GUI asks you before the first launch of each
-zmux diff [path]                                                  # Inspect git diff without requiring GUI
-zmux hook [--json]                                                # Agent hook: post a tool use from stdin to the barn (always exits 0; --json prints {})
-zmux skill                                                        # Print agent-ready SKILL.md for mail & barn tools
-zmux shell-init zsh                                               # Print a prompt snippet that reports the directory (also: bash, fish, powershell)
+arvine                                                              # Launch native GPUI multiplexer
+arvine new [name] [--worktree <slug>] [--cwd <dir>]                 # Create a workspace (optionally in a git worktree)
+arvine split [--right|--down]                                       # Split the active pane
+arvine ls [--json]                                                  # List workspaces & panes
+arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V] -- <program> [args]   # Split a pane and run a program in it
+arvine pane send [--workspace <ws>] [--enter] <pane> <text>        # Type text into a pane
+arvine pane wake [--workspace <ws>] 2 on                            # Opt pane 2 in to mail wake (also: off)
+arvine pane tail [--workspace <ws>] [--lines N] [--json] <pane>      # Last lines of a pane's output (redacted)
+arvine focus <ws> <pane>                                            # Focus a workspace and pane
+arvine close <ws> <pane>                                            # Close a pane
+arvine move <ws> <pane> --to <ws>                                   # Move a pane to another workspace (its program keeps running)
+arvine detach <ws> <pane> [--name <n>]                              # Move a pane into its own new workspace
+arvine rename <ws> <name>                                           # Rename a workspace (trimmed, at most 48 characters)
+arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body>
+arvine mail send [--workspace <ws>] [--from <pane>] --to <pane> [--subject <t>] <body>   # --pane works like --from; --to also takes all
+arvine mail inbox [--workspace <ws>] [--pane <pane>] [--unread] [--json]
+arvine mail ack [--workspace <ws>] [--pane <pane>] ID
+arvine barn ls [--workspace <ws>] [--json]
+arvine barn rm [--workspace <ws>] <key>
+arvine barn clear [--workspace <ws>]
+arvine board set [--workspace <ws>] [--pane <pane>] [--pin] <key> <text> # Whiteboard: shared notes and discussion that agents write and read; not the tool-use log
+arvine board reply [--workspace <ws>] [--pane <pane>] <key> <text>   # Reply on a whiteboard note
+arvine board show [--workspace <ws>] [--json] <key>                  # Show a note and its replies
+arvine board ls [--workspace <ws>] [--json]                          # List notes
+arvine board rm [--workspace <ws>] <key>                             # Remove a note
+arvine board clear [--workspace <ws>]                                # Remove all notes
+arvine board digest [--workspace <ws>]                               # Print the whiteboard digest
+arvine hook --gate --check <command> [--wait N] [--json]          # Let a command allow or deny a tool call: it gets the hook JSON on stdin, exit 0 allows, any other exit denies with its output as the reason; a timeout or error allows
+arvine hook --mail                                                   # Agent hook: hand this pane's unread mail to the agent (prompt-submit, session-start and stop hooks)
+arvine hook --digest                                                 # Agent session-start hook: inject the whiteboard digest
+arvine mcp [--tools base|read|layout] [--max-panes N] [--max-depth N] # Run a stdio MCP server exposing mail, whiteboard and pane tools; --tools picks the tool tier; --allow lists a program an agent may launch (repeatable); --max-panes (default 8) and --max-depth (default 3) bound the panes an agent may spawn
+arvine mcp --tools launch --allow <cmd> # Launch tier (also --tools all): --allow is repeatable and lists each program an agent may start; the GUI asks you before the first launch of each
+arvine diff [path]                                                  # Inspect git diff without requiring GUI
+arvine hook [--json]                                                # Agent hook: post a tool use from stdin to the barn (always exits 0; --json prints {})
+arvine skill                                                        # Print agent-ready SKILL.md for mail & barn tools
+arvine shell-init zsh                                               # Print a prompt snippet that reports the directory (also: bash, fish, powershell)
 ```
 
-Two stores, both in memory only: the barn is the hook-fed log of tool use; the whiteboard (`zmux board`) holds notes and discussion that agents write on purpose, and its digest is injected at session start by the Claude Code and Codex templates.
+Two stores, both in memory only: the barn is the hook-fed log of tool use; the whiteboard (`arvine board`) holds notes and discussion that agents write on purpose, and its digest is injected at session start by the Claude Code and Codex templates.
 
 ### MCP server
 
-`zmux mcp` runs a stdio MCP server with eight tools: `mail_send`, `mail_inbox`, `mail_ack`, `board_set`, `board_reply`, `board_list`, `board_digest` and `pane_tail`. The sender and the inbox owner come from `ZMUX_WORKSPACE` and `ZMUX_PANE`. It opens no network port. At the default `base` tier it has no tool that types into or launches a pane; the `layout` tier adds `pane_split` and `pane_close`, which act only on the caller's own workspace and (for close) only on panes the caller spawned. The `launch` and `all` tiers add `pane_run` and `pane_send`, described below.
+`arvine mcp` runs a stdio MCP server with eight tools: `mail_send`, `mail_inbox`, `mail_ack`, `board_set`, `board_reply`, `board_list`, `board_digest` and `pane_tail`. The sender and the inbox owner come from `ARVINE_WORKSPACE` and `ARVINE_PANE`. It opens no network port. At the default `base` tier it has no tool that types into or launches a pane; the `layout` tier adds `pane_split` and `pane_close`, which act only on the caller's own workspace and (for close) only on panes the caller spawned. The `launch` and `all` tiers add `pane_run` and `pane_send`, described below.
 
 Tiers (`--tools`, fixed by the registration):
 
@@ -151,25 +151,25 @@ Tiers (`--tools`, fixed by the registration):
 Allowlist entries, one `--allow` each:
 
 ```
-zmux mcp --tools launch --allow 'claude --model haiku' --allow 'codex exec {prompt}'
+arvine mcp --tools launch --allow 'claude --model haiku' --allow 'codex exec {prompt}'
 ```
 
 Every `pane_run` is confirmed in the GUI: a modal shows the full command line and the requesting workspace and pane. Enter or A allows once, S allows that entry for the session, Esc or D denies. No answer within 60 seconds is a deny, and so is a GUI with no approver. `--max-panes` and `--max-depth` default to 8 and 3, with ceilings of 32 and 6.
 
 Warning: an allowlisted agent runs with your user rights. Allowlist only programs you trust. Sending is limited to descendants of the caller, and every run, send and close raises a pane notice.
 
-Identity still comes from `ZMUX_WORKSPACE` and `ZMUX_PANE`. The examples below use the base tier; the layout variant is an optional line after each.
+Identity still comes from `ARVINE_WORKSPACE` and `ARVINE_PANE`. The examples below use the base tier; the layout variant is an optional line after each.
 
 Claude Code:
 
 ```
-claude mcp add --transport stdio zmux -- zmux mcp
+claude mcp add --transport stdio arvine -- arvine mcp
 ```
 
 or in `.mcp.json`:
 
 ```json
-{"mcpServers":{"zmux":{"command":"zmux","args":["mcp"],"env":{"ZMUX_WORKSPACE":"${ZMUX_WORKSPACE}","ZMUX_PANE":"${ZMUX_PANE}","ZMUX_HOME":"${ZMUX_HOME:-}"}}}}
+{"mcpServers":{"arvine":{"command":"arvine","args":["mcp"],"env":{"ARVINE_WORKSPACE":"${ARVINE_WORKSPACE}","ARVINE_PANE":"${ARVINE_PANE}","ARVINE_HOME":"${ARVINE_HOME:-}"}}}}
 ```
 
 Optional layout tier for Claude Code `.mcp.json`: `"args":["mcp","--tools","layout"]`
@@ -177,43 +177,43 @@ Optional layout tier for Claude Code `.mcp.json`: `"args":["mcp","--tools","layo
 Codex, in `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.zmux]
-command = "zmux"
+[mcp_servers.arvine]
+command = "arvine"
 args = ["mcp"]
-env_vars = ["ZMUX_WORKSPACE","ZMUX_PANE","ZMUX_HOME"]
+env_vars = ["ARVINE_WORKSPACE","ARVINE_PANE","ARVINE_HOME"]
 ```
 
 Optional layout tier for Codex: `args = ["mcp","--tools","layout"]`
 
 The agent must receive those variables; neither agent documents default inheritance, and agy is not covered.
 
-Moving a pane keeps its running program and appends it as a column in the target workspace. A workspace's last pane cannot be moved. The moved pane's shell still has the old `ZMUX_WORKSPACE`, and zmux commands run from it still work.
+Moving a pane keeps its running program and appends it as a column in the target workspace. A workspace's last pane cannot be moved. The moved pane's shell still has the old `ARVINE_WORKSPACE`, and arvine commands run from it still work.
 
 ## Tool-use feed
 
-Install the opt-in Claude Code plugin in `plugins/zmux-feed` (for example `claude plugin install` from a marketplace that lists it, or `claude --plugin-dir plugins/zmux-feed`). It runs `zmux hook` before and after every tool call.
+Install the opt-in Claude Code plugin in `plugins/arvine-feed` (for example `claude plugin install` from a marketplace that lists it, or `claude --plugin-dir plugins/arvine-feed`). It runs `arvine hook` before and after every tool call.
 
-Each call is posted to the workspace barn as `feed/<pane>/<seq>` with the tool name, a one-line summary, the outcome and a timestamp, and shows in the barn drawer's Feed section, grouped by pane with a pane filter. Credentials in the summary (API keys, bearer tokens, cookies, `auth.json` contents, secret-named variables) are redacted before posting. Entries live only in memory and are gone when Zmux exits. The hook never blocks the agent: it always exits 0.
+Each call is posted to the workspace barn as `feed/<pane>/<seq>` with the tool name, a one-line summary, the outcome and a timestamp, and shows in the barn drawer's Feed section, grouped by pane with a pane filter. Credentials in the summary (API keys, bearer tokens, cookies, `auth.json` contents, secret-named variables) are redacted before posting. Entries live only in memory and are gone when Arvine exits. The hook never blocks the agent: it always exits 0.
 
 ### Codex and agy
 
-The same hook works for other agents through template files in `plugins/zmux-feed`.
+The same hook works for other agents through template files in `plugins/arvine-feed`.
 
 - Codex: copy `codex/hooks.json` to `$CODEX_HOME/hooks.json` (or `~/.codex/hooks.json`), merging it if one exists, then trust the hooks with `/hooks` inside Codex. The Codex PostToolUse payload is documented but has not been captured from a real session yet; only PreToolUse is verified.
 
-The zmux-feed plugin templates for Claude Code and Codex also register `zmux hook --mail` on UserPromptSubmit and Stop, so unread pane mail reaches the agent on its next prompt or when it tries to stop. agy is not wired, because its hook format is not verified.
+The arvine-feed plugin templates for Claude Code and Codex also register `arvine hook --mail` on UserPromptSubmit and Stop, so unread pane mail reaches the agent on its next prompt or when it tries to stop. agy is not wired, because its hook format is not verified.
 
-Mail wake is opt-in per pane (`zmux pane wake <pane> on`): once per unread batch it types a fixed one-line nudge plus Enter into that pane when the pane is idle. The nudge carries no mail content.
-- agy: put `agy/hooks.json` at `.agents/hooks.json`. It runs `zmux hook --json`, which prints `{}` on stdout because agy requires a JSON object from hook commands.
+Mail wake is opt-in per pane (`arvine pane wake <pane> on`): once per unread batch it types a fixed one-line nudge plus Enter into that pane when the pane is idle. The nudge carries no mail content.
+- agy: put `agy/hooks.json` at `.agents/hooks.json`. It runs `arvine hook --json`, which prints `{}` on stdout because agy requires a JSON object from hook commands.
 
-`zmux setup` will automate these steps later.
+`arvine setup` will automate these steps later.
 
 ## Gate
 
-`zmux hook --gate --check <command>` lets a command allow or deny a tool call. The command gets the hook JSON on stdin; exit 0 allows, any other exit denies with its output as the reason. A timeout (`--wait`) or an error allows. Example, as a Claude Code PreToolUse hook command:
+`arvine hook --gate --check <command>` lets a command allow or deny a tool call. The command gets the hook JSON on stdin; exit 0 allows, any other exit denies with its output as the reason. A timeout (`--wait`) or an error allows. Example, as a Claude Code PreToolUse hook command:
 
 ```bash
-zmux hook --gate --check "node ~/.zmux/check.mjs"
+arvine hook --gate --check "node ~/.arvine/check.mjs"
 ```
 
 The check can itself run an agent headless (`claude -p`, `codex exec`, `agy --print`) and turn its answer into the exit code.
@@ -222,7 +222,7 @@ A pane started without `--keep-open` is replaced by a plain shell when its progr
 
 ## Not built yet
 
-- **`zmux setup`**: automatic install of the Codex and agy hooks.
+- **`arvine setup`**: automatic install of the Codex and agy hooks.
 - **Releases**: prebuilt binaries and package-manager installs.
 
 Non-goals: an embedded browser, multiplayer or remote collaboration, and saving workspaces, mail or the barn to disk.

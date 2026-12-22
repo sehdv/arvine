@@ -1,5 +1,5 @@
 //! Class check for the rename finding: every way a name enters the mux is cleaned the same way.
-use zmux_mux::workspace::{WorkspaceManager, MAX_WORKSPACE_NAME_CHARS};
+use arvine_mux::workspace::{WorkspaceManager, MAX_WORKSPACE_NAME_CHARS};
 
 #[test]
 fn create_workspace_cleans_name_and_pane_title() {

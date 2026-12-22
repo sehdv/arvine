@@ -1,4 +1,4 @@
-# Types text into the zmux window of -TargetPid; refuses unless that window is in the foreground.
+# Types text into the arvine window of -TargetPid; refuses unless that window is in the foreground.
 param([Parameter(Mandatory)][int]$TargetPid, [Parameter(Mandatory)][string]$Keys)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"

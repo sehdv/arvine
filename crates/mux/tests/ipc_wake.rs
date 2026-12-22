@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::workspace::{PaneId, WorkspaceId, WorkspaceManager};
 use tempfile::{tempdir, TempDir};
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::workspace::{PaneId, WorkspaceId, WorkspaceManager};
 
 async fn rig() -> (
     TempDir,

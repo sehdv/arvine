@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::workspace::{AgentLimits, PaneState, SplitAxis, WorkspaceManager};
 use tempfile::tempdir;
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::workspace::{AgentLimits, PaneState, SplitAxis, WorkspaceManager};
 
 const H: SplitAxis = SplitAxis::Horizontal;
 

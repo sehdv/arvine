@@ -1,0 +1,27 @@
+[package]
+name = "arvine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arvine-feed = { path = "../feed" }
+arvine-mux = { path = "../mux" }
+arvine-pty = { path = "../pty" }
+gpui.workspace = true
+gpui_platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+png = "0.18"
+
+[build-dependencies]
+embed-resource = "3"
+
+[[bin]]
+name = "arvine"
+path = "src/main.rs"

@@ -1,6 +1,6 @@
 //! Class-level leak tests: token shapes, every copied field, escapes and multi-line values.
+use arvine_feed::{parse_hook, redact, to_value};
 use serde_json::{json, Value};
-use zmux_feed::{parse_hook, redact, to_value};
 
 const S: &str = "Zq81xY07wV93uT55rQ29pN41mL63kJ87";
 
@@ -103,7 +103,7 @@ fn positional_and_flag_secrets_are_redacted() {
 fn ordinary_commands_survive() {
     for keep in [
         "ls -la /tmp",
-        "cargo test -p zmux --test hook",
+        "cargo test -p arvine --test hook",
         "git commit -m fix",
         "npm run build",
         "docker run -p 8080:80 nginx",

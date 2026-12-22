@@ -445,7 +445,7 @@ fn validate_run(program: &str, args: &[String], env: &BTreeMap<String, String>) 
     None
 }
 
-/// A moved pane's shell still carries its old ZMUX_WORKSPACE; follow the pane to where it lives.
+/// A moved pane's shell still carries its old ARVINE_WORKSPACE; follow the pane to where it lives.
 fn resolve_ws(mgr: &WorkspaceManager, ws: u64, pane: u64) -> u64 {
     mgr.redirect_moved(ws, pane).unwrap_or(ws)
 }

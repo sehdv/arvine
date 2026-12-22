@@ -1,12 +1,12 @@
 [package]
-name = "zmux-pty"
+name = "arvine-pty"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-zmux-mux = { path = "../mux" }
+arvine-mux = { path = "../mux" }
 portable-pty.workspace = true
 vt100.workspace = true
 

@@ -1,8 +1,8 @@
 use std::time::Duration;
 
+use arvine_mux::wake::Wake;
+use arvine_mux::workspace::WorkspaceManager;
 use tokio::time::timeout;
-use zmux_mux::wake::Wake;
-use zmux_mux::workspace::WorkspaceManager;
 
 const SHORT: Duration = Duration::from_millis(150);
 const LONG: Duration = Duration::from_secs(5);

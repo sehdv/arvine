@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use zmux_mux::mailbox::MailRecipient;
-use zmux_mux::workspace::{SplitAxis, WorkspaceManager};
+use arvine_mux::mailbox::MailRecipient;
+use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 
 fn idle(_: u64) -> bool {
     true

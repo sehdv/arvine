@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::pane_io::{PaneIo, PaneTail};
+use arvine_mux::workspace::{LaunchSpec, PaneId, SplitAxis, WorkspaceId, WorkspaceManager};
 use tempfile::{tempdir, TempDir};
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::pane_io::{PaneIo, PaneTail};
-use zmux_mux::workspace::{LaunchSpec, PaneId, SplitAxis, WorkspaceId, WorkspaceManager};
 
 struct FakeIo {
     sent: Mutex<Vec<(PaneId, String, bool)>>,

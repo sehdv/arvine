@@ -1,6 +1,6 @@
 # Live verification
 
-Checks made by running the real GUI (a release or debug build of `zmux`) and observing it, as opposed to unit tests. Dates are when the check was made.
+Checks made by running the real GUI (a release or debug build of `arvine`) and observing it, as opposed to unit tests. Dates are when the check was made.
 
 ## Bracketed paste (2026-12-17, Windows 11, `main` at `bec3de6`)
 
@@ -19,14 +19,14 @@ Method: a small Node script put the pane in bracketed-paste mode (`ESC[?2004h`),
 
 ### Cause of the failure, and the fix (2026-12-19, `main` at `27f35b8`)
 
-Not a zmux bug on this machine. A throwaway build that appended every key event reaching `handle_key_down` to a file recorded `Ctrl+Shift+N`, `Ctrl+Shift+D`, `Ctrl+V` and `Shift+Insert`, and recorded **nothing** for `Ctrl+Shift+V` in five attempts with three injection methods (the repo's `ui-input.ps1`, `SendInput` scancodes, `keybd_event`). PowerToys Advanced Paste was running, and its settings bind `advanced-paste-ui-hotkey` to `Ctrl+Shift+V` (virtual key 86). A system-wide hotkey takes the key before the window sees it. Other paste routes work: the right-click menu, middle click, and `Ctrl+Space` then `v`. `Shift+Insert` arrived as `key="insert" shift=true` and was ignored until it was mapped to paste. Not tested: running with PowerToys Advanced Paste's hotkey disabled, so the attribution is from the settings file and the missing key event, not from a with-and-without run.
+Not a arvine bug on this machine. A throwaway build that appended every key event reaching `handle_key_down` to a file recorded `Ctrl+Shift+N`, `Ctrl+Shift+D`, `Ctrl+V` and `Shift+Insert`, and recorded **nothing** for `Ctrl+Shift+V` in five attempts with three injection methods (the repo's `ui-input.ps1`, `SendInput` scancodes, `keybd_event`). PowerToys Advanced Paste was running, and its settings bind `advanced-paste-ui-hotkey` to `Ctrl+Shift+V` (virtual key 86). A system-wide hotkey takes the key before the window sees it. Other paste routes work: the right-click menu, middle click, and `Ctrl+Space` then `v`. `Shift+Insert` arrived as `key="insert" shift=true` and was ignored until it was mapped to paste. Not tested: running with PowerToys Advanced Paste's hotkey disabled, so the attribution is from the settings file and the missing key event, not from a with-and-without run.
 
-Fix: paste is now `Ctrl+Shift+Y` (a free letter, so no other tool owns it), and `Shift+Insert` also pastes. `Ctrl+Shift+V` is no longer mapped by zmux. Live check of the new chord in the running GUI: not yet done.
+Fix: paste is now `Ctrl+Shift+Y` (a free letter, so no other tool owns it), and `Shift+Insert` also pastes. `Ctrl+Shift+V` is no longer mapped by arvine. Live check of the new chord in the running GUI: not yet done.
 
 
 ## App icon legibility (2026-12-18)
 
-`crates/zmux/assets/zmux.ico` holds six PNG-compressed images (16, 24, 32, 48, 64 and 256 px). The header was parsed directly: the entries are contiguous and the last one ends at the file length (7272 bytes). The strip below draws each image on a dark and a light background.
+`crates/arvine/assets/arvine.ico` holds six PNG-compressed images (16, 24, 32, 48, 64 and 256 px). The header was parsed directly: the entries are contiguous and the last one ends at the file length (7272 bytes). The strip below draws each image on a dark and a light background.
 
 ![The six icon sizes on dark and light backgrounds](assets/icon-sizes.png)
 

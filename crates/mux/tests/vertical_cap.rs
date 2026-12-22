@@ -1,4 +1,4 @@
-use zmux_mux::workspace::{
+use arvine_mux::workspace::{
     SplitAxis::{Horizontal, Vertical},
     SplitNode, WorkspaceManager,
 };

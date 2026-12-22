@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use tempfile::tempdir;
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::whiteboard::{
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::whiteboard::{
     DIGEST_BUDGET_BYTES, MAX_NOTES, MAX_NOTE_KEY_BYTES, MAX_NOTE_TEXT_BYTES, MAX_REPLIES,
     MAX_REPLY_BYTES,
 };
-use zmux_mux::workspace::{SplitAxis, WorkspaceManager};
+use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
+use tempfile::tempdir;
 
 const HEADER: &str = "Whiteboard (shared notes and discussion for this workspace):";
 

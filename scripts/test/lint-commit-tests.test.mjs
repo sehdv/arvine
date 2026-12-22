@@ -36,7 +36,7 @@ test('per-commit test gate allows pure docs or ci commits with no src changes', 
   const docsOnly = checkCommitDiffHasTests({
     subject: 'docs: update readme',
     files: ['README.md'],
-    addedLines: ['# zmux'],
+    addedLines: ['# arvine'],
     removedLines: [],
   });
   assert.equal(docsOnly.ok, true);

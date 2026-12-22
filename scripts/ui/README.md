@@ -1,6 +1,6 @@
-# scripts/ui: UI test kit for zmux
+# scripts/ui: UI test kit for arvine
 
-Windows only (PowerShell 5.1, System.Windows.Forms, user32). Lets a subagent launch zmux, send real
+Windows only (PowerShell 5.1, System.Windows.Forms, user32). Lets a subagent launch arvine, send real
 mouse and keyboard input, capture the window to a PNG, and assert on pixels. Nothing here runs on
 macOS or Linux.
 
@@ -8,12 +8,12 @@ macOS or Linux.
 
 | Script | Usage | Output / exit |
 |---|---|---|
-| `ui-launch.ps1` | `-Exe <zmux.exe> [-ZmuxHome <dir>] [-Cwd <dir>] [-WaitSeconds 15]` | prints only the pid; exit 2 if no window in time |
+| `ui-launch.ps1` | `-Exe <arvine.exe> [-ArvineHome <dir>] [-Cwd <dir>] [-WaitSeconds 15]` | prints only the pid; exit 2 if no window in time |
 | `ui-input.ps1` | `-TargetPid <pid> -Actions "<a>;<b>;..."` | exit 3 and `ABORT: foreground pid X is not Y` if the guard fails |
 | `ui-shot.ps1` | `-TargetPid <pid> -Out <png>` | prints the PNG path; creates the folder; does not change focus |
 | `ui-pixel.ps1` | `-Image <png> -Points "x,y;x,y"` | `x,y=rrggbb` per point, lowercase hex; exit 2 if image missing or point outside |
 | `ui-focus.ps1` | `-Image <png> -Xs 500,1100 [-YMin 28] [-YMax 52] [-Y N] [-FocusColor 5c5c5c] [-IdleColor 2a2a2a]` | `x=focused`, `x=idle` or `x=unknown(rrggbb)` (pixel at the first scanned row); exit 2 if image missing or an x is outside the image |
-| `ui-kill.ps1` | `-TargetPid <pid>` | `killed <pid>` or `not running`; exit 5 if the process is not named zmux |
+| `ui-kill.ps1` | `-TargetPid <pid>` | `killed <pid>` or `not running`; exit 5 if the process is not named arvine |
 
 ui-focus defaults are theme.rs `BORDER_FOCUS_HEX` 0x5c5c5c and `BORDER_HEX` 0x2a2a2a, read at the top
 border of the panes, scanning rows YMin..YMax (default 28..52); `-Y N` scans only that row.
@@ -50,21 +50,21 @@ order) and `<evidence>/results.md` with one row per step: step, action, expected
 - Foreground guard: ui-input brings the target window forward and checks the foreground pid equals
   `-TargetPid` (3 tries, 1 s apart), and re-checks before every key, type, down and up. On
   `ABORT` (exit 3) stop, report it, and never send input anywhere else.
-- Kill only the pid you launched. ui-kill refuses any process not named zmux. Never touch other zmux
+- Kill only the pid you launched. ui-kill refuses any process not named arvine. Never touch other arvine
   processes.
-- Use a throwaway `-ZmuxHome` (the default is a new temp folder), never the real one.
+- Use a throwaway `-ArvineHome` (the default is a new temp folder), never the real one.
 
 ## Worked example
 
-Release zmux, split, hover the first pane, check which pane is focused.
+Release arvine, split, hover the first pane, check which pane is focused.
 
 ```powershell
 $ev = "evidence"
-$zmuxPid = & .\scripts\ui\ui-launch.ps1 -Exe .\target\release\zmux.exe
-& .\scripts\ui\ui-input.ps1 -TargetPid $zmuxPid -Actions "key ctrl+shift+d;move 500 400;wait 500"
-& .\scripts\ui\ui-shot.ps1 -TargetPid $zmuxPid -Out "$ev\01-split-hover.png"
+$arvinePid = & .\scripts\ui\ui-launch.ps1 -Exe .\target\release\arvine.exe
+& .\scripts\ui\ui-input.ps1 -TargetPid $arvinePid -Actions "key ctrl+shift+d;move 500 400;wait 500"
+& .\scripts\ui\ui-shot.ps1 -TargetPid $arvinePid -Out "$ev\01-split-hover.png"
 & .\scripts\ui\ui-focus.ps1 -Image "$ev\01-split-hover.png" -Xs 500,1100   # expect: 500=focused 1100=idle
-& .\scripts\ui\ui-kill.ps1 -TargetPid $zmuxPid
+& .\scripts\ui\ui-kill.ps1 -TargetPid $arvinePid
 ```
 
 Record the expected and actual line in `$ev\results.md`.

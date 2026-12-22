@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arvine_mux::osc::{OscEvent, OscParser};
+use arvine_mux::wake::Wake;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use zmux_mux::osc::{OscEvent, OscParser};
-use zmux_mux::wake::Wake;
 
 pub const DEFAULT_SCROLLBACK_LINES: usize = 4000;
 

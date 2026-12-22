@@ -146,6 +146,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "arvine"
+version = "0.1.0"
+dependencies = [
+ "arvine-feed",
+ "arvine-mux",
+ "arvine-pty",
+ "embed-resource",
+ "gpui",
+ "gpui_platform",
+ "png",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "arvine-feed"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "arvine-mux"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "arvine-pty"
+version = "0.1.0"
+dependencies = [
+ "arvine-mux",
+ "portable-pty",
+ "tempfile",
+ "tokio",
+ "vt100",
+]
+
+[[package]]
 name = "as-slice"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5713,53 +5760,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zmux"
-version = "0.1.0"
-dependencies = [
- "embed-resource",
- "gpui",
- "gpui_platform",
- "png",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "zmux-feed",
- "zmux-mux",
- "zmux-pty",
-]
-
-[[package]]
-name = "zmux-feed"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "zmux-mux"
-version = "0.1.0"
-dependencies = [
- "getrandom 0.2.17",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "zmux-pty"
-version = "0.1.0"
-dependencies = [
- "portable-pty",
- "tempfile",
- "tokio",
- "vt100",
- "zmux-mux",
-]
 
 [[package]]
 name = "zocket"

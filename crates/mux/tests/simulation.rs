@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use zmux_mux::mailbox::{MailRecipient, MAX_BODY_BYTES, MAX_MESSAGES_PER_WORKSPACE};
-use zmux_mux::osc::{OscEvent, OscParser};
-use zmux_mux::workspace::{PaneId, SplitAxis, SplitNode, WorkspaceId, WorkspaceManager};
+use arvine_mux::mailbox::{MailRecipient, MAX_BODY_BYTES, MAX_MESSAGES_PER_WORKSPACE};
+use arvine_mux::osc::{OscEvent, OscParser};
+use arvine_mux::workspace::{PaneId, SplitAxis, SplitNode, WorkspaceId, WorkspaceManager};
 
 /// Deterministic SplitMix64 PRNG for reproducible tear-style simulations.
 #[derive(Debug, Clone)]
@@ -61,7 +61,7 @@ macro_rules! assert_named {
     ($cond:expr, $name:literal, $seed:expr, $step:expr, $trace:expr, $($arg:tt)+) => {
         if !$cond {
             panic!(
-                "FAIL assert:{} at seed={} step={}\n  detail: {}\n  trace: {:?}\n  replay: TEAR_SEED={} cargo test -p zmux-mux --test simulation -- --nocapture",
+                "FAIL assert:{} at seed={} step={}\n  detail: {}\n  trace: {:?}\n  replay: TEAR_SEED={} cargo test -p arvine-mux --test simulation -- --nocapture",
                 $name,
                 $seed,
                 $step,

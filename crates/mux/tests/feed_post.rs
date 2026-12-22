@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use arvine_mux::barn::{MAX_BARN_ENTRIES, MAX_BARN_VALUE_BYTES};
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 use tempfile::tempdir;
-use zmux_mux::barn::{MAX_BARN_ENTRIES, MAX_BARN_VALUE_BYTES};
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::workspace::{SplitAxis, WorkspaceManager};
 
 fn setup() -> (WorkspaceManager, u64, u64, u64) {
     let mut mgr = WorkspaceManager::new();
