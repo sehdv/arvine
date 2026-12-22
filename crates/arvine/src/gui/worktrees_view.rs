@@ -904,14 +904,18 @@ mod tests {
 
     #[test]
     fn a_refused_name_is_kept_and_not_closed_by_the_first_creation() {
-        let mut first = WorktreeInput::default();
-        first.buf = "a".to_string();
+        let mut first = WorktreeInput {
+            buf: "a".to_string(),
+            ..Default::default()
+        };
         assert_eq!(first.submit("a", false), CREATING);
         assert_eq!(first.submit("a", true), CREATING);
         assert!(first.finished_by("a"));
 
-        let mut reopened = WorktreeInput::default();
-        reopened.buf = "b".to_string();
+        let mut reopened = WorktreeInput {
+            buf: "b".to_string(),
+            ..Default::default()
+        };
         assert_eq!(reopened.submit("b", true), BUSY);
         assert_eq!(reopened.buf, "b");
         assert!(!reopened.finished_by("a"));
@@ -920,6 +924,17 @@ mod tests {
         reopened.buf = "a".to_string();
         assert_eq!(reopened.submit("a", true), BUSY);
         assert!(!reopened.finished_by("a"));
+    }
+
+    #[test]
+    fn a_prompt_that_never_submitted_is_not_closed_by_a_creation() {
+        let untouched = WorktreeInput::default();
+        let typed = WorktreeInput {
+            buf: "a".to_string(),
+            ..Default::default()
+        };
+        assert!(!untouched.finished_by(""));
+        assert!(!typed.finished_by("a"));
     }
 
     #[test]
