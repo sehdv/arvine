@@ -641,3 +641,81 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod cell_filling_glyphs {
+    use super::*;
+    use crate::theme::{Appearance, UiPrefs};
+
+    fn light() -> Theme {
+        Theme::from_prefs(UiPrefs {
+            appearance: Appearance::Light,
+            ..UiPrefs::default()
+        })
+    }
+
+    /// Each non-blank character of one printed row with the colors the pane draws it in.
+    fn drawn_cells(ansi: &str) -> Vec<(char, Rgba, Option<Rgba>)> {
+        let snap = ScreenSnapshot {
+            cols: 40,
+            rows: 1,
+            lines: vec![String::new()],
+            styled_lines: arvine_pty::render_ansi_spans(ansi.as_bytes(), 40, 1),
+            wrapped: vec![false],
+            cursor_row: 0,
+            cursor_col: 0,
+            scrollback_offset: 0,
+            alive: true,
+        };
+        let rows = screen_rows(&snap, &light(), |_, _| None);
+        rows[0]
+            .iter()
+            .flat_map(|s| s.text.chars().map(move |c| (c, s.fg, s.bg)))
+            .filter(|(c, ..)| *c != ' ')
+            .collect()
+    }
+
+    /// Images in a terminal are half blocks: the text color is the upper pixel, not text.
+    #[test]
+    fn light_mode_keeps_half_block_pixels() {
+        let cells = drawn_cells("\x1b[38;2;90;160;220;48;2;80;150;210m\u{2580}\x1b[0m");
+        let want = ('\u{2580}', rgba(0x5aa0dcff), Some(rgba(0x5096d2ff)));
+        assert_eq!(cells, [want]);
+    }
+
+    /// Glyphs that fill their cell with color (block elements, solid powerline separators) keep
+    /// the program's color in every encoding, also beside letters, which must stay readable.
+    #[test]
+    fn light_mode_keeps_every_cell_filling_glyph_color() {
+        let looks = [
+            ("38;2;250;220;120", rgba(0xfadc78ff)),
+            ("38;2;90;160;220;48;2;80;150;210", rgba(0x5aa0dcff)),
+            ("38;5;236;48;5;238", rgba(0x303030ff)),
+            ("38;5;153", rgba(0xafd7ffff)),
+            ("31;42", light().ansi(1)),
+            ("7;38;2;80;150;210;48;2;90;160;220", rgba(0x5aa0dcff)),
+        ];
+        let mut bad = Vec::new();
+        for glyph in ('\u{2580}'..='\u{259f}').chain(['\u{e0b0}', '\u{e0b2}']) {
+            for (sgr, want) in looks {
+                for text in [format!("{glyph}"), format!("a{glyph}b")] {
+                    let cells = drawn_cells(&format!("\x1b[{sgr}m{text}\x1b[0m"));
+                    assert_eq!(cells.len(), text.chars().count());
+                    for (ch, fg, _) in cells {
+                        if ch == glyph && fg != want {
+                            bad.push(format!("{text} {sgr}: {fg:?}"));
+                        } else if ch != glyph && fg == want {
+                            bad.push(format!("{ch} in {text} {sgr}: unreadable"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} wrong cells, first: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(4)]
+        );
+    }
+}
