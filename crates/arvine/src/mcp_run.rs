@@ -138,58 +138,32 @@ fn show(res: std::io::Result<exec::Output>) -> Done {
     }
 }
 
-/// Start and end of `s`, together at most `max` bytes, cut at line breaks. The end is dropped
-/// rather than started mid-line, where a secret would have lost the name that marks it.
-fn ends(s: &str, max: usize) -> (&str, &str) {
-    let head = cap_bytes(s, max / 2);
-    let head = head.rfind('\n').map_or(head, |i| &head[..i]);
+/// Start and end of already redacted `s`, about `max` bytes; redacted text is safe to cut anywhere.
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
     let mut from = s.len() - max / 2;
     while !s.is_char_boundary(from) {
         from += 1;
     }
-    let from = s[from..].find('\n').map_or(s.len(), |i| from + i + 1);
-    // nor inside a key block whose opening line is gone
-    let open = s[..from]
-        .rfind("-----BEGIN ")
-        .is_some_and(|i| !s[i..from].contains("-----END "));
-    (head, if open { "" } else { &s[from..] })
-}
-
-/// Redacted `s` in at most about `max` bytes. Only what can be shown is redacted: the cost of
-/// redaction grows with the square of its input.
-fn clip(s: &str, max: usize) -> String {
-    const CUT: &str = "\n[truncated]\n";
-    let out = if s.len() <= max {
-        arvine_feed::redact(s)
-    } else {
-        let lower = s.to_lowercase();
-        // redact() blanks the whole text for these names, wherever they are
-        if lower.contains("auth.json") || lower.contains(".credentials.json") {
-            return arvine_feed::redact("auth.json");
-        }
-        let (head, tail) = ends(s, max);
-        let (head, tail) = (arvine_feed::redact(head), arvine_feed::redact(tail));
-        format!("{head}{CUT}{tail}")
-    };
-    // redaction can lengthen text
-    if out.len() <= max + CUT.len() {
-        return out;
-    }
-    let (head, tail) = ends(&out, max);
-    format!("{head}{CUT}{tail}")
+    format!("{}\n[truncated]\n{}", cap_bytes(s, max / 2), &s[from..])
 }
 
 /// Fits one result into `share` bytes of output; the status lines are never cut.
 fn render(d: &Done, share: usize) -> String {
-    let err_max = (share / 2).max(share.saturating_sub(d.stdout.len()));
-    let out_max = share - d.stderr.len().min(err_max);
-    let mut s = clip(&d.stdout, out_max);
+    // the whole capture is redacted before any cut, or a secret could lose the name that marks it
+    let stdout = arvine_feed::redact(&d.stdout);
+    let stderr = arvine_feed::redact(&d.stderr);
+    let err_max = (share / 2).max(share.saturating_sub(stdout.len()));
+    let out_max = share - stderr.len().min(err_max);
+    let mut s = clip(&stdout, out_max);
     if d.lost.0 {
         s.push_str("\n[truncated]");
     }
-    if !d.stderr.is_empty() {
+    if !stderr.is_empty() {
         s.push_str("\n[stderr]\n");
-        s.push_str(&clip(&d.stderr, err_max));
+        s.push_str(&clip(&stderr, err_max));
         if d.lost.1 {
             s.push_str("\n[truncated]");
         }
@@ -249,7 +223,7 @@ pub(crate) async fn call(name: &str, a: &Map<String, Value>) -> Result<Value, St
             .map(|(i, (done, c))| {
                 let out = render(done, share);
                 if batch {
-                    let program = arvine_feed::redact(cap_bytes(&c.program, 200));
+                    let program = arvine_feed::redact(&c.program);
                     format!("## {} {}\n{out}", i + 1, cap_bytes(&program, 30))
                 } else {
                     out
@@ -269,16 +243,25 @@ pub(crate) async fn call(name: &str, a: &Map<String, Value>) -> Result<Value, St
 mod tests {
     use super::*;
 
+    fn shown(stdout: &str) -> String {
+        let done = Done {
+            stdout: stdout.to_string(),
+            ..Done::default()
+        };
+        render(&done, 200)
+    }
+
     #[test]
-    fn a_cut_never_starts_inside_a_secret() {
+    fn a_cut_never_shows_part_of_a_secret() {
         let pad = "line\n".repeat(100);
         let line = format!("{pad}password={}\n", "q".repeat(300));
-        assert!(!clip(&line, 200).contains("qqqq"));
+        assert!(!shown(&line).contains("qqqq"));
         let key = format!(
             "{pad}-----BEGIN KEY-----\n{}-----END KEY-----\n",
             "qqqq\n".repeat(90)
         );
-        assert!(!clip(&key, 200).contains("qqqq"));
-        assert!(clip(&format!("{pad}last\n"), 200).ends_with("last\n"));
+        assert!(!shown(&key).contains("qqqq"));
+        let cut = shown(&format!("{pad}last\n"));
+        assert!(cut.contains("[truncated]") && cut.ends_with("last\n"));
     }
 }

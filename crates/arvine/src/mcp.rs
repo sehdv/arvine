@@ -2,12 +2,16 @@
 //! Identity comes from ARVINE_WORKSPACE/ARVINE_PANE (the existing CLI resolution); stdout carries
 //! only JSON-RPC lines.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use arvine_mux::ipc::{AgentRun, AgentSend, IpcClient, IpcCommand, IpcResponse};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Semaphore};
 
 use crate::cli::{resolve_ws, run_ipc_command, Command};
 use crate::mcp_run::{self, RUN_TOOLS};
@@ -858,9 +862,24 @@ async fn read_line<R: AsyncBufRead + Unpin>(
     })
 }
 
+/// run and run_batch calls executing at once; later ones queue while other requests are served.
+const MAX_RUNNING: usize = 4;
+
 pub async fn serve(home: &Path, opts: McpOptions) -> Result<(), String> {
     let mut input = tokio::io::BufReader::new(tokio::io::stdin());
-    let mut out = tokio::io::stdout();
+    // one writer, so concurrent replies never interleave
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        let mut out = tokio::io::stdout();
+        while let Some(r) = rx.recv().await {
+            out.write_all(format!("{r}\n").as_bytes()).await?;
+            out.flush().await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let slots = Arc::new(Semaphore::new(MAX_RUNNING));
+    // cancel flags of the run calls in flight, by request id
+    let mut running: HashMap<String, Arc<AtomicBool>> = HashMap::new();
     while let Some(line) = read_line(&mut input, MAX_LINE)
         .await
         .map_err(|e| format!("stdin: {e}"))?
@@ -869,18 +888,54 @@ pub async fn serve(home: &Path, opts: McpOptions) -> Result<(), String> {
             None => Some(rpc_err(&Value::Null, -32700, "request line too long")),
             Some(bytes) => match String::from_utf8(bytes) {
                 Ok(s) if s.trim().is_empty() => None,
-                Ok(s) => handle_line_with(home, s.trim_end_matches('\r'), &opts).await,
+                Ok(s) => {
+                    let msg: Value = serde_json::from_str(&s).unwrap_or_default();
+                    let is_run = msg["method"] == "tools/call"
+                        && msg["params"]["name"]
+                            .as_str()
+                            .is_some_and(|n| RUN_TOOLS.contains(&n));
+                    if msg["method"] == "notifications/cancelled" {
+                        // shortcut: the runner cannot kill a started command, so only its reply is
+                        // dropped (a queued one never starts); add a kill handle to the runner
+                        if let Some(c) = running.get(&msg["params"]["requestId"].to_string()) {
+                            c.store(true, Ordering::Relaxed);
+                        }
+                        None
+                    } else if is_run && !msg["id"].is_null() {
+                        let cancelled = Arc::new(AtomicBool::new(false));
+                        running.retain(|_, c| Arc::strong_count(c) > 1);
+                        running.insert(msg["id"].to_string(), cancelled.clone());
+                        let (tx, slots) = (tx.clone(), slots.clone());
+                        let (home, opts) = (home.to_path_buf(), opts.clone());
+                        tokio::spawn(async move {
+                            let _slot = slots.acquire_owned().await;
+                            if cancelled.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let r = handle_line_with(&home, &s, &opts).await;
+                            if let Some(r) = r.filter(|_| !cancelled.load(Ordering::Relaxed)) {
+                                // fails only once stdout is gone
+                                let _ = tx.send(r);
+                            }
+                        });
+                        None
+                    } else {
+                        handle_line_with(home, s.trim_end_matches('\r'), &opts).await
+                    }
+                }
                 Err(_) => Some(rpc_err(&Value::Null, -32700, "parse error")),
             },
         };
-        if let Some(r) = resp {
-            out.write_all(format!("{r}\n").as_bytes())
-                .await
-                .map_err(|e| format!("stdout: {e}"))?;
-            out.flush().await.map_err(|e| format!("stdout: {e}"))?;
+        if resp.is_some_and(|r| tx.send(r).is_err()) {
+            break;
         }
     }
-    Ok(())
+    // the writer ends once the calls still running have replied; their timeouts bound the wait
+    drop(tx);
+    writer
+        .await
+        .map_err(|e| format!("stdout: {e}"))?
+        .map_err(|e| format!("stdout: {e}"))
 }
 
 #[cfg(test)]

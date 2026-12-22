@@ -44,6 +44,7 @@ pub struct Captured {
 /// Runs one job to completion or timeout. `Err` means it could not be started or waited on.
 ///
 /// A relative program path is resolved against the job's `cwd`, a bare name on `PATH`.
+/// On Windows either may leave out the extension.
 pub fn run(job: &Job) -> io::Result<Output> {
     let mut command = hidden(Command::new(program(job)?));
     // Its own group, so a timeout can kill everything it started.
@@ -88,38 +89,48 @@ fn program(job: &Job) -> io::Result<PathBuf> {
             return Ok(found);
         }
         Ok(program.to_path_buf())
-    } else if program.is_absolute() {
-        Ok(program.to_path_buf())
     } else {
-        std::path::absolute(job.cwd.join(program))
+        let path = if program.is_absolute() {
+            program.to_path_buf()
+        } else {
+            std::path::absolute(job.cwd.join(program))?
+        };
+        #[cfg(windows)]
+        if let Some(found) = runnable(&path) {
+            return Ok(found);
+        }
+        Ok(path)
     }
 }
 
-/// The first match on `PATH`, trying the `PATHEXT` extensions; std alone only tries `.exe`.
+/// The first match on `PATH`; std alone only tries `.exe`.
 #[cfg(windows)]
 fn on_path(name: &Path) -> Option<PathBuf> {
-    // Only what CreateProcess can start; PATHEXT also lists scripts it cannot.
-    const RUNNABLE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
-    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| RUNNABLE.join(";"));
-    let extensions: Vec<_> = pathext
-        .split(';')
-        .map(str::to_ascii_lowercase)
-        .filter(|e| RUNNABLE.contains(&e.as_str()))
-        .collect();
     let path = std::env::var_os("PATH")?;
     // Relative entries would search the server's own directory.
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
-        .find_map(|dir| {
-            let plain = dir.join(name);
-            if name.extension().is_some() && plain.is_file() {
-                return Some(plain);
-            }
-            extensions.iter().find_map(|extension| {
-                let mut file = plain.clone().into_os_string();
-                file.push(extension);
-                Some(PathBuf::from(file)).filter(|f| f.is_file())
-            })
+        .find_map(|dir| runnable(&dir.join(name)))
+}
+
+/// `plain` if it names an extension and exists, else the first `PATHEXT` extension beside it.
+/// An extensionless file is never picked: it is typically a shell script next to a `.cmd`.
+#[cfg(windows)]
+fn runnable(plain: &Path) -> Option<PathBuf> {
+    // Only what CreateProcess can start; PATHEXT also lists scripts it cannot.
+    const RUNNABLE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+    if plain.extension().is_some() && plain.is_file() {
+        return Some(plain.to_path_buf());
+    }
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| RUNNABLE.join(";"));
+    pathext
+        .split(';')
+        .map(str::to_ascii_lowercase)
+        .filter(|e| RUNNABLE.contains(&e.as_str()))
+        .find_map(|extension| {
+            let mut file = plain.as_os_str().to_owned();
+            file.push(extension);
+            Some(PathBuf::from(file)).filter(|f| f.is_file())
         })
 }
 

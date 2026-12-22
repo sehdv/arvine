@@ -1,6 +1,7 @@
 //! In-process versions of the common read-only commands, reading through [`RamCache`].
 
 use std::fs;
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +12,12 @@ use crate::cache::RamCache;
 
 const MAX_OUTPUT: usize = 100_000;
 const MAX_LINES: usize = 2000;
+/// Larger files are not loaded whole: `rg` streams them, the other commands refuse them.
 const MAX_FILE: u64 = 16 * 1024 * 1024;
+/// `rg` searches longer lines in pieces of this many bytes.
+const MAX_LINE: usize = 1 << 20;
+/// Most unsearched paths named in the `rg` notice.
+const MAX_NAMED: usize = 5;
 /// Bound on the line-diff table, in cells.
 const MAX_DIFF_CELLS: usize = 4_000_000;
 const CONTEXT: usize = 3;
@@ -111,15 +117,28 @@ impl Ctx<'_> {
     }
 
     /// Regular files only, so a device or pipe cannot hang the runner.
-    fn read_path(&self, path: &Path) -> Result<Arc<[u8]>, String> {
+    fn size(path: &Path) -> Result<u64, String> {
         let meta = fs::metadata(path).map_err(|e| e.to_string())?;
         if !meta.is_file() {
             return Err("not a regular file".into());
         }
-        if meta.len() > MAX_FILE {
+        Ok(meta.len())
+    }
+
+    fn read_path(&self, path: &Path) -> Result<Arc<[u8]>, String> {
+        if Self::size(path)? > MAX_FILE {
             return Err("file too large".into());
         }
         self.cache.read(path).map_err(|e| e.to_string())
+    }
+
+    /// A reader over a file of any size, cached when small enough.
+    fn open(&self, path: &Path) -> Result<Box<dyn BufRead>, String> {
+        if Self::size(path)? > MAX_FILE {
+            let file = fs::File::open(path).map_err(|e| e.to_string())?;
+            return Ok(Box::new(BufReader::new(file)));
+        }
+        Ok(Box::new(Cursor::new(self.read_path(path)?)))
     }
 
     fn text(&self, file: &str) -> Result<String, String> {
@@ -127,8 +146,11 @@ impl Ctx<'_> {
     }
 
     /// Entries under `root` (itself included) in name order, symlinks not followed,
-    /// each with the path to print for it.
-    fn walk(&self, root: &str) -> Result<impl Iterator<Item = (DirEntry, String)>, String> {
+    /// each with the path to print for it; `Err` is a path that could not be listed.
+    fn walk(
+        &self,
+        root: &str,
+    ) -> Result<impl Iterator<Item = Result<(DirEntry, String), String>>, String> {
         let base: PathBuf = self.cwd.join(root);
         fs::metadata(&base).map_err(|e| format!("{root}: {e}"))?;
         let prefix = match root.trim_end_matches(['/', '\\']) {
@@ -144,9 +166,12 @@ impl Ctx<'_> {
                 e.depth() == 0
                     || !e.file_type().is_dir()
                     || !SKIPPED_DIRS.iter().any(|d| e.file_name() == *d)
-            })
-            .filter_map(Result::ok);
+            });
         Ok(entries.map(move |entry| {
+            let entry = entry.map_err(|e| {
+                let path = e.path().unwrap_or(&base);
+                path.display().to_string()
+            })?;
             let relative = entry.path().strip_prefix(&base).unwrap_or(entry.path());
             let relative = relative.to_string_lossy().replace('\\', "/");
             let shown = match (prefix.is_empty(), relative.is_empty()) {
@@ -155,7 +180,7 @@ impl Ctx<'_> {
                 (false, false) if prefix.ends_with('/') => format!("{prefix}{relative}"),
                 (false, false) => format!("{prefix}/{relative}"),
             };
-            (entry, shown)
+            Ok((entry, shown))
         }))
     }
 }
@@ -174,8 +199,16 @@ fn rg(ctx: &Ctx, flags: &str, rest: &[&str], out: &mut Out) -> Result<(), String
     };
     let pattern = regex(pattern, flags.contains('i'))?;
     let roots = if roots.is_empty() { &["."] } else { roots };
-    for root in roots {
-        for (entry, shown) in ctx.walk(root)? {
+    let mut skipped = Vec::new();
+    'search: for root in roots {
+        for item in ctx.walk(root)? {
+            let (entry, shown) = match item {
+                Ok(found) => found,
+                Err(path) => {
+                    skipped.push(format!("{path} (unreadable)"));
+                    continue;
+                }
+            };
             if entry.file_type().is_dir() {
                 continue;
             }
@@ -183,32 +216,106 @@ fn rg(ctx: &Ctx, flags: &str, rest: &[&str], out: &mut Out) -> Result<(), String
             if entry.depth() > 0 && !entry.file_type().is_file() {
                 continue;
             }
-            let data = match ctx.read_path(entry.path()) {
-                Ok(data) => data,
+            let mut reader = match ctx.open(entry.path()) {
+                Ok(reader) => reader,
                 Err(e) if entry.depth() == 0 => return Err(format!("{root}: {e}")),
-                Err(_) => continue,
-            };
-            if data.contains(&0) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&data);
-            for (number, line) in text.lines().enumerate() {
-                if !pattern.is_match(line) {
+                Err(_) => {
+                    skipped.push(format!("{shown} (unreadable)"));
                     continue;
                 }
-                if flags.contains('l') {
-                    if !out.push(&shown) {
-                        return Ok(());
-                    }
-                    break;
-                }
-                if !out.push(&format!("{shown}:{}:{line}", number + 1)) {
-                    return Ok(());
-                }
+            };
+            let list = flags.contains('l');
+            match search(&mut reader, &pattern, &shown, list, out) {
+                Ok(None) => {}
+                Ok(Some(why)) => skipped.push(format!("{shown} ({why})")),
+                Err(_) => skipped.push(format!("{shown} (unreadable)")),
+            }
+            if out.full {
+                break 'search;
             }
         }
     }
+    if !skipped.is_empty() {
+        let named = skipped.len().min(MAX_NAMED);
+        let more = match skipped.len() - named {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        // Past the output limits on purpose: the notice must not be cut.
+        let names = skipped[..named].join(", ");
+        out.text
+            .push_str(&format!("[not fully searched: {names}{more}]\n"));
+    }
     Ok(())
+}
+
+/// Pushes the matches in one file. `Some` says why part of it was not searched as written.
+fn search(
+    reader: &mut dyn BufRead,
+    pattern: &Regex,
+    shown: &str,
+    list: bool,
+    out: &mut Out,
+) -> io::Result<Option<&'static str>> {
+    let unit: Option<fn([u8; 2]) -> u16> = match reader.fill_buf()? {
+        [0xff, 0xfe, ..] => Some(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => Some(u16::from_be_bytes),
+        _ => None,
+    };
+    if unit.is_some() {
+        reader.consume(2);
+    }
+    let (mut raw, mut number, mut cut) = (Vec::new(), 1, None);
+    loop {
+        raw.clear();
+        let line = match unit {
+            None => {
+                (&mut *reader)
+                    .take(MAX_LINE as u64)
+                    .read_until(b'\n', &mut raw)?;
+                String::from_utf8_lossy(&raw)
+            }
+            Some(unit) => {
+                while raw.len() < MAX_LINE && (&mut *reader).take(2).read_to_end(&mut raw)? == 2 {
+                    if unit([raw[raw.len() - 2], raw[raw.len() - 1]]) == u16::from(b'\n') {
+                        break;
+                    }
+                }
+                let units = raw
+                    .chunks(2)
+                    .map(|c| unit([c[0], c.get(1).copied().unwrap_or(0)]));
+                char::decode_utf16(units)
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect::<String>()
+                    .into()
+            }
+        };
+        if raw.is_empty() {
+            return Ok(cut);
+        }
+        if line.contains('\0') {
+            return Ok(Some("binary"));
+        }
+        let ended = line.ends_with('\n');
+        let text = match line.strip_suffix('\n') {
+            Some(text) => text.strip_suffix('\r').unwrap_or(text),
+            None => &line,
+        };
+        if pattern.is_match(text) {
+            if list {
+                out.push(shown);
+                return Ok(cut);
+            }
+            if !out.push(&format!("{shown}:{number}:{text}")) {
+                return Ok(cut);
+            }
+        }
+        if ended {
+            number += 1;
+        } else if raw.len() >= MAX_LINE {
+            cut = Some("long line searched in pieces");
+        }
+    }
 }
 
 /// `fd [PATTERN] [PATH]`, matching the regex against each name.
@@ -220,7 +327,7 @@ fn fd(ctx: &Ctx, _: &str, rest: &[&str], out: &mut Out) -> Result<(), String> {
         _ => return Err("usage: fd [PATTERN] [PATH]".into()),
     };
     let pattern = regex(pattern, false)?;
-    for (entry, shown) in ctx.walk(root)? {
+    for (entry, shown) in ctx.walk(root)?.flatten() {
         if entry.depth() > 0
             && pattern.is_match(&entry.file_name().to_string_lossy())
             && !out.push(&shown)
@@ -463,16 +570,50 @@ mod tests {
     #[test]
     fn rg_searches_the_tree_and_skips_ignored_dirs_and_binaries() {
         let dir = project();
-        assert_eq!(ok(&dir, "rg", &["two"]), "src/b.rs:1:two\n");
+        let note = "[not fully searched: bin (binary)]\n";
+        assert_eq!(ok(&dir, "rg", &["two"]), format!("src/b.rs:1:two\n{note}"));
         assert_eq!(
             ok(&dir, "rg", &["-i", "two", "."]),
-            "a.txt:2:Two\nsrc/b.rs:1:two\n"
+            format!("a.txt:2:Two\nsrc/b.rs:1:two\n{note}")
         );
         assert_eq!(
             ok(&dir, "rg", &["-il", "t", "a.txt", "src/"]),
             "a.txt\nsrc/b.rs\n"
         );
-        assert_eq!(ok(&dir, "rg", &["absent"]), "");
+        assert_eq!(ok(&dir, "rg", &["absent"]), note);
+        assert_eq!(ok(&dir, "rg", &["absent", "src"]), "");
+    }
+
+    #[test]
+    fn rg_streams_large_files_and_reports_split_lines() {
+        let mut big = "x".repeat(MAX_FILE as usize);
+        big.push_str("\nneedle\r\n");
+        let dir = tree(&[("big", &big)]);
+        assert_eq!(
+            ok(&dir, "rg", &["needle"]),
+            "big:2:needle\n[not fully searched: big (long line searched in pieces)]\n"
+        );
+    }
+
+    #[test]
+    fn rg_decodes_utf16_with_a_bom() {
+        let dir = tree(&[]);
+        for order in [u16::to_le_bytes, u16::to_be_bytes] {
+            let bytes: Vec<u8> = "\u{feff}one\r\nné 😀\r\n"
+                .encode_utf16()
+                .flat_map(order)
+                .collect();
+            fs::write(dir.path().join("f"), bytes).expect("write");
+            assert_eq!(ok(&dir, "rg", &["é 😀$"]), "f:2:né 😀\n");
+        }
+    }
+
+    #[test]
+    fn rg_names_only_a_few_unsearched_files() {
+        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        let dir = tree(&names.map(|name| (name, "\0")));
+        let shown = ok(&dir, "rg", &["x"]);
+        assert!(shown.ends_with("e (binary) and 2 more]\n"), "{shown}");
     }
 
     #[test]
