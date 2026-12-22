@@ -70,7 +70,18 @@ fn cell_color_to_rgba(color: CellColor, fallback: Rgba, t: &Theme) -> Rgba {
     }
 }
 
-fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
+/// A program that sets both to one color is hiding the text.
+fn hidden(sp: &StyledSpan) -> bool {
+    sp.fg == sp.bg && sp.fg != CellColor::Default
+}
+
+/// Glyphs that paint their cell like a pixel: block elements and solid powerline separators.
+fn fills_cell(c: char) -> bool {
+    matches!(c, '\u{2580}'..='\u{259f}' | '\u{e0b0}' | '\u{e0b2}')
+}
+
+/// The span in the colors the program asked for.
+fn program_segment(sp: &StyledSpan, t: &Theme) -> Segment {
     let default_bg = rgba(0x00000000);
     let mut fg = cell_color_to_rgba(sp.fg, t.text_primary(), t);
     let mut bg = cell_color_to_rgba(sp.bg, default_bg, t);
@@ -82,14 +93,10 @@ fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
     if sp.dim {
         fg = t.text_muted();
     }
-    // Checked last so named, 256, true, inverse and dim colors are all covered.
-    // A program that sets both to one color is hiding the text.
-    let hidden = sp.fg == sp.bg && sp.fg != CellColor::Default;
-    let fg = if t.light && hidden {
-        bg
-    } else {
-        t.readable(fg, if bg == default_bg { t.bg_pane() } else { bg })
-    };
+    // Dim must not reveal hidden text on the light background.
+    if t.light && hidden(sp) {
+        fg = bg;
+    }
     Segment {
         text: sp.text.clone(),
         fg,
@@ -97,6 +104,38 @@ fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
         bold: sp.bold,
         italic: sp.italic,
         underline: sp.underline,
+    }
+}
+
+/// The program's segment with its text color made readable (light mode only).
+fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
+    let mut segment = program_segment(sp, t);
+    // Checked last so named, 256, true, inverse and dim colors are all covered.
+    if !hidden(sp) {
+        segment.fg = t.readable(segment.fg, segment.bg.unwrap_or(t.bg_pane()));
+    }
+    segment
+}
+
+/// Appends one span, split in light mode so cell-filling glyphs keep the program's color.
+fn push_segments(sp: &StyledSpan, t: &Theme, out: &mut Vec<Segment>) {
+    let text = styled_segment(sp, t);
+    if !t.light || !sp.text.contains(fills_cell) {
+        out.push(text);
+        return;
+    }
+    let pixel_fg = program_segment(sp, t).fg;
+    let mut rest = sp.text.as_str();
+    while let Some(first) = rest.chars().next() {
+        let fills = fills_cell(first);
+        let end = rest.find(|c| fills_cell(c) != fills).unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        out.push(Segment {
+            text: run.into(),
+            fg: if fills { pixel_fg } else { text.fg },
+            ..text.clone()
+        });
+        rest = tail;
     }
 }
 
@@ -149,7 +188,11 @@ fn screen_rows(
             if let Some(segments) = line.and_then(|l| highlight(row, l)) {
                 return segments;
             }
-            spans.iter().map(|sp| styled_segment(sp, t)).collect()
+            let mut segments = Vec::with_capacity(spans.len());
+            for sp in spans {
+                push_segments(sp, t, &mut segments);
+            }
+            segments
         })
         .collect()
 }
@@ -586,6 +629,31 @@ mod tests {
                 assert_eq!(Some(drawn.fg), drawn.bg, "{extra}{sgr}");
             }
         }
+    }
+
+    #[test]
+    fn only_light_mode_splits_spans_at_cell_filling_glyphs() {
+        let light = Theme::from_prefs(UiPrefs {
+            appearance: crate::theme::Appearance::Light,
+            ..UiPrefs::default()
+        });
+        let yellow = CellColor::Rgb(250, 220, 120);
+        let sp = StyledSpan {
+            fg: yellow,
+            ..span("ab\u{2588}\u{2580}\u{2500}")
+        };
+        let mut drawn = Vec::new();
+        push_segments(&sp, &light, &mut drawn);
+        assert_eq!(texts(&drawn), ["ab", "\u{2588}\u{2580}", "\u{2500}"]);
+        let program = rgba(0xfadc78ff);
+        assert_eq!(drawn[1].fg, program);
+        // Letters and box-drawing lines still get the readable color.
+        assert!(drawn[0].fg != program && drawn[2].fg == drawn[0].fg);
+
+        let mut dark = Vec::new();
+        push_segments(&sp, &theme(), &mut dark);
+        assert_eq!(dark, [styled_segment(&sp, &theme())]);
+        assert_eq!(dark[0].fg, program);
     }
 
     /// Contrast of the text a program prints with this SGR, as the pane draws it.
