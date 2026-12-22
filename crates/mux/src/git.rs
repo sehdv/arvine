@@ -417,12 +417,6 @@ fn ensure_not_in_use(target: &Path) -> Result<(), String> {
     })
 }
 
-pub fn prune_worktrees(cwd: &Path) -> Result<(), String> {
-    let root = primary_repo_root(cwd).ok_or_else(|| "not inside a git repository".to_string())?;
-    run_git(&root, &["worktree", "prune"])?;
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckState {
     #[default]

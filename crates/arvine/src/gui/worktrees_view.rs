@@ -1,4 +1,4 @@
-//! Worktree Manager drawer: list, create, switch, remove, and prune git worktrees.
+//! Worktree Manager drawer: list, create, switch, and remove git worktrees.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,19 +8,19 @@ use std::time::{Duration, Instant};
 
 use arvine_mux::git::{
     allocate_worktree, allocate_worktree_from, check_removable, checkout_worktree, inspect_git,
-    list_worktrees, primary_repo_root, prune_worktrees, remove_worktree, sanitize_slug,
-    worktree_status, WorktreeInfo, WorktreeStatus,
+    list_worktrees, primary_repo_root, remove_worktree, sanitize_slug, worktree_status,
+    WorktreeInfo, WorktreeStatus,
 };
 use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId, WorkspaceManager};
 use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel, Window};
 
-use super::overview::{overview_visible, OverviewMode, OverviewPage, Section};
 use super::tooltips::tip;
 use super::ArvineView;
 use crate::theme::{warm_orange, Radius, Space};
 
 const NAME_LIMIT: usize = 100;
 const STATUS_TTL: Duration = Duration::from_secs(5);
+const CREATING: &str = "Creating worktree...";
 
 /// Last known status per worktree path; `None` while the first read is running.
 #[derive(Default)]
@@ -155,16 +155,12 @@ impl WorktreeInput {
 }
 
 impl ArvineView {
+    /// Opens the menu with the name prompt beside it.
     pub(super) fn begin_new_worktree(&mut self, cx: &mut Context<Self>) {
-        self.overview_mode = OverviewMode::Hidden;
-        self.overview_hover = true;
-        self.overview_pinned = true;
-        self.overview_page = OverviewPage::Home;
-        self.overview_expanded.insert(Section::Worktrees);
+        self.show_menu = true;
+        self.show_review_flyout = false;
         self.worktree_input = Some(WorktreeInput::default());
         self.worktree_status = None;
-        self.overview_scroll
-            .scroll_to_top_of_item(Section::Worktrees.home_child());
         cx.notify();
     }
 
@@ -175,10 +171,7 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> bool {
         // A prompt that is off screen must not swallow keys.
-        if !overview_visible(self.overview_mode, self.overview_hover)
-            || self.overview_page != OverviewPage::Home
-            || !self.overview_expanded.contains(&Section::Worktrees)
-        {
+        if !self.show_menu {
             self.worktree_input = None;
         }
         let Some(input) = self.worktree_input.as_mut() else {
@@ -199,10 +192,12 @@ impl ArvineView {
                 cx.notify();
             }
             WorktreeInputOutcome::Submit(slug) => {
-                self.worktree_input = None;
-                self.worktree_status = Some("Creating worktree...".to_string());
-                cx.notify();
-                self.create_worktree_async(slug, window, cx);
+                // A second Enter must not create it twice.
+                if self.worktree_status.as_deref() != Some(CREATING) {
+                    self.worktree_status = Some(CREATING.to_string());
+                    cx.notify();
+                    self.create_worktree_async(slug, window, cx);
+                }
             }
         }
         true
@@ -255,6 +250,15 @@ impl ArvineView {
                         }
                         drop(mgr);
                         this.worktree_status = None;
+                        // Only the prompt that asked for this one closes.
+                        if this
+                            .worktree_input
+                            .as_ref()
+                            .is_some_and(|i| i.buf.trim() == slug)
+                        {
+                            this.worktree_input = None;
+                            this.show_menu = false;
+                        }
                         this.poll_dirty_events();
                         bg_wake.notify();
                     }
@@ -466,11 +470,6 @@ impl ArvineView {
         known
     }
 
-    fn prune_worktrees_action(&mut self, cx: &mut Context<Self>) {
-        self.worktree_status = Some("Pruning worktrees...".to_string());
-        self.run_worktree_action(|cwd| prune_worktrees(cwd).map(drop), cx);
-    }
-
     /// Run a git worktree command in the background, then show the new list or git's error.
     fn run_worktree_action(
         &mut self,
@@ -515,6 +514,55 @@ impl ArvineView {
         cx.notify();
     }
 
+    /// Name prompt and result line, beside the menu's worktree row.
+    pub(super) fn render_worktree_flyout(&self) -> gpui::Div {
+        let t = self.theme;
+        let input = self.worktree_input.clone().unwrap_or_default();
+        let preview = match parse_new_worktree(input.buf.trim()) {
+            NewWorktree::Head("") => "name, name:base or :branch".to_string(),
+            NewWorktree::Head(slug) => format!("arvine/{}", sanitize_slug(slug)),
+            NewWorktree::From(slug, base) => format!("arvine/{} from {base}", sanitize_slug(slug)),
+            NewWorktree::Existing(branch) => format!("existing {branch}"),
+        };
+        let flyout = div()
+            .id("menu-worktree-flyout")
+            .occlude()
+            // A click in here must not reach the row, which would reset the prompt.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .ml(Space::md())
+            .w(px(260.))
+            .p(Space::sm())
+            .rounded(Radius::lg())
+            .bg(t.bg_dropdown())
+            .border_1()
+            .border_color(t.border_focus())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .px(Space::xs())
+                    .py(px(4.))
+                    .rounded(Radius::sm())
+                    .bg(t.bg_base())
+                    .text_color(t.text_primary())
+                    .child(format!("{}█", input.buf)),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(t.text_muted())
+                    .child(format!("{preview} · Enter to create, Esc to cancel")),
+            )
+            .when_some(input.error, |el, err| {
+                el.child(div().text_color(t.diff_del()).child(err))
+            })
+            .when_some(self.worktree_status.clone(), |el, status| {
+                el.child(div().text_color(warm_orange(0xff)).child(status))
+            });
+        super::menu::beside_row(flyout)
+    }
+
     pub(super) fn render_worktrees_drawer(
         &self,
         active_ws: Option<&Workspace>,
@@ -542,96 +590,6 @@ impl ArvineView {
             .flex_col()
             .gap(Space::sm())
             .text_xs()
-            .child(
-                div().flex().flex_row().justify_end().child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(Space::xs())
-                        .child(
-                            div()
-                                .id("wt-prune-btn")
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(Radius::sm())
-                                .bg(t.bg_card())
-                                .border_1()
-                                .border_color(t.border())
-                                .text_color(t.text_secondary())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.bg_card_active()))
-                                .tooltip(tip(t, "Prune stale worktrees".to_string()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.prune_worktrees_action(cx);
-                                    }),
-                                )
-                                .child("Prune"),
-                        )
-                        .child(
-                            div()
-                                .id("wt-new-btn")
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(Radius::sm())
-                                .bg(t.bg_card_active())
-                                .border_1()
-                                .border_color(t.border_focus())
-                                .text_color(t.text_primary())
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.begin_new_worktree(cx);
-                                    }),
-                                )
-                                .child("+ New"),
-                        ),
-                ),
-            )
-            .when_some(self.worktree_input.as_ref(), |el, input| {
-                let preview = match parse_new_worktree(input.buf.trim()) {
-                    NewWorktree::Head("") => "name, name:base or :branch".to_string(),
-                    NewWorktree::Head(slug) => format!("arvine/{}", sanitize_slug(slug)),
-                    NewWorktree::From(slug, base) => {
-                        format!("arvine/{} from {base}", sanitize_slug(slug))
-                    }
-                    NewWorktree::Existing(branch) => format!("existing {branch}"),
-                };
-                el.child(
-                    div()
-                        .p(Space::sm())
-                        .rounded(Radius::md())
-                        .bg(t.bg_card())
-                        .border_1()
-                        .border_color(t.border_focus())
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(t.text_muted())
-                                .child(format!(
-                                    "NEW WORKTREE ({preview}) · Enter to create, Esc to cancel"
-                                )),
-                        )
-                        .child(
-                            div()
-                                .px(Space::xs())
-                                .py(px(4.))
-                                .rounded(Radius::sm())
-                                .bg(t.bg_base())
-                                .text_color(t.text_primary())
-                                .child(format!("{}█", input.buf)),
-                        )
-                        .when_some(input.error.as_ref(), |box_el, err| {
-                            box_el.child(div().text_color(t.diff_del()).child(err.clone()))
-                        }),
-                )
-            })
             .when_some(self.worktree_status.as_ref(), |el, status| {
                 el.child(
                     div()

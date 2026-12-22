@@ -38,78 +38,68 @@ fn open_page_fn() -> String {
     )
 }
 
-fn close_button() -> String {
-    between(&read(OVERVIEW), "overview-close", ".child(body)")
-}
-
-/// True when the worktree prompt takes keys only while its panel is on screen.
-fn prompt_keys_are_gated() -> bool {
-    let tokens = ["overview_visible(", "overview_hover", "overview_page"];
+#[test]
+fn hidden_worktree_prompt_never_takes_keys() {
     let body = between(
         &read(WORKTREES),
         "fn worktree_input_key(",
         "fn create_worktree_async(",
     );
-    let caller = between(
-        &read(MOD),
-        "if self.rename_key(",
-        "if self.escape_closes_menu(",
-    );
-    any(&body, &tokens) || any(&caller, &tokens)
-}
-
-#[test]
-fn worktree_prompt_does_not_capture_keys_after_the_panel_is_closed() {
+    let gate = between(&body, "if !self.show_menu {", "let Some(input)");
     assert!(
-        prompt_keys_are_gated() || close_button().contains("worktree_input"),
-        "closing the panel leaves worktree_input set, so every later key is swallowed"
+        gate.contains("self.worktree_input = None"),
+        "closing the menu must cancel the prompt, or later keys are swallowed"
     );
 }
 
 #[test]
-fn every_way_to_hide_the_worktree_prompt_releases_the_keyboard() {
-    if prompt_keys_are_gated() {
-        return;
-    }
+fn new_worktree_opens_the_menu_flyout_not_the_overview() {
+    let open = between(
+        &read(WORKTREES),
+        "fn begin_new_worktree(",
+        "fn worktree_input_key(",
+    );
+    assert!(open.contains("self.show_menu = true"));
+    assert!(open.contains("self.show_review_flyout = false"));
+    assert!(!open.contains("overview"), "it must not open the overview");
     let menu = read(MENU);
-    let sites = [
-        ("mouse move", hover_block()),
-        (
-            "zen toggle",
-            between(
-                &read(MOD),
-                "fn toggle_zen_mode(",
-                "fn execute_palette_action(",
-            ),
-        ),
-        ("other page opened", open_page_fn()),
-        (
-            "back button",
-            between(&read(OVERVIEW), "overview-back", "page.title()"),
-        ),
-        ("close button", close_button()),
-        (
-            "menu toggle",
-            between(
-                &menu,
-                "MenuItem::Overview => {",
-                "MenuItem::ViewSettings =>",
-            ),
-        ),
-        (
-            "title bar toggle",
-            between(&menu, "tb-overview", ".when(os == Os::MacOs"),
-        ),
-    ];
-    let bad: Vec<&str> = sites
-        .iter()
-        .filter(|(_, code)| !code.contains("worktree_input"))
-        .map(|(name, _)| *name)
-        .collect();
-    assert!(
-        bad.is_empty(),
-        "hidden prompt still captures keys after: {bad:?}"
+    assert!(menu.contains("self.render_worktree_flyout()"));
+    let row = between(&menu, "MenuItem::NewWorktree => {", "MenuItem::SplitRight");
+    assert!(row.contains("return;"), "the menu must stay open");
+}
+
+#[test]
+fn only_one_menu_flyout_is_open_at_a_time() {
+    let menu = read(MENU);
+    let opened = menu.matches("show_review_flyout = true;").count();
+    let cancelled = menu
+        .matches("show_review_flyout = true;\n                self.worktree_input = None;")
+        .count()
+        + menu
+            .matches("show_review_flyout = true;\n                                    this.worktree_input = None;")
+            .count();
+    assert_eq!(
+        opened, cancelled,
+        "opening Review must drop the worktree prompt"
     );
+}
+
+#[test]
+fn create_error_stays_in_the_flyout_and_success_closes_the_menu() {
+    let create = between(
+        &read(WORKTREES),
+        "fn create_worktree_async(",
+        "fn open_or_switch_worktree(",
+    );
+    let (ok, err) = create.split_once("Err(err) =>").expect("error arm");
+    assert!(ok.contains("this.show_menu = false"));
+    assert!(!err.contains("show_menu") && !err.contains("worktree_input"));
+    let flyout = between(
+        &read(WORKTREES),
+        "fn render_worktree_flyout(",
+        "fn render_worktrees_drawer(",
+    );
+    assert!(flyout.contains("worktree_status") && flyout.contains("name, name:base or :branch"));
 }
 
 /// Fields that an opener assigns, apart from the ones the hover code already overwrites.
@@ -143,15 +133,7 @@ fn page_opened_by_shortcut_survives_the_next_mouse_move() {
 
 #[test]
 fn every_explicit_open_survives_the_next_mouse_move() {
-    let prompt = between(
-        &read(WORKTREES),
-        "fn begin_new_worktree(",
-        "fn worktree_input_key(",
-    );
-    let openers = [
-        ("open_overview_page", open_page_fn()),
-        ("begin_new_worktree", prompt),
-    ];
+    let openers = [("open_overview_page", open_page_fn())];
     let bad: Vec<&str> = openers
         .iter()
         .filter(|(_, body)| !survives_mouse_move(body))
@@ -211,8 +193,11 @@ fn show_all_expands_in_place_and_keeps_every_action_reachable() {
         !drawer.contains("wt-ide"),
         "an open in editor button is back"
     );
-    for id in ["wt-new-btn", "wt-prune-btn", "wt-reveal", "wt-rm"] {
+    for id in ["wt-reveal", "wt-rm"] {
         assert!(drawer.contains(id), "worktree rows lost {id}");
+    }
+    for gone in ["wt-new-btn", "wt-prune-btn", "prune_worktrees"] {
+        assert!(!drawer.contains(gone), "{gone} is back");
     }
     assert!(read("src/gui/panels.rs").contains("barn-clear"));
 }
@@ -232,9 +217,8 @@ fn sessions_and_context_pages_are_gone() {
     }
 }
 
-const ACTIONS: [(&str, &str); 3] = [
-    ("fn remove_worktree_entry(", "fn prune_worktrees_action("),
-    ("fn prune_worktrees_action(", "fn render_worktrees_drawer("),
+const ACTIONS: [(&str, &str); 2] = [
+    ("fn remove_worktree_entry(", "fn run_worktree_action("),
     ("fn create_worktree_async(", "fn open_or_switch_worktree("),
 ];
 

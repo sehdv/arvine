@@ -120,7 +120,11 @@ impl ArvineView {
     fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             MenuItem::NewWorkspace => self.spawn_new_workspace(window, cx),
-            MenuItem::NewWorktree => self.spawn_worktree_workspace(window, cx),
+            // Opens its flyout; the menu stays open.
+            MenuItem::NewWorktree => {
+                self.spawn_worktree_workspace(window, cx);
+                return;
+            }
             MenuItem::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
             MenuItem::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
             MenuItem::Sync => self.sync_input = !self.sync_input,
@@ -133,6 +137,7 @@ impl ArvineView {
             // Opens its flyout; the menu stays open.
             MenuItem::Review => {
                 self.show_review_flyout = true;
+                self.worktree_input = None;
                 cx.notify();
                 return;
             }
@@ -275,6 +280,7 @@ impl ArvineView {
                                     this.show_menu =
                                         menu_after(this.show_menu, MenuEvent::TriggerClick);
                                     this.show_review_flyout = false;
+                                    this.worktree_input = None;
                                     cx.notify();
                                 }),
                             )
@@ -646,6 +652,7 @@ impl ArvineView {
                             el.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                 if *hovered {
                                     this.show_review_flyout = true;
+                                    this.worktree_input = None;
                                     cx.notify();
                                 }
                             }))
@@ -653,6 +660,12 @@ impl ArvineView {
                             .when(self.show_review_flyout, |el| {
                                 el.child(self.render_review_flyout(cx))
                             })
+                        })
+                        .when(matches!(item, MenuItem::NewWorktree), |el| {
+                            el.child(div().text_color(t.text_muted()).child("›"))
+                                .when(self.worktree_input.is_some(), |el| {
+                                    el.child(self.render_worktree_flyout())
+                                })
                         })
                         .when_some(keys.and_then(chord_label), |el, sc| {
                             el.child(
@@ -737,15 +750,20 @@ impl ArvineView {
             .flex()
             .flex_col()
             .children(rows);
-        // Deferred so the menu's scroll area does not clip it.
-        div()
-            .absolute()
-            .top(px(0.))
-            .left(gpui::relative(1.))
-            .child(gpui::deferred(
-                gpui::anchored().snap_to_window().child(flyout),
-            ))
+        beside_row(flyout)
     }
+}
+
+/// Puts `flyout` beside the menu row it is a child of, kept inside the window.
+pub(super) fn beside_row(flyout: impl IntoElement) -> gpui::Div {
+    // Deferred so the menu's scroll area does not clip it.
+    div()
+        .absolute()
+        .top(px(0.))
+        .left(gpui::relative(1.))
+        .child(gpui::deferred(
+            gpui::anchored().snap_to_window().child(flyout),
+        ))
 }
 
 #[cfg(test)]
