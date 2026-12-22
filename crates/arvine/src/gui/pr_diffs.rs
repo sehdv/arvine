@@ -728,4 +728,133 @@ mod tests {
             assert!(w <= 2.0 * card && (w == 0.0 || PANEL_RIGHT_PX + card + PEEK_GAP_PX + w <= vp));
         }
     }
+
+    /// A peek nobody can see still swallows Esc and widens the hover area.
+    #[test]
+    fn peek_does_not_follow_into_another_repository() {
+        let (repo, other) = (Path::new("one"), Path::new("two"));
+        let mut d = PrDiffs::default();
+        let keys = d.claim(repo, &[pr(1, "a")]);
+        d.finish(&keys[0], Ok(split_files(DIFF)));
+        d.aim(Some((1, "b.md".into())));
+        d.retain(repo, &[pr(1, "a")]);
+        assert!(d.peek_open());
+        d.retain(other, &[pr(1, "z")]);
+        assert!(!d.peek_open(), "peek of repo one is open in repo two");
+    }
+
+    #[test]
+    fn peek_never_outlives_the_file_it_shows() {
+        let (repo, other) = (Path::new("one"), Path::new("two"));
+        let shown = || {
+            let mut d = PrDiffs::default();
+            let keys = d.claim(repo, &[pr(1, "a")]);
+            d.finish(&keys[0], Ok(split_files(DIFF)));
+            d.aim(Some((1, "b.md".into())));
+            d.retain(repo, &[pr(1, "a")]);
+            assert!(d.peek_open(), "same diff keeps the peek");
+            d
+        };
+        let mut bad = Vec::new();
+
+        let only_a = DIFF.split("diff --git a/b.md").next().expect("first file");
+        let results = [
+            ("file left the pull request", Ok(split_files(only_a))),
+            ("new head failed to load", Err("boom".to_string())),
+        ];
+        for (name, result) in results {
+            let mut d = shown();
+            let new = [pr(1, "b")];
+            d.retain(repo, &new);
+            let keys = d.claim(repo, &new);
+            d.finish(&keys[0], result);
+            d.retain(repo, &new);
+            if d.peek_open() {
+                bad.push(name);
+            }
+        }
+
+        // A switch still waiting for its delay must not bring a peek back either.
+        for (name, dir, prs) in [
+            ("pending, repository changed", other, vec![pr(1, "z")]),
+            ("pending, pull request closed", repo, vec![]),
+        ] {
+            let mut d = shown();
+            let timer = d.aim(Some((1, "src/a.rs".into()))).expect("delayed");
+            d.retain(dir, &prs);
+            d.settle(timer);
+            if d.peek_open() {
+                bad.push(name);
+            }
+        }
+        assert!(bad.is_empty(), "peek open with nothing to show: {bad:?}");
+    }
+
+    /// Rows whose hover shows the diff of an earlier row. Git reports a type change (file to
+    /// symlink or submodule) as two sections with one path: either they are merged, or the
+    /// peek is not looked up by path alone.
+    fn misled_rows(diff: &str) -> Vec<String> {
+        let files = split_files(diff);
+        assert!(!files.is_empty(), "no files in {diff:?}");
+        let prod = include_str!("pr_diffs.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production part");
+        let by_path_alone = prod.contains("find(|f| f.path == *path)")
+            && prod.contains("type FileId = (u64, String);");
+        files
+            .iter()
+            .enumerate()
+            .filter(|(n, f)| {
+                by_path_alone && files.iter().position(|g| g.path == f.path) != Some(*n)
+            })
+            .map(|(n, f)| format!("row {n} of {}", f.path))
+            .collect()
+    }
+
+    #[test]
+    fn file_replaced_by_a_symlink_peeks_at_its_own_diff() {
+        let bad = misled_rows(
+            "diff --git a/CLAUDE.md b/CLAUDE.md\ndeleted file mode 100644\n\
+             index 814f4a4..0000000\n--- a/CLAUDE.md\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n\
+             diff --git a/CLAUDE.md b/CLAUDE.md\nnew file mode 120000\nindex 0000000..47dc3e3\n\
+             --- /dev/null\n+++ b/CLAUDE.md\n@@ -0,0 +1 @@\n+AGENTS.md\n",
+        );
+        assert!(bad.is_empty(), "hover shows another row's diff: {bad:?}");
+    }
+
+    #[test]
+    fn every_type_change_git_reports_peeks_at_its_own_diff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "git {args:?}: {err}");
+            String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("file"), "one\ntwo\n").expect("write");
+        let blob = git(&["hash-object", "-w", "file"]);
+        let commit = "1".repeat(40);
+        let tree = |mode: &str| {
+            let id = if mode == "160000" { &commit } else { &blob };
+            let entry = format!("{mode},{id},dir/item");
+            git(&["update-index", "--add", "--cacheinfo", &entry]);
+            git(&["write-tree", "--missing-ok"])
+        };
+        let trees = ["100644", "120000", "160000"].map(|mode| (mode, tree(mode)));
+        let mut bad = Vec::new();
+        for (old, from) in &trees {
+            for (new, to) in trees.iter().filter(|(new, _)| new != old) {
+                let diff = git(&["diff", "--no-color", "--no-ext-diff", from, to]);
+                let rows = misled_rows(&diff);
+                bad.extend(rows.iter().map(|row| format!("{old} to {new}: {row}")));
+            }
+        }
+        assert!(bad.is_empty(), "hover shows another row's diff: {bad:#?}");
+    }
 }
