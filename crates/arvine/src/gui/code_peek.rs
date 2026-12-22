@@ -31,6 +31,8 @@ pub(super) enum Action {
     CancelReason,
     /// Approves every file of the shown review that has no verdict yet.
     AcceptAll,
+    /// Loads the diffs again after a failure.
+    Retry,
 }
 
 /// The Code Peek workspace: whether it has a sidebar entry and whether it fills the canvas.
@@ -196,6 +198,12 @@ impl CodePeekState {
             return None;
         };
         let verdicts = match action {
+            Action::Retry => {
+                let selected = self.selected.take();
+                let job = self.open(&review);
+                self.selected = selected;
+                return Some(job);
+            }
             Action::Select(path) => {
                 self.selected = Some(path);
                 return None;
@@ -516,6 +524,37 @@ mod tests {
         assert!(state.diff.is_none());
         state.finish(done(id));
         assert!(state.diff.is_some());
+    }
+
+    #[test]
+    fn retry_reloads_a_failed_diff_and_keeps_the_selection() {
+        let (mut mgr, mut state, _) = queued(&["a", "b"], Path::new("/r"));
+        let home = Path::new("h");
+        state.handle(&mut mgr, Action::Select("b".into()), home);
+        state.finish(Done::Diff {
+            id: state.review_id.unwrap(),
+            files: Err("run gh: timed out".into()),
+        });
+        let job = state.handle(&mut mgr, Action::Retry, home);
+        assert!(matches!(job, Some(Job::Diff { .. })));
+        assert!(state.diff.is_none());
+        assert_eq!(state.selected.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn layout_actions_are_blocked_while_shown() {
+        let gui = [include_str!("mod.rs"), include_str!("mouse.rs")].concat();
+        let gui = gui.replace('\r', "");
+        for name in [
+            "toggle_zoom",
+            "split_pane_by_id",
+            "adjust_root_ratio",
+            "run_menu_action",
+        ] {
+            let body = gui.split(&format!("fn {name}(")).nth(1).expect(name);
+            let start: String = body.chars().take(400).collect();
+            assert!(start.contains("self.wiring.tab.shown()"), "{name}");
+        }
     }
 
     #[test]

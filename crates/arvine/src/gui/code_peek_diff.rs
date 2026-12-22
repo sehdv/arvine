@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
-use arvine_mux::git::repo_toplevel;
+use arvine_mux::git::{output_with_timeout, repo_toplevel};
 use arvine_mux::review::{classify, commit_takes, ReviewKind, ReviewMode};
 
 use super::diff_view::{parse_unified_diff, DiffLineKind, ParsedDiffLine};
@@ -13,6 +14,8 @@ use super::diff_view::{parse_unified_diff, DiffLineKind, ParsedDiffLine};
 // height); use gpui `list` if long files matter.
 const MAX_ROWS: usize = 2000;
 const MAX_COLS: usize = 2000;
+/// A stalled `git` or `gh` ends in an error the view offers to retry.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Change {
@@ -148,13 +151,10 @@ fn repo_root(cwd: &Path, argv: &[String]) -> PathBuf {
 }
 
 fn output(root: &Path, program: &str, args: &[String]) -> Result<String, String> {
-    // shortcut: no timeout; a stalled `gh` only leaves the review "Loading".
-    let out = Command::new(program)
-        .current_dir(root)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("run {program}: {e}"))?;
+    let mut command = Command::new(program);
+    command.current_dir(root).args(args);
+    let out =
+        output_with_timeout(&mut command, TIMEOUT).map_err(|e| format!("run {program}: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }

@@ -522,6 +522,9 @@ impl ArvineView {
     }
 
     pub(super) fn toggle_zoom(&mut self, cx: &mut Context<Self>) {
+        if self.wiring.tab.shown() {
+            return; // the hidden layout stays as it is
+        }
         if self.zoomed_pane.is_some() {
             self.zoomed_pane = None;
         } else {
@@ -610,6 +613,9 @@ impl ArvineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.wiring.tab.shown() {
+            return; // the hidden layout stays as it is
+        }
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         let _ = mgr.split_pane(ws_id, pane_id, axis);
         drop(mgr);
@@ -619,6 +625,9 @@ impl ArvineView {
     }
 
     fn adjust_root_ratio(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if self.wiring.tab.shown() {
+            return; // the hidden layout stays as it is
+        }
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ws_id) = mgr.active_workspace_id() {
             if let Some(cur) = mgr.workspace(ws_id).and_then(|w| w.layout.ratio()) {

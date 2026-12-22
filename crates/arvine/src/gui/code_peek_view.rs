@@ -172,7 +172,11 @@ fn rail_review(
 }
 
 /// The selected file, or why there is nothing to compare.
-fn compare(state: &CodePeekState, t: Theme) -> gpui::Stateful<gpui::Div> {
+fn compare(
+    state: &CodePeekState,
+    t: Theme,
+    cx: &mut Context<ArvineView>,
+) -> gpui::Stateful<gpui::Div> {
     let body = div()
         .id(SharedString::from(format!(
             "peek-diff-{:?}-{:?}",
@@ -186,7 +190,10 @@ fn compare(state: &CodePeekState, t: Theme) -> gpui::Stateful<gpui::Div> {
     let note = |text: String| div().p(Space::sm()).text_color(t.text_muted()).child(text);
     let loaded = match &state.diff {
         None => return body.child(note("Loading...".into())),
-        Some(Err(e)) => return body.child(note(e.clone())),
+        Some(Err(e)) => {
+            let retry = button(t, "peek-retry", "Retry", Action::Retry, cx);
+            return body.child(note(e.clone())).child(div().flex().child(retry));
+        }
         Some(Ok(loaded)) => loaded,
     };
     let file = state.selected.as_ref().and_then(|p| loaded.files.get(p));
@@ -267,7 +274,7 @@ impl ArvineView {
                             .child(title("OLD"))
                             .child(title("NEW")),
                     )
-                    .child(compare(state, t))
+                    .child(compare(state, t, cx))
             });
         div()
             .flex_1()
