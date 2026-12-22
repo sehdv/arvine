@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arvine_mux::git::{pull_request_diff, PullRequestInfo};
 use arvine_mux::workspace::Workspace;
@@ -29,6 +30,10 @@ const CORRIDOR_PX: f32 = 16.0;
 const MAX_FILES: usize = 100;
 const MAX_PEEK_LINES: usize = 500;
 const MAX_PEEK_COLUMNS: usize = 400;
+/// `gh pr diff` processes at once; the rest wait for a later render.
+const MAX_FETCHES: usize = 3;
+/// How long the pointer must stay elsewhere before an open peek switches or closes.
+const HOVER_INTENT: Duration = Duration::from_millis(200);
 
 pub(super) struct FileDiff {
     path: String,
@@ -70,6 +75,11 @@ pub(super) struct PrDiffs {
     /// Dropdowns are open unless closed here.
     collapsed: HashSet<(PathBuf, u64)>,
     peek: Option<FileId>,
+    /// What the peek turns into once the hover-intent delay of timer `timer` ends.
+    pending: Option<Option<FileId>>,
+    timer: u64,
+    /// Fetches still running, including those whose entry was dropped.
+    running: usize,
     /// File row under the pointer, handed from the row's mouse move to the card's.
     over_row: Option<FileId>,
 }
@@ -93,12 +103,16 @@ impl PrDiffs {
     fn claim(&mut self, repo: &Path, shown: &[PullRequestInfo]) -> Vec<Key> {
         let mut wanted = Vec::new();
         for pr in shown {
+            if self.running >= MAX_FETCHES {
+                break;
+            }
             let key = (repo.to_path_buf(), pr.number, pr.head_oid.clone());
             if !self.collapsed.contains(&(key.0.clone(), pr.number))
                 && !self.cache.contains_key(&key)
             {
                 self.cache.insert(key.clone(), Entry::Loading);
                 wanted.push(key);
+                self.running += 1;
             }
         }
         wanted
@@ -106,6 +120,7 @@ impl PrDiffs {
 
     /// A result for an entry dropped meanwhile is ignored.
     fn finish(&mut self, key: &Key, result: Result<Vec<FileDiff>, String>) {
+        self.running = self.running.saturating_sub(1);
         if let Some(entry) = self.cache.get_mut(key) {
             *entry = match result {
                 Ok(files) => Entry::Ready(Arc::new(files)),
@@ -122,6 +137,7 @@ impl PrDiffs {
     }
 
     pub(super) fn close_peek(&mut self) -> bool {
+        self.pending = None;
         self.peek.take().is_some()
     }
 
@@ -129,18 +145,37 @@ impl PrDiffs {
         self.peek.is_some()
     }
 
-    /// Pointer moved outside the card and the peek: only the gap between them keeps the peek.
-    pub(super) fn move_outside(&mut self, from_right: Option<f32>) -> bool {
+    /// Outside the card and the peek, only the gap between them keeps the peek.
+    fn outside_target(&self, from_right: Option<f32>) -> Option<FileId> {
         let edge = PANEL_RIGHT_PX + overview_panel_width(OverviewPage::Home);
         let in_gap =
             from_right.is_some_and(|d| (edge - 1.0..=edge + PEEK_GAP_PX + 1.0).contains(&d));
-        self.set_peek(peek_after_move(self.peek.clone(), None, in_gap))
+        peek_after_move(self.peek.clone(), None, in_gap)
     }
 
-    fn set_peek(&mut self, next: Option<FileId>) -> bool {
-        let changed = self.peek != next;
+    /// Opens at once; switching or closing waits. Returns the timer to start, if any.
+    fn aim(&mut self, target: Option<FileId>) -> Option<u64> {
+        if self.peek.is_none() || self.peek == target {
+            self.peek = target;
+            self.pending = None;
+        } else if self.pending.as_ref() != Some(&target) {
+            self.pending = Some(target);
+            self.timer += 1;
+            return Some(self.timer);
+        }
+        None
+    }
+
+    /// The delay of `timer` ended; true when the peek changed.
+    fn settle(&mut self, timer: u64) -> bool {
+        if timer != self.timer {
+            return false;
+        }
+        let Some(next) = self.pending.take() else {
+            return false;
+        };
         self.peek = next;
-        changed
+        true
     }
 }
 
@@ -160,6 +195,26 @@ pub(super) fn peek_reach(viewport_w: f32) -> f32 {
     PEEK_GAP_PX + peek_width(viewport_w)
 }
 
+/// What the peek leaves out of these lines, if anything.
+fn cut_note(lines: &[ParsedDiffLine]) -> Option<String> {
+    let mut cuts = Vec::new();
+    if lines.len() > MAX_PEEK_LINES {
+        cuts.push(format!("first {MAX_PEEK_LINES} of {} lines", lines.len()));
+    }
+    let shown = lines.iter().take(MAX_PEEK_LINES);
+    if shown
+        .map(|l| l.text.chars().nth(MAX_PEEK_COLUMNS))
+        .any(|c| c.is_some())
+    {
+        cuts.push(format!("long lines at {MAX_PEEK_COLUMNS} columns"));
+    }
+    (!cuts.is_empty()).then(|| format!("Cut: {}", cuts.join(", ")))
+}
+
+fn more_files(total: usize) -> Option<String> {
+    (total > MAX_FILES).then(|| format!("{} more files not shown", total - MAX_FILES))
+}
+
 /// Diff paths and `gh` messages are untrusted: keep them on one line.
 fn one_line(text: &str) -> String {
     text.replace(|c: char| c.is_control(), " ")
@@ -171,7 +226,7 @@ impl ArvineView {
         let visible = overview_visible(self.overview_mode, self.overview_hover)
             && self.overview_page == OverviewPage::Home;
         if !visible {
-            self.pr_diffs.peek = None;
+            self.pr_diffs.close_peek();
         }
         let Some(ws) = ws else { return };
         self.pr_diffs.retain(&ws.cwd, &ws.prs);
@@ -196,6 +251,30 @@ impl ArvineView {
         }
     }
 
+    fn aim_peek(&mut self, target: Option<FileId>, cx: &mut Context<Self>) {
+        let was_open = self.pr_diffs.peek_open();
+        if let Some(timer) = self.pr_diffs.aim(target) {
+            let delay = cx.background_executor().timer(HOVER_INTENT);
+            cx.spawn(async move |view, cx| {
+                delay.await;
+                let _ = view.update(cx, |this, cx| {
+                    if this.pr_diffs.settle(timer) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        if was_open != self.pr_diffs.peek_open() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn peek_outside_move(&mut self, from_right: Option<f32>, cx: &mut Context<Self>) {
+        let target = self.pr_diffs.outside_target(from_right);
+        self.aim_peek(target, cx);
+    }
+
     pub(super) fn peek_card_move(
         &mut self,
         ev: &MouseMoveEvent,
@@ -208,9 +287,7 @@ impl ArvineView {
         let on_way = f32::from(ev.position.x) - left <= CORRIDOR_PX;
         let row = self.pr_diffs.over_row.take();
         let next = peek_after_move(self.pr_diffs.peek.clone(), row, on_way);
-        if self.pr_diffs.set_peek(next) {
-            cx.notify();
-        }
+        self.aim_peek(next, cx);
     }
 
     pub(super) fn render_pr_rows(
@@ -307,9 +384,7 @@ impl ArvineView {
                     for (n, file) in files.iter().take(MAX_FILES).enumerate() {
                         rows.push(self.render_pr_file(pr.number, n, file, cx));
                     }
-                    if files.len() > MAX_FILES {
-                        rows.push(note(format!("{} more files", files.len() - MAX_FILES)));
-                    }
+                    rows.extend(more_files(files.len()).map(note));
                 }
             }
         }
@@ -380,6 +455,7 @@ impl ArvineView {
         &self,
         ws: Option<&Workspace>,
         viewport_w: f32,
+        cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let t = self.theme;
         let ws = ws?;
@@ -422,6 +498,8 @@ impl ArvineView {
                 .flex_col()
                 .overflow_hidden()
                 .text_xs()
+                // The pointer arrived: nothing it crossed on the way counts.
+                .on_mouse_move(cx.listener(|this, _, _, _| this.pr_diffs.pending = None))
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -451,6 +529,15 @@ impl ArvineView {
                                 .children(lines.into_iter().map(|l| render_diff_line(t, l))),
                         ),
                 )
+                .children(cut_note(&file.lines).map(|note| {
+                    div()
+                        .px(Space::md())
+                        .py(Space::xs())
+                        .border_t_1()
+                        .border_color(t.border())
+                        .text_color(t.text_muted())
+                        .child(note)
+                }))
                 .into_any_element(),
         )
     }
@@ -523,12 +610,83 @@ mod tests {
         assert_eq!(peek_after_move(None, None, true), None);
 
         let edge = PANEL_RIGHT_PX + overview_panel_width(OverviewPage::Home);
-        let mut d = PrDiffs {
+        let d = PrDiffs {
             peek: a.clone(),
             ..Default::default()
         };
-        assert!(!d.move_outside(Some(edge + PEEK_GAP_PX / 2.0)));
-        assert!(d.move_outside(Some(edge + 200.0)) && !d.peek_open());
+        assert_eq!(d.outside_target(Some(edge + PEEK_GAP_PX / 2.0)), a);
+        assert_eq!(d.outside_target(Some(edge + 200.0)), None);
+    }
+
+    #[test]
+    fn peek_ignores_what_the_pointer_only_crosses() {
+        let a: Option<FileId> = Some((1, "a".into()));
+        let b: Option<FileId> = Some((1, "b".into()));
+        let mut d = PrDiffs::default();
+        assert_eq!(d.aim(a.clone()), None);
+        assert_eq!(d.peek, a, "opening waits for nothing");
+
+        let crossed = d.aim(b.clone()).expect("delayed switch");
+        assert_eq!(d.aim(b.clone()), None, "same target restarted the delay");
+        assert_eq!(d.peek, a);
+        d.aim(a.clone());
+        assert!(
+            !d.settle(crossed) && d.peek == a,
+            "switched after coming back"
+        );
+
+        let stale = d.aim(b.clone()).expect("delayed switch");
+        let close = d.aim(None).expect("delayed close");
+        assert!(!d.settle(stale) && d.peek == a);
+        assert!(d.settle(close) && !d.peek_open());
+
+        d.aim(a.clone());
+        let esc = d.aim(b).expect("delayed switch");
+        d.close_peek();
+        assert!(!d.settle(esc) && !d.peek_open(), "reopened after Esc");
+    }
+
+    #[test]
+    fn fetches_three_at_a_time() {
+        let repo = Path::new("one");
+        let mut d = PrDiffs::default();
+        let prs: Vec<_> = (1..=5).map(|n| pr(n, "a")).collect();
+        let first = d.claim(repo, &prs);
+        assert_eq!(first.len(), MAX_FETCHES);
+        assert!(d.claim(repo, &prs).is_empty());
+
+        d.retain(repo, &[]);
+        assert!(d.claim(repo, &prs).is_empty(), "dropped entries still run");
+        d.finish(&first[0], Ok(Vec::new()));
+        assert_eq!(d.claim(repo, &prs).len(), 1);
+    }
+
+    #[test]
+    fn cuts_are_announced() {
+        let line = |text: String| ParsedDiffLine {
+            kind: DiffLineKind::Context,
+            old_line: None,
+            new_line: None,
+            text,
+        };
+        let fits = vec![line("x".repeat(MAX_PEEK_COLUMNS)); MAX_PEEK_LINES];
+        assert_eq!(cut_note(&fits), None);
+        let mut long = fits.clone();
+        long.push(line(String::new()));
+        assert_eq!(
+            cut_note(&long).as_deref(),
+            Some("Cut: first 500 of 501 lines")
+        );
+        long = vec![line("x".repeat(MAX_PEEK_COLUMNS + 1))];
+        assert_eq!(
+            cut_note(&long).as_deref(),
+            Some("Cut: long lines at 400 columns")
+        );
+        assert_eq!(more_files(MAX_FILES), None);
+        assert_eq!(
+            more_files(MAX_FILES + 2).as_deref(),
+            Some("2 more files not shown")
+        );
     }
 
     #[test]

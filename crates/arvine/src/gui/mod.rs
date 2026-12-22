@@ -1374,9 +1374,7 @@ impl Render for ArvineView {
                         this.overview_hover = next_ov_hover;
                         cx.notify();
                     }
-                    if this.pr_diffs.move_outside(in_band.then_some(vp_w - x)) {
-                        cx.notify();
-                    }
+                    this.peek_outside_move(in_band.then_some(vp_w - x), cx);
                 } else if this.overview_hover {
                     this.overview_hover = false;
                     cx.notify();
@@ -1414,7 +1412,7 @@ impl Render for ArvineView {
         if overview::overview_visible(self.overview_mode, self.overview_hover) {
             root = root.child(self.render_floating_overview(active_ws.as_ref(), cx));
             let width = f32::from(window.viewport_size().width);
-            root = root.children(self.render_pr_peek(active_ws.as_ref(), width));
+            root = root.children(self.render_pr_peek(active_ws.as_ref(), width, cx));
         } else if self.overview_mode == overview::OverviewMode::Hidden {
             root = root.child(self.render_overview_edge_hint());
         }

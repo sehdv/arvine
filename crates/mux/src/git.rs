@@ -626,10 +626,14 @@ pub fn pull_request_diff(cwd: &Path, number: u64) -> Result<String, String> {
             stderr
         });
     }
-    if out.stdout.len() > MAX_PR_DIFF_BYTES {
-        return Err("Diff too large to preview".to_string());
+    diff_text(&out.stdout)
+}
+
+fn diff_text(stdout: &[u8]) -> Result<String, String> {
+    if stdout.len() > MAX_PR_DIFF_BYTES {
+        return Err("Diff too large to preview (over 2 MiB)".to_string());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(stdout).into_owned())
 }
 
 pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
@@ -767,6 +771,13 @@ prunable gitdir file points to non-existent location\r\n\
         assert!(list[2].detached);
         assert!(list[2].prunable);
         assert_eq!(list[2].branch, None);
+    }
+
+    #[test]
+    fn an_oversized_pr_diff_says_so() {
+        assert!(diff_text(&vec![b'x'; MAX_PR_DIFF_BYTES]).is_ok());
+        let err = diff_text(&vec![b'x'; MAX_PR_DIFF_BYTES + 1]).unwrap_err();
+        assert!(err.contains("2 MiB"), "{err}");
     }
 
     #[test]
