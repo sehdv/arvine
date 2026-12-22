@@ -64,14 +64,8 @@ mod gui {
         state.open(&review);
         let mut job = None;
         for file in &review.files {
-            let rules = code_peek::Rules {
-                require_deny_reason: false,
-                auto_execute_approved: true,
-                editor: Default::default(),
-                home,
-            };
             let approve = code_peek::Action::Approve(file.path.clone());
-            job = state.handle(&mut mgr, approve, rules);
+            job = state.handle(&mut mgr, approve, home);
         }
         drop(mgr);
         format!("{:?}", code_peek::run_job(job.expect("a job to run")))

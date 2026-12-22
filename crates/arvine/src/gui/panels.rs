@@ -363,85 +363,51 @@ impl ArvineView {
         let nothing_visible = feed_section.is_none();
 
         div()
-            .id("barn-scroll")
             .w_full()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .p(Space::md())
             .flex()
             .flex_col()
             .gap(Space::sm())
             .text_xs()
             .child(
-                div()
-                    .pb(Space::xs())
-                    .border_b_1()
-                    .border_color(t.border())
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(Space::xs())
-                            .child(div().text_sm().text_color(t.text_primary()).child("▦ Barn"))
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(Radius::pill())
-                                    .bg(t.bg_card())
-                                    .border_1()
-                                    .border_color(t.border())
-                                    .text_size(px(10.))
-                                    .text_color(t.text_muted())
-                                    .child(format!("{}", entries.len())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(Space::xs())
-                            .when_some(barn_ws_id, |el, ws_id| {
-                                el.when(!entries.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .id("barn-clear")
-                                            .px(Space::sm())
-                                            .py(px(2.))
-                                            .rounded(Radius::sm())
-                                            .bg(t.bg_card())
-                                            .border_1()
-                                            .border_color(t.border())
-                                            .text_color(t.text_secondary())
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(t.bg_card_active())
-                                                    .text_color(t.text_primary())
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let mut mgr = this
-                                                        .manager
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner());
-                                                    let _ = mgr.barn_clear(ws_id);
-                                                    drop(mgr);
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child("Clear"),
-                                    )
-                                })
-                            }),
-                    ),
+                div().flex().flex_row().justify_end().child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(Space::xs())
+                        .when_some(barn_ws_id, |el, ws_id| {
+                            el.when(!entries.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("barn-clear")
+                                        .px(Space::sm())
+                                        .py(px(2.))
+                                        .rounded(Radius::sm())
+                                        .bg(t.bg_card())
+                                        .border_1()
+                                        .border_color(t.border())
+                                        .text_color(t.text_secondary())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(t.bg_card_active()).text_color(t.text_primary())
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let mut mgr = this
+                                                    .manager
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                let _ = mgr.barn_clear(ws_id);
+                                                drop(mgr);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Clear"),
+                                )
+                            })
+                        }),
+                ),
             )
             .when(nothing_visible, |el| {
                 el.child(

@@ -15,9 +15,8 @@ use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedSt
 
 use super::diff_view::{parse_unified_diff, DiffLineKind, ParsedDiffLine};
 use super::ArvineView;
-use crate::opener::open_in_ide;
 use crate::shim::{find_real, program_name, APPROVED_ENV};
-use crate::theme::{EditorChoice, Radius, Space, Theme};
+use crate::theme::{Radius, Space, Theme};
 
 // shortcut: fixed cap instead of a virtual list; use `uniform_list` if long files matter.
 const MAX_LINES: usize = 2000;
@@ -34,8 +33,6 @@ pub(super) enum Action {
     Deny(String),
     SubmitReason,
     CancelReason,
-    Run,
-    Jump,
 }
 
 #[derive(Debug)]
@@ -57,13 +54,6 @@ pub(super) enum Job {
         snapshot: String,
         shims: PathBuf,
     },
-    Jump {
-        editor: EditorChoice,
-        cwd: PathBuf,
-        argv: Vec<String>,
-        path: String,
-        line: u32,
-    },
     Tell {
         pane: PaneId,
         text: String,
@@ -81,7 +71,6 @@ pub(super) enum Done {
         pane: PaneId,
         text: String,
     },
-    Jumped(Result<(), String>),
 }
 
 #[derive(Debug, Default)]
@@ -94,15 +83,6 @@ pub(super) struct CodePeekState {
     pub status: Option<String>,
     /// Diff of `selected`; `None` while loading.
     diff: Option<Result<Vec<ParsedDiffLine>, String>>,
-}
-
-/// Settings the actions depend on.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Rules<'a> {
-    pub require_deny_reason: bool,
-    pub auto_execute_approved: bool,
-    pub editor: EditorChoice,
-    pub home: &'a Path,
 }
 
 impl CodePeekState {
@@ -158,7 +138,7 @@ impl CodePeekState {
         &mut self,
         mgr: &mut WorkspaceManager,
         action: Action,
-        rules: Rules,
+        home: &Path,
     ) -> Option<Job> {
         let id = self.review_id?;
         let Some(review) = mgr.review(id).cloned() else {
@@ -167,8 +147,6 @@ impl CodePeekState {
         };
         let (path, verdict) = match action {
             Action::Select(path) => return Some(self.select(&review, path)),
-            Action::Jump => return self.jump(&review, rules.editor),
-            Action::Run => return self.take_approved(mgr, id, rules.home),
             Action::Deny(path) => {
                 self.reason = Some((path, String::new()));
                 return None;
@@ -183,7 +161,7 @@ impl CodePeekState {
                 (path, FileVerdict::Denied { reason })
             }
         };
-        if let Err(e) = mgr.set_review_verdict(id, &path, verdict, rules.require_deny_reason) {
+        if let Err(e) = mgr.set_review_verdict(id, &path, verdict, true) {
             self.status = Some(match e {
                 arvine_mux::review::VerdictError::ReasonRequired => "A reason is required".into(),
                 other => format!("{other:?}"),
@@ -201,10 +179,7 @@ impl CodePeekState {
                     text: one_line(&text),
                 })
             }
-            Outcome::Approved if rules.auto_execute_approved => {
-                self.take_approved(mgr, id, rules.home)
-            }
-            Outcome::Approved => None,
+            Outcome::Approved => self.take_approved(mgr, id, home),
         }
     }
 
@@ -226,22 +201,6 @@ impl CodePeekState {
         })
     }
 
-    fn jump(&self, review: &PendingReview, editor: EditorChoice) -> Option<Job> {
-        let lines = self.diff.as_ref()?.as_ref().ok()?;
-        let line = lines
-            .iter()
-            .find(|l| l.kind == DiffLineKind::Added)
-            .and_then(|l| l.new_line)
-            .unwrap_or(1);
-        Some(Job::Jump {
-            editor,
-            cwd: review.cwd.clone(),
-            argv: review.argv.clone(),
-            path: self.selected.clone()?,
-            line,
-        })
-    }
-
     /// Takes a job's result; returns text to write into a pane (without Enter).
     pub fn finish(&mut self, done: Done) -> Option<(PaneId, String)> {
         match done {
@@ -254,10 +213,6 @@ impl CodePeekState {
             Done::Tell { pane, text } => {
                 self.status = Some(text.clone());
                 Some((pane, text))
-            }
-            Done::Jumped(result) => {
-                self.status = result.err();
-                None
             }
         }
     }
@@ -296,13 +251,6 @@ pub(super) fn run_job(job: Job) -> Done {
             let text = one_line(&text);
             Done::Tell { pane, text }
         }
-        Job::Jump {
-            editor,
-            cwd,
-            argv,
-            path,
-            line,
-        } => Done::Jumped(open_in_ide(editor, &repo_root(&cwd, &argv), &path, line, 1)),
         Job::Tell { pane, text } => Done::Tell { pane, text },
     }
 }
@@ -552,7 +500,7 @@ pub(super) fn render_hover_peek(t: Theme, path: &str, lines: &[ParsedDiffLine]) 
         .w(px(520.))
         .p(Space::sm())
         .rounded(Radius::md())
-        .bg(t.bg_card())
+        .bg(t.bg_floating())
         .border_1()
         .border_color(t.border())
         .shadow_lg()
@@ -662,9 +610,6 @@ pub(super) fn render_code_peek(
                 )),
         );
     }
-    if review.outcome() == Some(Outcome::Approved) {
-        rail = rail.child(button(t, "peek-run", "Run", Action::Run, on, cx));
-    }
 
     let reason = state.reason.as_ref().map(|(path, text)| {
         div()
@@ -715,14 +660,6 @@ pub(super) fn render_code_peek(
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(button(
-                    t,
-                    "peek-jump",
-                    "\u{2197} Open in editor",
-                    Action::Jump,
-                    on,
-                    cx,
-                ))
                 .children(status)
                 .children(reason)
                 .child(body),
@@ -766,15 +703,6 @@ mod tests {
         (mgr, state, pane_id)
     }
 
-    fn rules(auto: bool, require: bool) -> Rules<'static> {
-        Rules {
-            require_deny_reason: require,
-            auto_execute_approved: auto,
-            editor: EditorChoice::SystemDefault,
-            home: Path::new("h"),
-        }
-    }
-
     fn approve(path: &str) -> Action {
         Action::Approve(path.into())
     }
@@ -782,42 +710,27 @@ mod tests {
     #[test]
     fn all_approved_runs_exactly_once() {
         let (mut mgr, mut state, pane) = queued(&["a", "b"], Path::new("/r"));
-        let auto = rules(true, true);
-        assert!(state.handle(&mut mgr, approve("a"), auto).is_none());
-        assert!(state.handle(&mut mgr, Action::Run, auto).is_none());
-        let job = state.handle(&mut mgr, approve("b"), auto);
+        let home = Path::new("h");
+        assert!(state.handle(&mut mgr, approve("a"), home).is_none());
+        let job = state.handle(&mut mgr, approve("b"), home);
         assert!(matches!(job, Some(Job::Run { pane: p, .. }) if p == pane));
-        for again in [approve("b"), Action::Run] {
-            assert!(state.handle(&mut mgr, again, auto).is_none());
-        }
-    }
-
-    #[test]
-    fn without_auto_execute_only_run_starts_the_command() {
-        let (mut mgr, mut state, _) = queued(&["a"], Path::new("/r"));
-        let manual = rules(false, true);
-        assert!(state.handle(&mut mgr, approve("a"), manual).is_none());
-        assert!(matches!(
-            state.handle(&mut mgr, Action::Run, manual),
-            Some(Job::Run { .. })
-        ));
-        assert!(state.handle(&mut mgr, Action::Run, manual).is_none());
+        assert!(state.handle(&mut mgr, approve("b"), home).is_none());
     }
 
     #[test]
     fn denial_needs_the_reason_and_is_told_on_one_line() {
         let (mut mgr, mut state, pane) = queued(&["a", "b"], Path::new("/r"));
-        let auto = rules(true, true);
-        state.handle(&mut mgr, approve("a"), auto);
-        state.handle(&mut mgr, Action::Deny("b".into()), auto);
-        assert!(state.handle(&mut mgr, Action::SubmitReason, auto).is_none());
+        let home = Path::new("h");
+        state.handle(&mut mgr, approve("a"), home);
+        state.handle(&mut mgr, Action::Deny("b".into()), home);
+        assert!(state.handle(&mut mgr, Action::SubmitReason, home).is_none());
         assert_eq!(state.status.as_deref(), Some("A reason is required"));
         state.key("x", Some("no\u{1b}pe"), false, false);
         assert_eq!(
             state.key("enter", None, false, false),
             Some(Action::SubmitReason)
         );
-        let job = state.handle(&mut mgr, Action::SubmitReason, auto).unwrap();
+        let job = state.handle(&mut mgr, Action::SubmitReason, home).unwrap();
         let (to, text) = state.finish(run_job(job)).unwrap();
         assert_eq!(to, pane);
         assert!(text.contains("- b: nope"), "{text}");
@@ -828,7 +741,7 @@ mod tests {
     #[test]
     fn stale_diff_results_are_dropped() {
         let (mut mgr, mut state, _) = queued(&["a", "b"], Path::new("/r"));
-        state.handle(&mut mgr, Action::Select("b".into()), rules(true, true));
+        state.handle(&mut mgr, Action::Select("b".into()), Path::new("h"));
         state.finish(Done::Diff {
             id: state.review_id.unwrap(),
             path: "a".into(),

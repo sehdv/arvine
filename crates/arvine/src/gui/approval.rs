@@ -109,7 +109,7 @@ impl ArvineView {
                 .child(
                     div()
                         .w(px(620.))
-                        .bg(t.bg_panel())
+                        .bg(t.bg_floating())
                         .border_1()
                         .border_color(t.border_focus())
                         .rounded(Radius::lg())

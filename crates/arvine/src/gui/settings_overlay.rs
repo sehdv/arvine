@@ -3,33 +3,9 @@ use std::time::Instant;
 use arvine_mux::review::ReviewMode;
 use gpui::{div, prelude::*, px, Context, MouseButton, Window};
 
-use crate::gui::overview::OverviewPage;
 use crate::gui::{panels, tooltips, ArvineView, STATUS_BAR_PX};
 use crate::shortcuts::{leader_hint, leader_live};
-use crate::theme::{save_ui_prefs, EditorChoice, GlassStyle, Radius, Space, Theme};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SettingsSection {
-    View,
-    Review,
-    Editor,
-    Worktrees,
-}
-
-const SECTIONS: [(SettingsSection, &str, &str); 4] = [
-    (SettingsSection::View, "settings-rail-view", "View"),
-    (SettingsSection::Review, "settings-rail-review", "Review"),
-    (
-        SettingsSection::Editor,
-        "settings-rail-editor",
-        "Editor & Openers",
-    ),
-    (
-        SettingsSection::Worktrees,
-        "settings-rail-worktrees",
-        "Worktrees",
-    ),
-];
+use crate::theme::{save_ui_prefs, GlassStyle, Radius, Space, Theme};
 
 /// Selectable row with a state dot; the house toggle.
 fn mode_row(
@@ -94,29 +70,14 @@ fn mode_row(
         )
 }
 
-fn caption(t: Theme, text: &'static str) -> gpui::Div {
-    div()
-        .text_size(px(10.))
-        .text_color(t.text_muted())
-        .child(text)
-}
-
-fn group(t: Theme, title: &'static str) -> gpui::Div {
-    div().flex().flex_col().gap(px(4.)).child(caption(t, title))
-}
-
 impl ArvineView {
-    fn save_prefs(&self) {
-        let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
-    }
-
-    fn set_review_mode(&mut self, mode: ReviewMode, cx: &mut Context<Self>) {
+    pub(super) fn set_review_mode(&mut self, mode: ReviewMode, cx: &mut Context<Self>) {
         self.theme.review_mode = mode;
         self.manager
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_review_mode(mode);
-        self.save_prefs();
+        let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
         cx.notify();
     }
 
@@ -176,7 +137,7 @@ impl ArvineView {
                     .child(
                         div()
                             .id("status-view-btn")
-                            .w(px(24.))
+                            .px(Space::xs())
                             .h(px(24.))
                             .flex_shrink_0()
                             .rounded(Radius::sm())
@@ -194,6 +155,7 @@ impl ArvineView {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(Space::xs())
                             .cursor_pointer()
                             .tooltip(tooltips::tip(t, "View Settings".to_string()))
                             .on_mouse_down(
@@ -201,7 +163,6 @@ impl ArvineView {
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.show_view_settings = !this.show_view_settings;
-                                    this.settings_section = SettingsSection::View;
                                     cx.notify();
                                 }),
                             )
@@ -209,7 +170,8 @@ impl ArvineView {
                                 t.text_primary(),
                                 t.text_muted(),
                                 16.0,
-                            )),
+                            ))
+                            .child("View"),
                     )
                     .child(status_left),
             )
@@ -430,150 +392,15 @@ impl ArvineView {
             )
     }
 
-    fn review_section(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn render_view_settings_popover(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
-        let mode = |id, label, value: ReviewMode| {
-            mode_row(t, id, "◇", label, t.review_mode == value).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.set_review_mode(value, cx)),
-            )
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(Space::md())
-            .child(
-                group(t, "REVIEW MODE")
-                    .child(mode("settings-review-no", "No", ReviewMode::No))
-                    .child(mode("settings-review-light", "Light", ReviewMode::Light))
-                    .child(mode("settings-review-heavy", "Heavy", ReviewMode::Heavy)),
-            )
-            .child(
-                group(t, "APPROVALS")
-                    .child(
-                        mode_row(
-                            t,
-                            "settings-deny-reason",
-                            "✎",
-                            "Require Deny Reason",
-                            t.require_deny_reason,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.theme.require_deny_reason = !this.theme.require_deny_reason;
-                                this.save_prefs();
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        mode_row(
-                            t,
-                            "settings-auto-execute",
-                            "▶",
-                            "Auto-Execute on Full Approval",
-                            t.auto_execute_approved,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.theme.auto_execute_approved =
-                                    !this.theme.auto_execute_approved;
-                                this.save_prefs();
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            )
-    }
-
-    fn editor_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let t = self.theme;
-        group(t, "PREFERRED EDITOR").children(
-            [
-                (
-                    "settings-editor-default",
-                    "System Default",
-                    EditorChoice::SystemDefault,
-                ),
-                ("settings-editor-vscode", "VS Code", EditorChoice::VsCode),
-                ("settings-editor-cursor", "Cursor", EditorChoice::Cursor),
-                ("settings-editor-zed", "Zed", EditorChoice::Zed),
-            ]
-            .map(|(id, label, value)| {
-                mode_row(t, id, "↗", label, t.preferred_editor == value).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.theme.preferred_editor = value;
-                        this.save_prefs();
-                        cx.notify();
-                    }),
-                )
-            }),
-        )
-    }
-
-    fn worktrees_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let t = self.theme;
-        group(t, "GIT WORKTREES")
-            .child(
-                mode_row(t, "settings-worktree-new", "+", "New Git Worktree", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.show_view_settings = false;
-                        this.spawn_worktree_workspace(window, cx);
-                    }),
-                ),
-            )
-            .child(
-                mode_row(
-                    t,
-                    "settings-worktree-manage",
-                    "⎇",
-                    "Worktree Manager",
-                    false,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.show_view_settings = false;
-                        this.overview_hover = false; // open, never toggle shut
-                        this.open_overview_page(OverviewPage::Worktrees, cx);
-                    }),
-                ),
-            )
-    }
-
-    pub(super) fn render_settings_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let t = self.theme;
-        let section = self.settings_section;
-        let rail = div()
-            .w(px(128.))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .children(SECTIONS.map(|(value, id, label)| {
-                mode_row(t, id, "›", label, section == value).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.settings_section = value;
-                        cx.notify();
-                    }),
-                )
-            }));
-        let content = match section {
-            SettingsSection::View => self.view_section(cx),
-            SettingsSection::Review => self.review_section(cx),
-            SettingsSection::Editor => self.editor_section(cx),
-            SettingsSection::Worktrees => self.worktrees_section(cx),
-        };
-
         let card = div()
             .id("view-settings-popover")
             .occlude()
-            .w(px(440.))
+            .w(px(228.))
+            // Shrinks and scrolls rather than leaving a short window.
+            .min_h(px(0.))
+            .overflow_y_scroll()
             .p(Space::md())
             .rounded(Radius::lg())
             .bg(t.bg_floating())
@@ -609,7 +436,7 @@ impl ArvineView {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.text_primary())
-                                    .child("Settings"),
+                                    .child("View Settings"),
                             ),
                     )
                     .child(
@@ -632,15 +459,7 @@ impl ArvineView {
                             .child("✕"),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(Space::md())
-                    .child(rail)
-                    .child(content.flex_1().min_w(px(0.))),
-            );
+            .child(self.view_section(cx));
 
         div()
             .id("view-settings-backdrop")
@@ -650,8 +469,12 @@ impl ArvineView {
             .left(px(0.))
             .size_full()
             .flex()
-            .items_center()
-            .justify_center()
+            .flex_col()
+            .justify_end()
+            .items_start()
+            .pl(Space::sm())
+            .pt(Space::sm())
+            .pb(px(STATUS_BAR_PX + 8.0))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,

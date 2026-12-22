@@ -1,9 +1,9 @@
+use arvine_mux::review::ReviewMode;
 use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window, WindowControlArea};
 
-use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage};
+use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Section};
 use crate::gui::panels::render_arvine_mark;
-use crate::gui::settings_overlay::SettingsSection;
 use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
 use crate::gui::ArvineView;
 use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
@@ -22,6 +22,7 @@ enum MenuItem {
     Zoom,
     Frosted,
     Overview,
+    Review,
     ViewSettings,
     Zen,
     Barn,
@@ -83,7 +84,8 @@ const SECTIONS: [(&str, &[Row]); 4] = [
                 "Frosted Glass",
                 Some(AppShortcut::ToggleFrost),
             ),
-            (MenuItem::ViewSettings, "⚙", "Settings", None),
+            (MenuItem::Review, "✓", "Review", None),
+            (MenuItem::ViewSettings, "⚙", "View Settings", None),
             (
                 MenuItem::Zen,
                 "▣",
@@ -107,11 +109,22 @@ const SECTIONS: [(&str, &[Row]); 4] = [
     ("APP", &[(MenuItem::Quit, "✕", "Quit arvine", None)]),
 ];
 
+const MENU_TOP: f32 = 40.;
+
+/// Tallest the menu can be and still leave a small gap above the window's bottom edge.
+fn menu_max_height(viewport_h: f32) -> f32 {
+    (viewport_h - MENU_TOP - 8.).max(0.)
+}
+
 impl ArvineView {
     fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             MenuItem::NewWorkspace => self.spawn_new_workspace(window, cx),
-            MenuItem::NewWorktree => self.spawn_worktree_workspace(window, cx),
+            // Opens its flyout; the menu stays open.
+            MenuItem::NewWorktree => {
+                self.spawn_worktree_workspace(window, cx);
+                return;
+            }
             MenuItem::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
             MenuItem::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
             MenuItem::Sync => self.sync_input = !self.sync_input,
@@ -121,12 +134,16 @@ impl ArvineView {
                 self.overview_mode = toggle_overview_mode(self.overview_mode, self.zen_mode);
                 self.overview_hover = false;
             }
-            MenuItem::ViewSettings => {
-                self.show_view_settings = !self.show_view_settings;
-                self.settings_section = SettingsSection::View;
+            // Opens its flyout; the menu stays open.
+            MenuItem::Review => {
+                self.show_review_flyout = true;
+                self.worktree_input = None;
+                cx.notify();
+                return;
             }
+            MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
             MenuItem::Zen => self.toggle_zen_mode(),
-            MenuItem::Barn => self.open_overview_page(OverviewPage::Barn, cx),
+            MenuItem::Barn => self.open_overview_section(Section::Barn, cx),
             MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),
             MenuItem::Quit => cx.quit(),
         }
@@ -144,7 +161,10 @@ impl ArvineView {
             MenuItem::ViewSettings => self.show_view_settings,
             MenuItem::Zen => self.zen_mode,
             MenuItem::Barn => {
-                ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Barn
+                ov_enabled
+                    && self.overview_hover
+                    && self.overview_page == OverviewPage::Home
+                    && self.overview_expanded.contains(&Section::Barn)
             }
             MenuItem::Diff => {
                 ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Diff
@@ -259,6 +279,8 @@ impl ArvineView {
                                 cx.listener(|this, _, _, cx| {
                                     this.show_menu =
                                         menu_after(this.show_menu, MenuEvent::TriggerClick);
+                                    this.show_review_flyout = false;
+                                    this.worktree_input = None;
                                     cx.notify();
                                 }),
                             )
@@ -473,7 +495,11 @@ impl ArvineView {
             .into_any_element()
     }
 
-    pub(super) fn render_menu_dropdown(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_menu_dropdown(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let t = self.theme;
         let mode_badge = if !t.frosted {
             "Solid".to_string()
@@ -486,8 +512,14 @@ impl ArvineView {
         let mut panel = div()
             .id("app-menu-dropdown")
             .absolute()
-            .top(px(40.))
+            .top(px(MENU_TOP))
             .left(Space::md())
+            .max_h(px(menu_max_height(f32::from(
+                window.viewport_size().height,
+            ))))
+            .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .occlude()
             .w(px(296.))
             .p(Space::sm())
             .rounded(Radius::lg())
@@ -539,7 +571,7 @@ impl ArvineView {
             );
         for (sec_idx, (title, items)) in SECTIONS.into_iter().enumerate() {
             if sec_idx > 0 {
-                panel = panel.child(div().h(px(1.)).my(px(4.)).bg(t.border()));
+                panel = panel.child(div().h(px(1.)).flex_shrink_0().my(px(4.)).bg(t.border()));
             }
             panel = panel.child(
                 div()
@@ -552,8 +584,11 @@ impl ArvineView {
             for (item, glyph, label, keys) in items.iter().copied() {
                 let is_quit = matches!(item, MenuItem::Quit);
                 let live = self.menu_item_live(item);
+                let is_review = matches!(item, MenuItem::Review);
                 panel = panel.child(
                     div()
+                        .id(label)
+                        .relative()
                         .px(Space::sm())
                         .py(px(5.))
                         .rounded(Radius::sm())
@@ -613,6 +648,25 @@ impl ArvineView {
                                     )
                                 }),
                         )
+                        .when(is_review, |el| {
+                            el.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.show_review_flyout = true;
+                                    this.worktree_input = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(div().text_color(t.text_muted()).child("›"))
+                            .when(self.show_review_flyout, |el| {
+                                el.child(self.render_review_flyout(cx))
+                            })
+                        })
+                        .when(matches!(item, MenuItem::NewWorktree), |el| {
+                            el.child(div().text_color(t.text_muted()).child("›"))
+                                .when(self.worktree_input.is_some(), |el| {
+                                    el.child(self.render_worktree_flyout())
+                                })
+                        })
                         .when_some(keys.and_then(chord_label), |el, sc| {
                             el.child(
                                 div()
@@ -645,5 +699,81 @@ impl ArvineView {
             )
             .child(panel)
             .into_any_element()
+    }
+
+    /// Review mode choices, beside the Review row and kept inside the window.
+    fn render_review_flyout(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let rows = [
+            ("menu-review-no", "No review", ReviewMode::No),
+            ("menu-review-light", "Light review", ReviewMode::Light),
+            ("menu-review-heavy", "Heavy review", ReviewMode::Heavy),
+        ]
+        .map(|(id, label, mode)| {
+            div()
+                .id(id)
+                .px(Space::sm())
+                .py(px(5.))
+                .rounded(Radius::sm())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(Space::sm())
+                .text_color(t.text_primary())
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_card_active()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.show_menu = menu_after(this.show_menu, MenuEvent::ItemActivated);
+                        this.set_review_mode(mode, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(14.))
+                        .when(t.review_mode == mode, |el| el.child("✓")),
+                )
+                .child(label)
+        });
+        let flyout = div()
+            .id("menu-review-flyout")
+            .occlude()
+            .ml(Space::md())
+            .w(px(160.))
+            .p(Space::xs())
+            .rounded(Radius::lg())
+            .bg(t.bg_dropdown())
+            .border_1()
+            .border_color(t.border_focus())
+            .flex()
+            .flex_col()
+            .children(rows);
+        beside_row(flyout)
+    }
+}
+
+/// Puts `flyout` beside the menu row it is a child of, kept inside the window.
+pub(super) fn beside_row(flyout: impl IntoElement) -> gpui::Div {
+    // Deferred so the menu's scroll area does not clip it.
+    div()
+        .absolute()
+        .top(px(0.))
+        .left(gpui::relative(1.))
+        .child(gpui::deferred(
+            gpui::anchored().snap_to_window().child(flyout),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_height_stays_inside_the_window() {
+        assert_eq!(menu_max_height(600.), 552.);
+        assert!(MENU_TOP + menu_max_height(600.) < 600.);
+        assert_eq!(menu_max_height(20.), 0.);
     }
 }

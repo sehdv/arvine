@@ -397,6 +397,25 @@ pub fn check_removable(target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// [`check_removable`], also for a registered worktree whose folder is gone: that one is looked up
+/// from `main`, and only a lock (or being the main worktree) keeps its registration.
+pub fn check_removal(main: &Path, target: &Path) -> Result<(), String> {
+    if !matches!(target.try_exists(), Ok(false)) {
+        return check_removable(target);
+    }
+    let entry = list_worktrees(main)?
+        .into_iter()
+        .find(|w| w.path == target)
+        .ok_or_else(|| "not a registered worktree".to_string())?;
+    if entry.is_main {
+        return Err("cannot remove main worktree".to_string());
+    }
+    if entry.locked {
+        return Err("worktree is locked".to_string());
+    }
+    Ok(())
+}
+
 /// `git worktree remove` deletes the files before it fails on a directory Windows holds open, so
 /// first prove the directory can be renamed, which Windows refuses while anything is inside it.
 fn ensure_not_in_use(target: &Path) -> Result<(), String> {
@@ -415,12 +434,6 @@ fn ensure_not_in_use(target: &Path) -> Result<(), String> {
             probe.display()
         )
     })
-}
-
-pub fn prune_worktrees(cwd: &Path) -> Result<(), String> {
-    let root = primary_repo_root(cwd).ok_or_else(|| "not inside a git repository".to_string())?;
-    run_git(&root, &["worktree", "prune"])?;
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
