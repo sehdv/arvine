@@ -38,6 +38,7 @@ fn ui_prefs_backwards_compatible_with_legacy_json_and_clamps_opacity() {
             opacity_pct: DEFAULT_OPACITY_PCT,
             glass_style: GlassStyle::FrostedLiquid,
             review_mode: ReviewMode::No,
+            ..UiPrefs::default()
         }
     );
 
@@ -49,6 +50,7 @@ fn ui_prefs_backwards_compatible_with_legacy_json_and_clamps_opacity() {
             opacity_pct: raw_pct,
             glass_style: GlassStyle::Liquid,
             review_mode: ReviewMode::Heavy,
+            ..UiPrefs::default()
         };
         let theme = Theme::from_prefs(prefs);
         assert!(theme.opacity_pct <= 100);

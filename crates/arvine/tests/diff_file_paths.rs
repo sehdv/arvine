@@ -42,6 +42,10 @@ mod gui {
         pub diff_tab: diff_view::DiffTab,
     }
 
+    #[allow(dead_code)] // only the icons these views draw are used here
+    #[path = "../src/gui/icons.rs"]
+    mod icons;
+
     #[path = "../src/gui/diff_view.rs"]
     pub mod diff_view;
 }

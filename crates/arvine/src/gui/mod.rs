@@ -4,6 +4,7 @@ mod code_peek;
 pub mod cwd;
 mod diff_view;
 pub mod feed_view;
+mod icons;
 mod menu;
 mod mouse;
 use mouse::wire_pane_mouse;
@@ -178,8 +179,14 @@ impl ArvineView {
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let theme = Theme::from_prefs(prefs);
+        let mut theme = Theme::from_prefs(prefs);
+        settings_overlay::apply_appearance(&mut theme, cx);
         window.set_background_appearance(theme.window_background());
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.theme.resolve(window.appearance());
+            cx.notify();
+        })
+        .detach();
 
         // Sleep until a PTY or the mux signals; the 16ms pause coalesces bursts to <= 60 redraws/s.
         let loop_wake = wake.clone();
@@ -1099,7 +1106,7 @@ impl ArvineView {
                 let border_color = if has_notif {
                     t.notify()
                 } else if self.sync_input {
-                    crate::theme::warm_orange(0x99)
+                    t.warm_orange(0x99)
                 } else if is_focused {
                     t.border_focus()
                 } else {
@@ -1109,7 +1116,7 @@ impl ArvineView {
                 let dot_color = if has_notif {
                     t.notify()
                 } else if is_pulsing {
-                    crate::theme::warm_yellow(0xff)
+                    t.warm_yellow(0xff)
                 } else if alive {
                     t.diff_add()
                 } else {
@@ -1253,7 +1260,11 @@ impl Render for ArvineView {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| this.spawn_new_workspace(window, cx)),
                         )
-                        .child("+ New workspace"),
+                        .flex()
+                        .items_center()
+                        .gap(Space::xs())
+                        .child(icons::icon(icons::PLUS, 14., t.text_primary()))
+                        .child("New workspace"),
                 )
                 .child(format!(
                     "or press {}",
@@ -1415,26 +1426,28 @@ impl Render for ArvineView {
 pub fn launch_gui(home: PathBuf) -> Result<(), String> {
     let prefs = load_ui_prefs(&home);
     let initial_bg = Theme::from_prefs(prefs).window_background();
-    Application::with_platform(gpui_platform::current_platform(false)).run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1400.), px(880.)), cx);
-        let h = home.clone();
-        cx.spawn(async move |cx| {
-            let _ = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_background: initial_bg,
-                        titlebar: Some(TitlebarOptions {
-                            appears_transparent: true,
+    Application::with_platform(gpui_platform::current_platform(false))
+        .with_assets(icons::Assets)
+        .run(move |cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(1400.), px(880.)), cx);
+            let h = home.clone();
+            cx.spawn(async move |cx| {
+                let _ = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            window_background: initial_bg,
+                            titlebar: Some(TitlebarOptions {
+                                appears_transparent: true,
+                                ..Default::default()
+                            }),
                             ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    move |window, cx| cx.new(|cx| ArvineView::new(h, prefs, window, cx)),
-                )
-                .await;
-        })
-        .detach();
-    });
+                        },
+                        move |window, cx| cx.new(|cx| ArvineView::new(h, prefs, window, cx)),
+                    )
+                    .await;
+            })
+            .detach();
+        });
     Ok(())
 }

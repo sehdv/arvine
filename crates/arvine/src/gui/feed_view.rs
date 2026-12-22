@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use arvine_mux::barn::BarnEntry;
 use gpui::{div, prelude::*, px, Context, MouseButton};
 
-use crate::gui::ArvineView;
-use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
+use crate::gui::{icons, ArvineView};
+use crate::theme::{Radius, Space, Theme};
 
 pub const FEED_PREFIX: &str = "feed/";
 pub const MAX_SUMMARY_CHARS: usize = 120;
@@ -20,18 +20,18 @@ pub enum FeedOutcome {
 }
 
 impl FeedOutcome {
-    pub fn glyph(self) -> &'static str {
+    pub fn icon(self) -> &'static str {
         match self {
-            Self::Requested => "⋯",
-            Self::Ok => "✓",
-            Self::Failed => "✗",
-            Self::Unknown => "·",
+            Self::Requested => icons::ELLIPSIS,
+            Self::Ok => icons::CHECK,
+            Self::Failed => icons::CLOSE,
+            Self::Unknown => icons::DOT,
         }
     }
 
     pub fn color(self, t: Theme) -> gpui::Rgba {
         match self {
-            Self::Requested => warm_yellow(0xff),
+            Self::Requested => t.warm_yellow(0xff),
             Self::Ok => t.diff_add(),
             Self::Failed => t.diff_del(),
             Self::Unknown => t.text_muted(),
@@ -248,19 +248,14 @@ pub(super) fn render_feed_section(
                     .items_start()
                     .gap(Space::xs())
                     .font_family("Consolas")
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(r.outcome.color(t))
-                            .child(r.outcome.glyph()),
-                    )
+                    .child(icons::icon(r.outcome.icon(), 12., r.outcome.color(t)))
                     .child(
                         div()
                             .flex_shrink_0()
                             .px(px(4.))
                             .rounded(Radius::sm())
                             .bg(t.bg_base())
-                            .text_color(warm_orange(0xff))
+                            .text_color(t.warm_orange(0xff))
                             .child(r.tool),
                     )
                     .child(
@@ -352,8 +347,8 @@ mod tests {
                 FeedOutcome::Unknown
             ]
         );
-        let g: Vec<_> = o.iter().map(|o| o.glyph()).collect();
-        assert_eq!(g, ["✗", "⋯", "✓", "·"]);
+        let g: Vec<_> = o.iter().map(|o| o.icon()).collect();
+        assert_eq!(g, [icons::CLOSE, icons::ELLIPSIS, icons::CHECK, icons::DOT]);
     }
 
     #[test]
@@ -448,7 +443,7 @@ mod tests {
         let t = Theme::from_frosted(false);
         assert_eq!(FeedOutcome::Ok.color(t), t.diff_add());
         assert_eq!(FeedOutcome::Failed.color(t), t.diff_del());
-        assert_eq!(FeedOutcome::Requested.color(t), warm_yellow(0xff));
+        assert_eq!(FeedOutcome::Requested.color(t), t.warm_yellow(0xff));
         assert_eq!(FeedOutcome::Unknown.color(t), t.text_muted());
     }
 }

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use arvine_mux::review::ReviewMode;
-use gpui::{px, rgba, Pixels, Rgba, WindowBackgroundAppearance};
+use gpui::{px, rgba, Pixels, Rgba, WindowAppearance, WindowBackgroundAppearance};
 use serde::{Deserialize, Serialize};
 
 /// Astryx-inspired semantic spacing tokens (no arbitrary magic pixels in components).
@@ -59,6 +59,25 @@ pub enum GlassStyle {
     Liquid,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+    Auto,
+}
+
+impl Appearance {
+    /// What to force on the OS window; `None` follows the system.
+    pub fn window_override(self) -> Option<WindowAppearance> {
+        match self {
+            Self::Dark => Some(WindowAppearance::Dark),
+            Self::Light => Some(WindowAppearance::Light),
+            Self::Auto => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
@@ -66,6 +85,7 @@ pub struct UiPrefs {
     pub opacity_pct: u8,
     pub glass_style: GlassStyle,
     pub review_mode: ReviewMode,
+    pub appearance: Appearance,
 }
 
 impl Default for UiPrefs {
@@ -75,6 +95,7 @@ impl Default for UiPrefs {
             opacity_pct: DEFAULT_OPACITY_PCT,
             glass_style: GlassStyle::FrostedLiquid,
             review_mode: ReviewMode::No,
+            appearance: Appearance::Dark,
         }
     }
 }
@@ -89,6 +110,9 @@ pub struct Theme {
     pub glass_style: GlassStyle,
     // Not visual: carried so that saving through `to_prefs` never resets them.
     pub review_mode: ReviewMode,
+    pub appearance: Appearance,
+    /// `appearance` resolved against the system; see [`Theme::resolve`].
+    pub light: bool,
 }
 
 /// 92% of 255, rounded up.
@@ -119,6 +143,29 @@ const DIFF_ADD_HEX: u32 = 0x73c991;
 const DIFF_DEL_HEX: u32 = 0xe06c75;
 const DIFF_HUNK_HEX: u32 = 0xa3a3a3;
 
+// Light mode: warm off-white base, white cards, near-black text.
+const LIGHT_BG_BASE_HEX: u32 = 0xf2f2f0;
+const LIGHT_BG_CHROME_HEX: u32 = 0xf7f7f5;
+const LIGHT_BG_SURFACE_HEX: u32 = 0xffffff;
+const LIGHT_BG_CARD_ACTIVE_HEX: u32 = 0xe9e9e6;
+const LIGHT_BORDER_HEX: u32 = 0xdededb;
+const LIGHT_BORDER_FOCUS_HEX: u32 = 0x9a9a96;
+const LIGHT_TEXT_PRIMARY_HEX: u32 = 0x1a1a1a;
+const LIGHT_TEXT_SECONDARY_HEX: u32 = 0x454545;
+const LIGHT_TEXT_MUTED_HEX: u32 = 0x6b6b68;
+const LIGHT_NOTIFY_HEX: u32 = 0x262626;
+const LIGHT_ORANGE_HEX: u32 = 0xc2560c;
+const LIGHT_YELLOW_HEX: u32 = 0x8a6a00;
+const LIGHT_DIFF_ADD_HEX: u32 = 0x1a7f37;
+const LIGHT_DIFF_DEL_HEX: u32 = 0xc0343f;
+const LIGHT_DIFF_HUNK_HEX: u32 = 0x66665f;
+const LIGHT_SELECTION_HEX: u32 = 0xc9d8ee;
+
+const LIGHT_ANSI16: [u32; 16] = [
+    0x1a1a1a, 0xc0343f, 0x1a7f37, 0x8a6100, 0x1f63c4, 0x9a36b5, 0x0e7480, 0x5c5c5c, // normal
+    0x6a6a66, 0xcc2430, 0x22803a, 0x946200, 0x2a6fd0, 0xa644c2, 0x0f7a87, 0x505050, // bright
+];
+
 impl Theme {
     pub fn from_frosted(frosted: bool) -> Self {
         Self::from_prefs(UiPrefs {
@@ -133,6 +180,28 @@ impl Theme {
             opacity_pct: prefs.opacity_pct.min(100),
             glass_style: prefs.glass_style,
             review_mode: prefs.review_mode,
+            appearance: prefs.appearance,
+            light: prefs.appearance == Appearance::Light,
+        }
+    }
+
+    /// Picks light or dark; only `Auto` looks at `system`.
+    pub fn resolve(&mut self, system: WindowAppearance) {
+        self.light = match self.appearance {
+            Appearance::Dark => false,
+            Appearance::Light => true,
+            Appearance::Auto => matches!(
+                system,
+                WindowAppearance::Light | WindowAppearance::VibrantLight
+            ),
+        };
+    }
+
+    fn pick(&self, dark: u32, light: u32) -> u32 {
+        if self.light {
+            light
+        } else {
+            dark
         }
     }
 
@@ -142,6 +211,7 @@ impl Theme {
             opacity_pct: self.opacity_pct.min(100),
             glass_style: self.glass_style,
             review_mode: self.review_mode,
+            appearance: self.appearance,
         }
     }
 
@@ -161,14 +231,24 @@ impl Theme {
             return 0xff;
         }
         let pct = self.opacity_pct.saturating_add(boost_pct).min(100);
-        ((u16::from(pct) * 255) / 100) as u8
+        (((u16::from(pct) * 255) / 100) as u8).max(self.min_alpha())
+    }
+
+    /// Light surfaces stay nearly opaque: dark text must read over whatever is behind.
+    fn min_alpha(&self) -> u8 {
+        if self.light {
+            FLOATING_MIN_ALPHA
+        } else {
+            0
+        }
     }
 
     pub fn bg_base_alpha(&self) -> u8 {
         if !self.frosted {
             return 0xff;
         }
-        ((u32::from(self.opacity_pct.min(100)) * 255 * 45) / 10_000) as u8
+        let alpha = (u32::from(self.opacity_pct.min(100)) * 255 * 45) / 10_000;
+        (alpha as u8).max(self.min_alpha())
     }
 
     pub fn bg_sidebar_alpha(&self) -> u8 {
@@ -180,90 +260,188 @@ impl Theme {
     }
 
     pub fn bg_base(&self) -> Rgba {
-        with_alpha(BG_BASE_HEX, self.bg_base_alpha())
+        with_alpha(
+            self.pick(BG_BASE_HEX, LIGHT_BG_BASE_HEX),
+            self.bg_base_alpha(),
+        )
     }
 
     pub fn bg_menubar(&self) -> Rgba {
-        with_alpha(BG_MENUBAR_HEX, self.scaled_alpha(6))
+        with_alpha(
+            self.pick(BG_MENUBAR_HEX, LIGHT_BG_CHROME_HEX),
+            self.scaled_alpha(6),
+        )
     }
 
     pub fn bg_sidebar(&self) -> Rgba {
-        with_alpha(BG_SIDEBAR_HEX, self.bg_sidebar_alpha())
+        with_alpha(
+            self.pick(BG_SIDEBAR_HEX, LIGHT_BG_CHROME_HEX),
+            self.bg_sidebar_alpha(),
+        )
     }
 
     pub fn bg_panel(&self) -> Rgba {
-        with_alpha(BG_PANEL_HEX, self.scaled_alpha(12))
+        with_alpha(
+            self.pick(BG_PANEL_HEX, LIGHT_BG_SURFACE_HEX),
+            self.scaled_alpha(12),
+        )
     }
 
     /// Dropdown menus & tooltips stay opaque so underlying text remains crisp.
     pub fn bg_dropdown(&self) -> Rgba {
-        with_alpha(BG_PANEL_HEX, 0xff)
+        with_alpha(self.pick(BG_PANEL_HEX, LIGHT_BG_SURFACE_HEX), 0xff)
     }
 
     /// Floating glass panels (Overview, View Settings, Command Palette) keep only a hint of
     /// translucency in glass modes so their text never competes with what is underneath.
     pub fn bg_floating(&self) -> Rgba {
-        with_alpha(BG_PANEL_HEX, self.scaled_alpha(24).max(FLOATING_MIN_ALPHA))
+        with_alpha(
+            self.pick(BG_PANEL_HEX, LIGHT_BG_SURFACE_HEX),
+            self.scaled_alpha(24).max(FLOATING_MIN_ALPHA),
+        )
     }
 
     pub fn bg_pane(&self) -> Rgba {
-        with_alpha(BG_PANE_HEX, self.bg_pane_alpha())
+        with_alpha(
+            self.pick(BG_PANE_HEX, LIGHT_BG_SURFACE_HEX),
+            self.bg_pane_alpha(),
+        )
     }
 
     pub fn bg_header(&self) -> Rgba {
-        with_alpha(BG_HEADER_HEX, self.scaled_alpha(4))
+        with_alpha(
+            self.pick(BG_HEADER_HEX, LIGHT_BG_CHROME_HEX),
+            self.scaled_alpha(4),
+        )
     }
 
     pub fn bg_card(&self) -> Rgba {
-        with_alpha(BG_CARD_HEX, self.scaled_alpha(6))
+        with_alpha(
+            self.pick(BG_CARD_HEX, LIGHT_BG_SURFACE_HEX),
+            self.scaled_alpha(6),
+        )
     }
 
     pub fn bg_card_active(&self) -> Rgba {
-        with_alpha(BG_CARD_ACTIVE_HEX, self.scaled_alpha(18))
+        with_alpha(
+            self.pick(BG_CARD_ACTIVE_HEX, LIGHT_BG_CARD_ACTIVE_HEX),
+            self.scaled_alpha(18),
+        )
     }
 
     pub fn border(&self) -> Rgba {
         if self.frosted {
-            rgba(0xffffff1c)
+            with_alpha(self.pick(0xffffff, 0x000000), 0x1c)
         } else {
-            with_alpha(BORDER_HEX, 0xff)
+            with_alpha(self.pick(BORDER_HEX, LIGHT_BORDER_HEX), 0xff)
         }
     }
 
     pub fn border_focus(&self) -> Rgba {
         if self.frosted {
-            rgba(0xffffff52)
+            with_alpha(self.pick(0xffffff, 0x000000), 0x52)
         } else {
-            with_alpha(BORDER_FOCUS_HEX, 0xff)
+            with_alpha(self.pick(BORDER_FOCUS_HEX, LIGHT_BORDER_FOCUS_HEX), 0xff)
         }
     }
 
     pub fn text_primary(&self) -> Rgba {
-        with_alpha(TEXT_PRIMARY_HEX, 0xff)
+        with_alpha(self.pick(TEXT_PRIMARY_HEX, LIGHT_TEXT_PRIMARY_HEX), 0xff)
     }
 
     pub fn text_secondary(&self) -> Rgba {
-        with_alpha(TEXT_SECONDARY_HEX, 0xff)
+        with_alpha(
+            self.pick(TEXT_SECONDARY_HEX, LIGHT_TEXT_SECONDARY_HEX),
+            0xff,
+        )
     }
 
     pub fn text_muted(&self) -> Rgba {
-        with_alpha(TEXT_MUTED_HEX, 0xff)
+        with_alpha(self.pick(TEXT_MUTED_HEX, LIGHT_TEXT_MUTED_HEX), 0xff)
     }
 
     pub fn notify(&self) -> Rgba {
-        with_alpha(NOTIFY_HEX, 0xff)
+        with_alpha(self.pick(NOTIFY_HEX, LIGHT_NOTIFY_HEX), 0xff)
     }
 
     pub fn diff_add(&self) -> Rgba {
-        with_alpha(DIFF_ADD_HEX, 0xff)
+        with_alpha(self.pick(DIFF_ADD_HEX, LIGHT_DIFF_ADD_HEX), 0xff)
     }
 
     pub fn diff_del(&self) -> Rgba {
-        with_alpha(DIFF_DEL_HEX, 0xff)
+        with_alpha(self.pick(DIFF_DEL_HEX, LIGHT_DIFF_DEL_HEX), 0xff)
     }
 
     pub fn diff_hunk(&self) -> Rgba {
-        with_alpha(DIFF_HUNK_HEX, 0xff)
+        with_alpha(self.pick(DIFF_HUNK_HEX, LIGHT_DIFF_HUNK_HEX), 0xff)
+    }
+
+    /// Warm orange (unread, sync) at the given alpha.
+    pub fn warm_orange(&self, alpha: u8) -> Rgba {
+        with_alpha(self.pick(WARM_ORANGE_HEX, LIGHT_ORANGE_HEX), alpha)
+    }
+
+    /// Warm yellow (activity pulse) at the given alpha.
+    pub fn warm_yellow(&self, alpha: u8) -> Rgba {
+        with_alpha(self.pick(WARM_YELLOW_HEX, LIGHT_YELLOW_HEX), alpha)
+    }
+
+    pub fn diff_add_bg(&self) -> Rgba {
+        with_alpha(self.pick(DIFF_ADD_HEX, LIGHT_DIFF_ADD_HEX), 0x1a)
+    }
+
+    pub fn diff_del_bg(&self) -> Rgba {
+        with_alpha(self.pick(DIFF_DEL_HEX, LIGHT_DIFF_DEL_HEX), 0x1a)
+    }
+
+    /// Dimming layer behind a modal whose dark-mode strength is `alpha`.
+    pub fn scrim(&self, alpha: u8) -> Rgba {
+        with_alpha(0x000000, if self.light { alpha / 3 } else { alpha })
+    }
+
+    /// Fill of the top facet of the View icon.
+    pub fn glass_fill(&self) -> Rgba {
+        with_alpha(self.pick(0xffffff, 0x000000), self.pick(0x38, 0x1c) as u8)
+    }
+
+    /// Terminal text color to draw on `bg`: programs pick colors for dark terminals, so light
+    /// mode swaps an unreadable one for near-black or near-white. Dark mode never changes it.
+    pub fn readable(&self, fg: Rgba, bg: Rgba) -> Rgba {
+        if !self.light || contrast(fg, bg) >= 3.0 {
+            return fg;
+        }
+        let dark = self.text_primary();
+        let pale = with_alpha(LIGHT_BG_SURFACE_HEX, 0xff);
+        if contrast(dark, bg) >= contrast(pale, bg) {
+            dark
+        } else {
+            pale
+        }
+    }
+
+    /// (background, text) of selected terminal cells.
+    pub fn selection(&self) -> (Rgba, Rgba) {
+        if self.light {
+            (with_alpha(LIGHT_SELECTION_HEX, 0xff), self.text_primary())
+        } else {
+            (self.border_focus(), self.bg_base())
+        }
+    }
+
+    pub fn cursor(&self) -> Rgba {
+        // Translucent so the glyph under the cursor stays readable.
+        Rgba {
+            a: if self.light { 0.35 } else { 0.5 },
+            ..self.text_primary()
+        }
+    }
+
+    /// One of the 16 named terminal colors.
+    pub fn ansi(&self, index: u8) -> Rgba {
+        let i = usize::from(index & 15);
+        let (r, g, b) = arvine_pty::ANSI16[i];
+        let dark = u32::from_be_bytes([0, r, g, b]);
+        with_alpha(self.pick(dark, LIGHT_ANSI16[i]), 0xff)
     }
 
     /// Exposed for automated tests verifying zero blue/color tint on structural surfaces.
@@ -286,14 +464,30 @@ impl Theme {
     }
 }
 
-/// Warm orange (unread, sync) at the given alpha.
+/// Dark-mode warm orange; the UI uses [`Theme::warm_orange`].
 pub fn warm_orange(alpha: u8) -> Rgba {
     with_alpha(WARM_ORANGE_HEX, alpha)
 }
 
-/// Warm yellow (activity pulse) at the given alpha.
+/// Dark-mode warm yellow; the UI uses [`Theme::warm_yellow`].
 pub fn warm_yellow(alpha: u8) -> Rgba {
     with_alpha(WARM_YELLOW_HEX, alpha)
+}
+
+/// WCAG contrast ratio of two colors, ignoring alpha.
+fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let luminance = |c: Rgba| {
+        let lin = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 fn with_alpha(rgb_hex: u32, alpha: u8) -> Rgba {
@@ -394,5 +588,133 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn themed(appearance: Appearance) -> Theme {
+        Theme::from_prefs(UiPrefs {
+            appearance,
+            ..UiPrefs::default()
+        })
+    }
+
+    #[test]
+    fn appearance_defaults_to_dark_persists_and_falls_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |json: &str| {
+            std::fs::write(dir.path().join("ui.json"), json).expect("write");
+            load_ui_prefs(dir.path())
+        };
+        assert_eq!(load(r#"{"frosted":true}"#).appearance, Appearance::Dark);
+        let bad = load(r#"{"appearance":"Sepia","frosted":true}"#);
+        assert_eq!((bad.appearance, bad.frosted), (Appearance::Dark, true));
+        for appearance in [Appearance::Dark, Appearance::Light, Appearance::Auto] {
+            let mut theme = themed(appearance);
+            theme.review_mode = ReviewMode::Heavy;
+            save_ui_prefs(dir.path(), &theme.to_prefs()).expect("save");
+            assert_eq!(load_ui_prefs(dir.path()).appearance, appearance);
+        }
+    }
+
+    #[test]
+    fn only_auto_follows_the_system() {
+        use WindowAppearance::{Dark, Light, VibrantDark, VibrantLight};
+        for system in [Dark, Light, VibrantDark, VibrantLight] {
+            let resolved = |a| {
+                let mut t = themed(a);
+                t.resolve(system);
+                t.light
+            };
+            assert!(!resolved(Appearance::Dark));
+            assert!(resolved(Appearance::Light));
+            assert_eq!(
+                resolved(Appearance::Auto),
+                matches!(system, Light | VibrantLight)
+            );
+        }
+        assert_eq!(Appearance::Auto.window_override(), None);
+        assert_eq!(Appearance::Light.window_override(), Some(Light));
+        assert_eq!(Appearance::Dark.window_override(), Some(Dark));
+    }
+
+    #[test]
+    fn light_text_and_terminal_colors_are_readable() {
+        let t = themed(Appearance::Light);
+        let mut colors = vec![
+            t.text_primary(),
+            t.text_secondary(),
+            t.text_muted(),
+            t.notify(),
+            t.warm_orange(0xff),
+            t.warm_yellow(0xff),
+            t.diff_add(),
+            t.diff_del(),
+            t.diff_hunk(),
+        ];
+        colors.extend((0..16).map(|i| t.ansi(i)));
+        for (n, color) in colors.into_iter().enumerate() {
+            for bg in [t.bg_base(), t.bg_pane()] {
+                assert!(contrast(color, bg) >= 3.0, "color {n}: {color:?} on {bg:?}");
+            }
+        }
+        let (bg, fg) = t.selection();
+        assert!(contrast(fg, bg) >= 3.0);
+    }
+
+    #[test]
+    fn light_glass_surfaces_stay_readable_over_black() {
+        for glass_style in [GlassStyle::FrostedLiquid, GlassStyle::Liquid] {
+            for opacity_pct in 0..=100 {
+                let t = Theme::from_prefs(UiPrefs {
+                    frosted: true,
+                    glass_style,
+                    opacity_pct,
+                    appearance: Appearance::Light,
+                    ..UiPrefs::default()
+                });
+                let surfaces = [
+                    t.bg_base(),
+                    t.bg_pane(),
+                    t.bg_sidebar(),
+                    t.bg_menubar(),
+                    t.bg_header(),
+                    t.bg_panel(),
+                ];
+                let mut texts = vec![t.text_primary(), t.text_secondary(), t.text_muted()];
+                texts.extend((0..16).map(|i| t.ansi(i)));
+                for s in surfaces {
+                    let over_black = Rgba {
+                        r: s.r * s.a,
+                        g: s.g * s.a,
+                        b: s.b * s.a,
+                        a: 1.0,
+                    };
+                    for c in &texts {
+                        let ratio = contrast(*c, over_black);
+                        assert!(ratio >= 3.0, "{opacity_pct}% {c:?} on {s:?}: {ratio}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dark_values_are_unchanged() {
+        let t = themed(Appearance::Dark);
+        for (got, want) in [
+            (t.bg_base(), 0x070707ff),
+            (t.bg_pane(), 0x090909ff),
+            (t.text_primary(), 0xf2f2f2ff),
+            (t.warm_orange(0xff), 0xfb923cff),
+            (t.warm_yellow(0xff), 0xfacc15ff),
+            (t.diff_add_bg(), 0x73c9911a),
+            (t.diff_del_bg(), 0xe06c751a),
+            (t.scrim(0xaa), 0x000000aa),
+            (t.glass_fill(), 0xffffff38),
+            (t.ansi(1), 0xe06c75ff),
+            (t.ansi(15), 0xffffffff),
+        ] {
+            assert_eq!(got, rgba(want));
+        }
+        assert_eq!(t.selection(), (t.border_focus(), t.bg_base()));
     }
 }

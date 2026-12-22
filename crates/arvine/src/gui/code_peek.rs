@@ -14,6 +14,7 @@ use arvine_mux::workspace::{PaneId, WorkspaceManager};
 use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedString, Window};
 
 use super::diff_view::{parse_unified_diff, DiffLineKind, ParsedDiffLine};
+use super::icons;
 use super::ArvineView;
 use crate::shim::{find_real, program_name, APPROVED_ENV};
 use crate::theme::{Radius, Space, Theme};
@@ -444,7 +445,7 @@ type OnAction = fn(&mut ArvineView, Action, &mut Window, &mut Context<ArvineView
 fn button(
     t: Theme,
     id: impl Into<gpui::ElementId>,
-    label: &'static str,
+    label: impl IntoElement,
     action: Action,
     on: OnAction,
     cx: &mut Context<ArvineView>,
@@ -467,8 +468,8 @@ fn button(
 
 fn diff_row(t: Theme, line: &ParsedDiffLine) -> impl IntoElement {
     let (bg, fg) = match line.kind {
-        DiffLineKind::Added => (rgba(0x73c9911a), t.diff_add()),
-        DiffLineKind::Removed => (rgba(0xe06c751a), t.diff_del()),
+        DiffLineKind::Added => (t.diff_add_bg(), t.diff_add()),
+        DiffLineKind::Removed => (t.diff_del_bg(), t.diff_del()),
         _ => (rgba(0x00000000), t.text_muted()),
     };
     let number = line.new_line.or(line.old_line);
@@ -506,7 +507,15 @@ pub(super) fn render_hover_peek(t: Theme, path: &str, lines: &[ParsedDiffLine]) 
         .shadow_lg()
         .font_family("Consolas")
         .text_size(px(11.))
-        .child(div().text_color(t.text_primary()).child(path.to_string()))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(Space::xs())
+                .text_color(t.text_primary())
+                .child(icons::file_icon(t, path))
+                .child(path.to_string()),
+        )
         .children(
             lines
                 .iter()
@@ -559,9 +568,9 @@ pub(super) fn render_code_peek(
     for (i, file) in review.files.iter().enumerate() {
         let path = file.path.clone();
         let (mark, color) = match review.verdicts.get(&path) {
-            Some(FileVerdict::Approved) => ("\u{2713}", t.diff_add()),
-            Some(FileVerdict::Denied { .. }) => ("\u{2715}", t.diff_del()),
-            None => ("\u{00b7}", t.text_muted()),
+            Some(FileVerdict::Approved) => (icons::CHECK, t.diff_add()),
+            Some(FileVerdict::Denied { .. }) => (icons::CLOSE, t.diff_del()),
+            None => (icons::DOT, t.text_muted()),
         };
         let selected = state.selected.as_ref() == Some(&path);
         let name: SharedString = path.clone().into();
@@ -572,7 +581,8 @@ pub(super) fn render_code_peek(
                 .gap(Space::xs())
                 .px(Space::sm())
                 .when(selected, |el| el.bg(t.bg_header()))
-                .child(div().flex_shrink_0().text_color(color).child(mark))
+                .child(icons::icon(mark, 12., color))
+                .child(icons::file_icon(t, &path))
                 .child(
                     div()
                         .id(("peek-file", i))
@@ -595,7 +605,7 @@ pub(super) fn render_code_peek(
                 .child(button(
                     t,
                     ("peek-ok", i),
-                    "\u{2713}",
+                    icons::icon(icons::CHECK, 12., t.diff_add()),
                     Action::Approve(path.clone()),
                     on,
                     cx,
@@ -603,7 +613,7 @@ pub(super) fn render_code_peek(
                 .child(button(
                     t,
                     ("peek-no", i),
-                    "\u{2715}",
+                    icons::icon(icons::CLOSE, 12., t.diff_del()),
                     Action::Deny(path),
                     on,
                     cx,

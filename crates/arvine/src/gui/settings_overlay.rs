@@ -3,9 +3,9 @@ use std::time::Instant;
 use arvine_mux::review::ReviewMode;
 use gpui::{div, prelude::*, px, Context, MouseButton, Window};
 
-use crate::gui::{panels, tooltips, ArvineView, STATUS_BAR_PX};
+use crate::gui::{icons, panels, tooltips, ArvineView, STATUS_BAR_PX};
 use crate::shortcuts::{leader_hint, leader_live};
-use crate::theme::{save_ui_prefs, GlassStyle, Radius, Space, Theme};
+use crate::theme::{save_ui_prefs, Appearance, GlassStyle, Radius, Space, Theme};
 
 /// Selectable row with a state dot; the house toggle.
 fn mode_row(
@@ -40,16 +40,15 @@ fn mode_row(
                 .flex_row()
                 .items_center()
                 .gap(Space::sm())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if active {
-                            t.text_primary()
-                        } else {
-                            t.text_muted()
-                        })
-                        .child(icon),
-                )
+                .child(icons::icon(
+                    icon,
+                    12.,
+                    if active {
+                        t.text_primary()
+                    } else {
+                        t.text_muted()
+                    },
+                ))
                 .child(
                     div()
                         .text_xs()
@@ -70,7 +69,69 @@ fn mode_row(
         )
 }
 
+/// Forces the OS window to the chosen appearance and resolves the theme against it.
+pub(super) fn apply_appearance(theme: &mut Theme, cx: &mut gpui::App) {
+    cx.set_window_appearance(theme.appearance.window_override());
+    theme.resolve(cx.window_appearance());
+}
+
 impl ArvineView {
+    fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        self.theme.appearance = appearance;
+        apply_appearance(&mut self.theme, cx);
+        let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
+        cx.notify();
+    }
+
+    fn appearance_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let choices = [
+            ("vs-dark", "Dark", Appearance::Dark),
+            ("vs-light", "Light", Appearance::Light),
+            ("vs-auto", "Auto", Appearance::Auto),
+        ];
+        let buttons = choices.map(|(id, label, appearance)| {
+            let active = t.appearance == appearance;
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(3.))
+                .rounded(Radius::sm())
+                .bg(if active {
+                    t.bg_card_active()
+                } else {
+                    t.bg_card()
+                })
+                .border_1()
+                .border_color(if active { t.border_focus() } else { t.border() })
+                .flex()
+                .justify_center()
+                .text_xs()
+                .text_color(if active {
+                    t.text_primary()
+                } else {
+                    t.text_muted()
+                })
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.set_appearance(appearance, cx)),
+                )
+                .child(label)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(Space::xs())
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(t.text_muted())
+                    .child("APPEARANCE"),
+            )
+            .child(div().flex().flex_row().gap(px(4.)).children(buttons))
+    }
+
     pub(super) fn set_review_mode(&mut self, mode: ReviewMode, cx: &mut Context<Self>) {
         self.theme.review_mode = mode;
         self.manager
@@ -166,11 +227,7 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .child(panels::render_layered_glass_icon(
-                                t.text_primary(),
-                                t.text_muted(),
-                                16.0,
-                            ))
+                            .child(panels::render_layered_glass_icon(t, 16.0))
                             .child("View"),
                     )
                     .child(status_left),
@@ -186,6 +243,7 @@ impl ArvineView {
     fn view_section(&self, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
         let current_pct = t.opacity_pct;
+        let appearance_row = self.appearance_row(cx);
 
         let thumb_pct = current_pct.min(100).div_ceil(2) * 2;
         let slider_steps = (0u8..=50).map(|step| {
@@ -242,6 +300,7 @@ impl ArvineView {
             .flex()
             .flex_col()
             .gap(Space::md())
+            .child(appearance_row)
             .child(
                 div()
                     .flex()
@@ -262,7 +321,7 @@ impl ArvineView {
                                 mode_row(
                                     t,
                                     "vs-frosted-liquid",
-                                    "❄",
+                                    icons::FROST,
                                     "Frosted",
                                     t.frosted && t.glass_style == GlassStyle::FrostedLiquid,
                                 )
@@ -282,7 +341,7 @@ impl ArvineView {
                                 mode_row(
                                     t,
                                     "vs-liquid",
-                                    "◈",
+                                    icons::GLASS,
                                     "Liquid",
                                     t.frosted && t.glass_style == GlassStyle::Liquid,
                                 )
@@ -294,17 +353,18 @@ impl ArvineView {
                                 ),
                             )
                             .child(
-                                mode_row(t, "vs-solid", "■", "Solid", !t.frosted).on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.set_glass_mode(
-                                            false,
-                                            this.theme.glass_style,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ),
+                                mode_row(t, "vs-solid", icons::SOLID, "Solid", !t.frosted)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.set_glass_mode(
+                                                false,
+                                                this.theme.glass_style,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
                             ),
                     ),
             )
@@ -404,6 +464,7 @@ impl ArvineView {
             .p(Space::md())
             .rounded(Radius::lg())
             .bg(t.bg_floating())
+            .shadow_lg()
             .border_1()
             .border_color(t.border_focus())
             .flex()
@@ -426,11 +487,7 @@ impl ArvineView {
                             .flex_row()
                             .items_center()
                             .gap(Space::xs())
-                            .child(panels::render_layered_glass_icon(
-                                t.text_primary(),
-                                t.text_muted(),
-                                15.0,
-                            ))
+                            .child(panels::render_layered_glass_icon(t, 15.0))
                             .child(
                                 div()
                                     .text_xs()
@@ -445,10 +502,8 @@ impl ArvineView {
                             .px(Space::xs())
                             .py(px(2.))
                             .rounded(Radius::sm())
-                            .text_xs()
-                            .text_color(t.text_muted())
                             .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()).text_color(t.text_primary()))
+                            .hover(|s| s.bg(t.bg_card_active()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -456,7 +511,7 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .child("✕"),
+                            .child(icons::icon(icons::CLOSE, 12., t.text_muted())),
                     ),
             )
             .child(self.view_section(cx));

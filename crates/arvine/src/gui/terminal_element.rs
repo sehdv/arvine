@@ -60,19 +60,39 @@ impl Segment {
     }
 }
 
-fn cell_color_to_rgba(color: CellColor, fallback: Rgba) -> Rgba {
+fn cell_color_to_rgba(color: CellColor, fallback: Rgba, t: &Theme) -> Rgba {
     match color {
         CellColor::Default => fallback,
+        CellColor::Ansi(index) => t.ansi(index),
         CellColor::Rgb(r, g, b) => {
             rgba(((u32::from(r)) << 24) | ((u32::from(g)) << 16) | ((u32::from(b)) << 8) | 0xff)
         }
     }
 }
 
-fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
+/// A program that sets both to one color is hiding the text.
+fn hidden(sp: &StyledSpan) -> bool {
+    sp.fg == sp.bg && sp.fg != CellColor::Default
+}
+
+/// Glyphs that paint their cell like a pixel: block elements, mosaics and solid powerline
+/// separators (the thin outline variants stay text).
+fn fills_cell(c: char) -> bool {
+    matches!(c,
+        '\u{2580}'..='\u{259f}'
+        | '\u{1fb00}'..='\u{1fb9f}'
+        | '\u{e0b0}' | '\u{e0b2}' | '\u{e0b4}' | '\u{e0b6}'
+        | '\u{e0b8}' | '\u{e0ba}' | '\u{e0bc}' | '\u{e0be}'
+        | '\u{e0c0}' | '\u{e0c2}' | '\u{e0c4}'..='\u{e0c8}' | '\u{e0ca}' | '\u{e0cc}'
+        | '\u{e0ce}' | '\u{e0d0}'..='\u{e0d2}' | '\u{e0d4}'
+    )
+}
+
+/// The span in the colors the program asked for.
+fn program_segment(sp: &StyledSpan, t: &Theme) -> Segment {
     let default_bg = rgba(0x00000000);
-    let mut fg = cell_color_to_rgba(sp.fg, t.text_primary());
-    let mut bg = cell_color_to_rgba(sp.bg, default_bg);
+    let mut fg = cell_color_to_rgba(sp.fg, t.text_primary(), t);
+    let mut bg = cell_color_to_rgba(sp.bg, default_bg, t);
     if sp.inverse {
         let next_fg = if bg == default_bg { t.bg_base() } else { bg };
         bg = fg;
@@ -81,6 +101,10 @@ fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
     if sp.dim {
         fg = t.text_muted();
     }
+    // Dim must not reveal hidden text on the light background.
+    if t.light && hidden(sp) {
+        fg = bg;
+    }
     Segment {
         text: sp.text.clone(),
         fg,
@@ -88,6 +112,38 @@ fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
         bold: sp.bold,
         italic: sp.italic,
         underline: sp.underline,
+    }
+}
+
+/// The program's segment with its text color made readable (light mode only).
+fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
+    let mut segment = program_segment(sp, t);
+    // Checked last so named, 256, true, inverse and dim colors are all covered.
+    if !hidden(sp) {
+        segment.fg = t.readable(segment.fg, segment.bg.unwrap_or(t.bg_pane()));
+    }
+    segment
+}
+
+/// Appends one span, split in light mode so cell-filling glyphs keep the program's color.
+fn push_segments(sp: &StyledSpan, t: &Theme, out: &mut Vec<Segment>) {
+    let text = styled_segment(sp, t);
+    if !t.light || !sp.text.contains(fills_cell) {
+        out.push(text);
+        return;
+    }
+    let pixel_fg = program_segment(sp, t).fg;
+    let mut rest = sp.text.as_str();
+    while let Some(first) = rest.chars().next() {
+        let fills = fills_cell(first);
+        let end = rest.find(|c| fills_cell(c) != fills).unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        out.push(Segment {
+            text: run.into(),
+            fg: if fills { pixel_fg } else { text.fg },
+            ..text.clone()
+        });
+        rest = tail;
     }
 }
 
@@ -109,17 +165,13 @@ pub(super) fn highlight_segments(
         }
     }
     runs.into_iter()
-        .map(|(selected, underline, text)| Segment {
-            bg: selected.then(|| t.border_focus()),
-            underline,
-            ..Segment::plain(
-                text,
-                if selected {
-                    t.bg_base()
-                } else {
-                    t.text_primary()
-                },
-            )
+        .map(|(selected, underline, text)| {
+            let (bg, fg) = t.selection();
+            Segment {
+                bg: selected.then_some(bg),
+                underline,
+                ..Segment::plain(text, if selected { fg } else { t.text_primary() })
+            }
         })
         .collect()
 }
@@ -144,7 +196,11 @@ fn screen_rows(
             if let Some(segments) = line.and_then(|l| highlight(row, l)) {
                 return segments;
             }
-            spans.iter().map(|sp| styled_segment(sp, t)).collect()
+            let mut segments = Vec::with_capacity(spans.len());
+            for sp in spans {
+                push_segments(sp, t, &mut segments);
+            }
+            segments
         })
         .collect()
 }
@@ -211,11 +267,7 @@ impl ArvineView {
         TerminalElement {
             rows,
             cursor: snap.and_then(|s| cursor_cell(s, is_focused)),
-            // Translucent so the glyph under the cursor stays readable.
-            cursor_color: Rgba {
-                a: 0.5,
-                ..t.text_primary()
-            },
+            cursor_color: t.cursor(),
             pid,
             grids: Rc::clone(&self.mouse.bounds),
         }
@@ -518,5 +570,243 @@ mod tests {
         assert!(runs[0].underline.is_some() && runs[0].background_color.is_none());
         assert_eq!(runs[1].font.style, FontStyle::Italic);
         assert!(runs[1].background_color.is_some());
+    }
+
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let luminance = |c: Rgba| {
+            let lin = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn only_light_mode_replaces_unreadable_cell_colors() {
+        let light = Theme::from_prefs(UiPrefs {
+            appearance: crate::theme::Appearance::Light,
+            ..UiPrefs::default()
+        });
+        let channels = [0u8, 64, 118, 160, 200, 255];
+        let colors: Vec<CellColor> = channels
+            .into_iter()
+            .flat_map(|r| channels.map(|g| channels.map(|b| CellColor::Rgb(r, g, b))))
+            .flatten()
+            .collect();
+        for (&fg, &bg) in colors
+            .iter()
+            .flat_map(|f| colors.iter().map(move |b| (f, b)))
+        {
+            let sp = StyledSpan {
+                fg,
+                bg,
+                ..span("a")
+            };
+            let drawn = styled_segment(&sp, &light);
+            let ratio = contrast(drawn.fg, drawn.bg.expect("colored background"));
+            assert!(fg == bg || ratio >= 3.0, "{fg:?} on {bg:?}: {ratio}");
+
+            let dark = styled_segment(&sp, &theme());
+            let raw = |c| cell_color_to_rgba(c, rgba(0), &theme());
+            assert_eq!((dark.fg, dark.bg), (raw(fg), Some(raw(bg))));
+        }
+    }
+
+    #[test]
+    fn light_mode_keeps_hidden_text_hidden() {
+        let light = Theme::from_prefs(UiPrefs {
+            appearance: crate::theme::Appearance::Light,
+            ..UiPrefs::default()
+        });
+        let indexed = (0..=255).map(|i| format!("38;5;{i};48;5;{i}"));
+        let named = (0..8).flat_map(|i| [(30 + i, 40 + i), (90 + i, 100 + i)]);
+        let sgrs = indexed
+            .chain(named.map(|(fg, bg)| format!("{fg};{bg}")))
+            .chain(["38;2;9;9;9;48;2;9;9;9".to_string()]);
+        for sgr in sgrs {
+            for extra in ["", "7;", "2;"] {
+                let input = format!("\x1b[{extra}{sgr}mX\x1b[0m");
+                let rows = arvine_pty::render_ansi_spans(input.as_bytes(), 10, 1);
+                let drawn = styled_segment(&rows[0][0], &light);
+                assert_eq!(Some(drawn.fg), drawn.bg, "{extra}{sgr}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_light_mode_splits_spans_at_cell_filling_glyphs() {
+        let light = Theme::from_prefs(UiPrefs {
+            appearance: crate::theme::Appearance::Light,
+            ..UiPrefs::default()
+        });
+        let yellow = CellColor::Rgb(250, 220, 120);
+        let sp = StyledSpan {
+            fg: yellow,
+            ..span("ab\u{2588}\u{2580}\u{2500}")
+        };
+        let mut drawn = Vec::new();
+        push_segments(&sp, &light, &mut drawn);
+        assert_eq!(texts(&drawn), ["ab", "\u{2588}\u{2580}", "\u{2500}"]);
+        let program = rgba(0xfadc78ff);
+        assert_eq!(drawn[1].fg, program);
+        // Letters and box-drawing lines still get the readable color.
+        assert!(drawn[0].fg != program && drawn[2].fg == drawn[0].fg);
+
+        let mut dark = Vec::new();
+        push_segments(&sp, &theme(), &mut dark);
+        assert_eq!(dark, [styled_segment(&sp, &theme())]);
+        assert_eq!(dark[0].fg, program);
+    }
+
+    #[test]
+    fn solid_separators_and_mosaics_fill_their_cell() {
+        let solid = "\u{e0b4}\u{e0b6}\u{e0b8}\u{e0ba}\u{e0bc}\u{e0be}\u{e0c0}\u{e0c2}\
+                     \u{e0c4}\u{e0c5}\u{e0c6}\u{e0c7}\u{e0c8}\u{e0ca}\u{e0cc}\u{e0ce}\
+                     \u{e0d0}\u{e0d1}\u{e0d2}\u{e0d4}";
+        for c in solid.chars().chain('\u{1fb00}'..='\u{1fb9f}') {
+            assert!(fills_cell(c), "{:x}", u32::from(c));
+        }
+        let outline = "\u{e0b1}\u{e0b3}\u{e0b5}\u{e0b7}\u{e0b9}\u{e0c1}\u{e0c3}\u{e0cd}\
+                       \u{e0cf}\u{2500}\u{1fba0}a";
+        for c in outline.chars() {
+            assert!(!fills_cell(c), "{:x}", u32::from(c));
+        }
+    }
+
+    /// Contrast of the text a program prints with this SGR, as the pane draws it.
+    fn drawn_contrast(sgr: &str, appearance: crate::theme::Appearance) -> f32 {
+        let t = Theme::from_prefs(UiPrefs {
+            appearance,
+            ..UiPrefs::default()
+        });
+        let rows = arvine_pty::render_ansi_spans(format!("\x1b[{sgr}mX\x1b[0m").as_bytes(), 10, 1);
+        let segment = styled_segment(&rows[0][0], &t);
+        assert_eq!(segment.text, "X", "{sgr}");
+        contrast(segment.fg, segment.bg.unwrap_or(t.bg_pane()))
+    }
+
+    /// Status bars and badges: black on white, white on black, white on red, white on dark gray.
+    #[test]
+    fn light_mode_keeps_common_colored_backgrounds_readable() {
+        let bad: Vec<_> = ["30;47", "37;40", "97;41", "37;48;5;236"]
+            .into_iter()
+            .map(|sgr| (sgr, drawn_contrast(sgr, crate::theme::Appearance::Light)))
+            .filter(|(_, ratio)| *ratio < 3.0)
+            .collect();
+        assert!(bad.is_empty(), "unreadable in light mode: {bad:?}");
+    }
+
+    /// Any named text color that reads well on a background in dark mode must read in light mode.
+    #[test]
+    fn light_mode_keeps_every_dark_readable_color_pair_readable() {
+        use crate::theme::Appearance::{Dark, Light};
+        let named = |base: u8, bright: u8| {
+            (0..8).flat_map(move |i| [format!("{}", base + i), format!("{}", bright + i)])
+        };
+        let backgrounds: Vec<String> = named(40, 100)
+            .chain((232..=255).map(|i| format!("48;5;{i}")))
+            .collect();
+        let mut pairs: Vec<String> = named(40, 100).map(|bg| format!("39;{bg}")).collect();
+        for fg in named(30, 90) {
+            for bg in &backgrounds {
+                pairs.push(format!("{fg};{bg}"));
+                pairs.push(format!("7;{fg};{bg}"));
+            }
+        }
+        let bad: Vec<_> = pairs
+            .iter()
+            .filter(|sgr| drawn_contrast(sgr, Dark) >= 4.5 && drawn_contrast(sgr, Light) < 3.0)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{} of {} pairs unreadable in light mode, first: {:?}",
+            bad.len(),
+            pairs.len(),
+            &bad[..bad.len().min(12)]
+        );
+    }
+}
+
+#[cfg(test)]
+mod cell_filling_glyphs {
+    use super::*;
+    use crate::theme::{Appearance, UiPrefs};
+
+    fn light() -> Theme {
+        Theme::from_prefs(UiPrefs {
+            appearance: Appearance::Light,
+            ..UiPrefs::default()
+        })
+    }
+
+    /// Each non-blank character of one printed row with the colors the pane draws it in.
+    fn drawn_cells(ansi: &str) -> Vec<(char, Rgba, Option<Rgba>)> {
+        let snap = ScreenSnapshot {
+            cols: 40,
+            rows: 1,
+            lines: vec![String::new()],
+            styled_lines: arvine_pty::render_ansi_spans(ansi.as_bytes(), 40, 1),
+            wrapped: vec![false],
+            cursor_row: 0,
+            cursor_col: 0,
+            scrollback_offset: 0,
+            alive: true,
+        };
+        let rows = screen_rows(&snap, &light(), |_, _| None);
+        rows[0]
+            .iter()
+            .flat_map(|s| s.text.chars().map(move |c| (c, s.fg, s.bg)))
+            .filter(|(c, ..)| *c != ' ')
+            .collect()
+    }
+
+    /// Images in a terminal are half blocks: the text color is the upper pixel, not text.
+    #[test]
+    fn light_mode_keeps_half_block_pixels() {
+        let cells = drawn_cells("\x1b[38;2;90;160;220;48;2;80;150;210m\u{2580}\x1b[0m");
+        let want = ('\u{2580}', rgba(0x5aa0dcff), Some(rgba(0x5096d2ff)));
+        assert_eq!(cells, [want]);
+    }
+
+    /// Glyphs that fill their cell with color (block elements, solid powerline separators) keep
+    /// the program's color in every encoding, also beside letters, which must stay readable.
+    #[test]
+    fn light_mode_keeps_every_cell_filling_glyph_color() {
+        let looks = [
+            ("38;2;250;220;120", rgba(0xfadc78ff)),
+            ("38;2;90;160;220;48;2;80;150;210", rgba(0x5aa0dcff)),
+            ("38;5;236;48;5;238", rgba(0x303030ff)),
+            ("38;5;153", rgba(0xafd7ffff)),
+            ("31;42", light().ansi(1)),
+            ("7;38;2;80;150;210;48;2;90;160;220", rgba(0x5aa0dcff)),
+        ];
+        let mut bad = Vec::new();
+        for glyph in ('\u{2580}'..='\u{259f}').chain(['\u{e0b0}', '\u{e0b2}']) {
+            for (sgr, want) in looks {
+                for text in [format!("{glyph}"), format!("a{glyph}b")] {
+                    let cells = drawn_cells(&format!("\x1b[{sgr}m{text}\x1b[0m"));
+                    assert_eq!(cells.len(), text.chars().count());
+                    for (ch, fg, _) in cells {
+                        if ch == glyph && fg != want {
+                            bad.push(format!("{text} {sgr}: {fg:?}"));
+                        } else if ch != glyph && fg == want {
+                            bad.push(format!("{ch} in {text} {sgr}: unreadable"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "{} wrong cells, first: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(4)]
+        );
     }
 }

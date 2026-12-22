@@ -1,7 +1,8 @@
 use arvine_mux::review::ReviewMode;
 use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
-use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window, WindowControlArea};
+use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
+use crate::gui::icons;
 use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Section};
 use crate::gui::panels::render_arvine_mark;
 use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
@@ -9,7 +10,7 @@ use crate::gui::ArvineView;
 use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
 use crate::shortcuts::{label as chord_label, long_label};
 use crate::terminal_input::AppShortcut;
-use crate::theme::{warm_orange, GlassStyle, Radius, Space};
+use crate::theme::{GlassStyle, Radius, Space};
 use crate::window_controls::{controls_for, Os, CONTROL_H, CONTROL_W};
 
 #[derive(Clone, Copy)]
@@ -38,11 +39,16 @@ const SECTIONS: [(&str, &[Row]); 4] = [
         &[
             (
                 MenuItem::NewWorkspace,
-                "+",
+                icons::PLUS,
                 "New Workspace",
                 Some(AppShortcut::NewWorkspace),
             ),
-            (MenuItem::NewWorktree, "⎇", "New Git Worktree", None),
+            (
+                MenuItem::NewWorktree,
+                icons::BRANCH,
+                "New Git Worktree",
+                None,
+            ),
         ],
     ),
     (
@@ -50,25 +56,25 @@ const SECTIONS: [(&str, &[Row]); 4] = [
         &[
             (
                 MenuItem::SplitRight,
-                "◧",
+                icons::SPLIT_RIGHT,
                 "Split Right",
                 Some(AppShortcut::SplitRight),
             ),
             (
                 MenuItem::SplitDown,
-                "⬓",
+                icons::SPLIT_DOWN,
                 "Split Down",
                 Some(AppShortcut::SplitDown),
             ),
             (
                 MenuItem::Sync,
-                "⇄",
+                icons::SYNC,
                 "Broadcast Sync Input",
                 Some(AppShortcut::ToggleSync),
             ),
             (
                 MenuItem::Zoom,
-                "⤢",
+                icons::ZOOM,
                 "Zoom Active Pane",
                 Some(AppShortcut::ToggleZoom),
             ),
@@ -77,36 +83,44 @@ const SECTIONS: [(&str, &[Row]); 4] = [
     (
         "VIEW",
         &[
-            (MenuItem::Overview, "◫", "Overview", None),
+            (MenuItem::Overview, icons::OVERVIEW, "Overview", None),
             (
                 MenuItem::Frosted,
-                "◈",
+                icons::GLASS,
                 "Frosted Glass",
                 Some(AppShortcut::ToggleFrost),
             ),
-            (MenuItem::Review, "✓", "Review", None),
-            (MenuItem::ViewSettings, "⚙", "View Settings", None),
+            (MenuItem::Review, icons::CHECK, "Review", None),
+            (
+                MenuItem::ViewSettings,
+                icons::SETTINGS,
+                "View Settings",
+                None,
+            ),
             (
                 MenuItem::Zen,
-                "▣",
+                icons::ZEN,
                 "Zen Focus Mode",
                 Some(AppShortcut::ToggleZen),
             ),
             (
                 MenuItem::Barn,
-                "▦",
+                icons::BARN,
                 "Workspace Barn",
                 Some(AppShortcut::ToggleBarn),
             ),
             (
                 MenuItem::Diff,
-                "±",
+                icons::DIFF,
                 "Git Diff Inspector",
                 Some(AppShortcut::ToggleDiff),
             ),
         ],
     ),
-    ("APP", &[(MenuItem::Quit, "✕", "Quit arvine", None)]),
+    (
+        "APP",
+        &[(MenuItem::Quit, icons::CLOSE, "Quit arvine", None)],
+    ),
 ];
 
 const MENU_TOP: f32 = 40.;
@@ -182,7 +196,7 @@ impl ArvineView {
         let t = self.theme;
         let os = Os::current();
         let maximized = window.is_maximized();
-        let icon = |glyph: &'static str,
+        let icon = |path: &'static str,
                     active: bool,
                     id: &'static str,
                     label: &'static str,
@@ -195,12 +209,6 @@ impl ArvineView {
                 .items_center()
                 .justify_center()
                 .rounded(Radius::sm())
-                .text_sm()
-                .text_color(if active {
-                    t.text_primary()
-                } else {
-                    t.text_secondary()
-                })
                 .bg(if active {
                     t.bg_card_active()
                 } else {
@@ -208,7 +216,15 @@ impl ArvineView {
                 })
                 .cursor_pointer()
                 .tooltip(tip_shortcut(t, label, shortcut))
-                .child(glyph)
+                .child(icons::icon(
+                    path,
+                    14.,
+                    if active {
+                        t.text_primary()
+                    } else {
+                        t.text_secondary()
+                    },
+                ))
         };
         let (crumb, agent) = match active_ws {
             Some(w) => {
@@ -233,8 +249,8 @@ impl ArvineView {
                 .px(px(5.))
                 .rounded(Radius::sm())
                 .border_1()
-                .border_color(warm_orange(0xff))
-                .text_color(warm_orange(0xff))
+                .border_color(t.warm_orange(0xff))
+                .text_color(t.warm_orange(0xff))
                 .text_size(px(9.))
                 .child(label)
         };
@@ -296,17 +312,30 @@ impl ArvineView {
                     )
                     .child(div().w(px(1.)).h(px(16.)).mx(Space::xs()).bg(t.border()))
                     .child(
-                        icon("▤", self.show_sidebar, "tb-sidebar", "Toggle Sidebar", None)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_sidebar = !this.show_sidebar;
-                                    cx.notify();
-                                }),
-                            ),
+                        icon(
+                            icons::SIDEBAR,
+                            self.show_sidebar,
+                            "tb-sidebar",
+                            "Toggle Sidebar",
+                            None,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_sidebar = !this.show_sidebar;
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .child(
-                        icon("←", false, "tb-prev", "Previous Workspace", None).on_mouse_down(
+                        icon(
+                            icons::ARROW_LEFT,
+                            false,
+                            "tb-prev",
+                            "Previous Workspace",
+                            None,
+                        )
+                        .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 this.cycle_workspace(-1);
@@ -315,17 +344,18 @@ impl ArvineView {
                         ),
                     )
                     .child(
-                        icon("→", false, "tb-next", "Next Workspace", None).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.cycle_workspace(1);
-                                cx.notify();
-                            }),
-                        ),
+                        icon(icons::ARROW_RIGHT, false, "tb-next", "Next Workspace", None)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cycle_workspace(1);
+                                    cx.notify();
+                                }),
+                            ),
                     )
                     .child(
                         icon(
-                            "⌕",
+                            icons::SEARCH,
                             self.show_palette,
                             "tb-palette",
                             "Command Palette",
@@ -375,7 +405,7 @@ impl ArvineView {
                     .gap(Space::xs())
                     .child(
                         icon(
-                            "⇄",
+                            icons::SYNC,
                             self.sync_input,
                             "tb-sync",
                             "Toggle Sync Input",
@@ -391,7 +421,7 @@ impl ArvineView {
                     )
                     .child(
                         icon(
-                            "▣",
+                            icons::ZEN,
                             self.zen_mode,
                             "tb-zen",
                             "Toggle Zen",
@@ -408,7 +438,7 @@ impl ArvineView {
                     .child(
                         div().relative().child(
                             icon(
-                                "◫",
+                                icons::OVERVIEW,
                                 self.overview_mode == OverviewMode::Hidden,
                                 "tb-overview",
                                 "Toggle Overview Panel",
@@ -454,11 +484,9 @@ impl ArvineView {
                                 )
                                 .into_any_element(),
                             WindowControlArea::Max => glyph(10., 10.).into_any_element(),
-                            _ => div()
-                                .text_size(px(13.))
-                                .text_color(t.text_primary())
-                                .child("✕")
-                                .into_any_element(),
+                            _ => {
+                                icons::icon(icons::CLOSE, 14., t.text_primary()).into_any_element()
+                            }
                         };
                         let label = if c.area == WindowControlArea::Max && maximized {
                             "Restore"
@@ -524,6 +552,7 @@ impl ArvineView {
             .p(Space::sm())
             .rounded(Radius::lg())
             .bg(t.bg_dropdown())
+            .shadow_lg()
             .border_1()
             .border_color(t.border_focus())
             .flex()
@@ -581,7 +610,7 @@ impl ArvineView {
                     .text_color(t.text_muted())
                     .child(title),
             );
-            for (item, glyph, label, keys) in items.iter().copied() {
+            for (item, path, label, keys) in items.iter().copied() {
                 let is_quit = matches!(item, MenuItem::Quit);
                 let live = self.menu_item_live(item);
                 let is_review = matches!(item, MenuItem::Review);
@@ -601,7 +630,11 @@ impl ArvineView {
                         .cursor_pointer()
                         .hover(move |s| {
                             if is_quit {
-                                s.bg(rgba(0xe06c7522)).text_color(t.diff_del())
+                                s.bg(gpui::Rgba {
+                                    a: 0.13,
+                                    ..t.diff_del()
+                                })
+                                .text_color(t.diff_del())
                             } else {
                                 s.bg(t.bg_card_active())
                             }
@@ -625,12 +658,15 @@ impl ArvineView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_color(if live {
-                                            warm_orange(0xff)
-                                        } else {
-                                            t.text_muted()
-                                        })
-                                        .child(glyph),
+                                        .child(icons::icon(
+                                            path,
+                                            14.,
+                                            if live {
+                                                t.warm_orange(0xff)
+                                            } else {
+                                                t.text_muted()
+                                            },
+                                        )),
                                 )
                                 .child(label)
                                 .when(live, |el| {
@@ -639,11 +675,11 @@ impl ArvineView {
                                             .px(px(5.))
                                             .py(px(1.))
                                             .rounded(Radius::pill())
-                                            .bg(rgba(0xfb923c24))
+                                            .bg(t.warm_orange(0x24))
                                             .border_1()
-                                            .border_color(warm_orange(0x88))
+                                            .border_color(t.warm_orange(0x88))
                                             .text_size(px(9.))
-                                            .text_color(warm_orange(0xff))
+                                            .text_color(t.warm_orange(0xff))
                                             .child("ON"),
                                     )
                                 }),
@@ -656,13 +692,13 @@ impl ArvineView {
                                     cx.notify();
                                 }
                             }))
-                            .child(div().text_color(t.text_muted()).child("›"))
+                            .child(icons::icon(icons::CHEVRON_RIGHT, 12., t.text_muted()))
                             .when(self.show_review_flyout, |el| {
                                 el.child(self.render_review_flyout(cx))
                             })
                         })
                         .when(matches!(item, MenuItem::NewWorktree), |el| {
-                            el.child(div().text_color(t.text_muted()).child("›"))
+                            el.child(icons::icon(icons::CHEVRON_RIGHT, 12., t.text_muted()))
                                 .when(self.worktree_input.is_some(), |el| {
                                     el.child(self.render_worktree_flyout())
                                 })
@@ -730,11 +766,9 @@ impl ArvineView {
                         this.set_review_mode(mode, cx);
                     }),
                 )
-                .child(
-                    div()
-                        .w(px(14.))
-                        .when(t.review_mode == mode, |el| el.child("✓")),
-                )
+                .child(div().w(px(14.)).when(t.review_mode == mode, |el| {
+                    el.child(icons::icon(icons::CHECK, 12., t.text_primary()))
+                }))
                 .child(label)
         });
         let flyout = div()
@@ -745,6 +779,7 @@ impl ArvineView {
             .p(Space::xs())
             .rounded(Radius::lg())
             .bg(t.bg_dropdown())
+            .shadow_lg()
             .border_1()
             .border_color(t.border_focus())
             .flex()

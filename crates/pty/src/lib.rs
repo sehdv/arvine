@@ -15,6 +15,8 @@ pub const DEFAULT_SCROLLBACK_LINES: usize = 4000;
 pub enum CellColor {
     Default,
     Rgb(u8, u8, u8),
+    /// One of the 16 named colors, kept as an index so the UI can theme it.
+    Ansi(u8),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -493,6 +495,7 @@ fn vt_color_to_cell(color: vt100::Color) -> CellColor {
     match color {
         vt100::Color::Default => CellColor::Default,
         vt100::Color::Rgb(r, g, b) => CellColor::Rgb(r, g, b),
+        vt100::Color::Idx(idx @ 0..16) => CellColor::Ansi(idx),
         vt100::Color::Idx(idx) => {
             let (r, g, b) = xterm256_to_rgb(idx);
             CellColor::Rgb(r, g, b)
@@ -500,26 +503,27 @@ fn vt_color_to_cell(color: vt100::Color) -> CellColor {
     }
 }
 
+/// Crisp modern dark-terminal 16-color ANSI palette.
+pub const ANSI16: [(u8, u8, u8); 16] = [
+    (0x18, 0x18, 0x18), // 0 black
+    (0xe0, 0x6c, 0x75), // 1 red
+    (0x73, 0xc9, 0x91), // 2 green
+    (0xe5, 0xc0, 0x7b), // 3 yellow
+    (0x61, 0xaf, 0xef), // 4 blue
+    (0xc6, 0x78, 0xdd), // 5 magenta
+    (0x56, 0xb6, 0xc2), // 6 cyan
+    (0xd4, 0xd4, 0xd4), // 7 white
+    (0x66, 0x66, 0x66), // 8 bright black
+    (0xf4, 0x87, 0x71), // 9 bright red
+    (0x89, 0xd1, 0x85), // 10 bright green
+    (0xf5, 0xd7, 0x8a), // 11 bright yellow
+    (0x7d, 0xc4, 0xff), // 12 bright blue
+    (0xd6, 0x99, 0xe8), // 13 bright magenta
+    (0x72, 0xd1, 0xdc), // 14 bright cyan
+    (0xff, 0xff, 0xff), // 15 bright white
+];
+
 fn xterm256_to_rgb(idx: u8) -> (u8, u8, u8) {
-    // Crisp modern dark-terminal 16-color ANSI palette (0..16).
-    const ANSI16: [(u8, u8, u8); 16] = [
-        (0x18, 0x18, 0x18), // 0 black
-        (0xe0, 0x6c, 0x75), // 1 red
-        (0x73, 0xc9, 0x91), // 2 green
-        (0xe5, 0xc0, 0x7b), // 3 yellow
-        (0x61, 0xaf, 0xef), // 4 blue
-        (0xc6, 0x78, 0xdd), // 5 magenta
-        (0x56, 0xb6, 0xc2), // 6 cyan
-        (0xd4, 0xd4, 0xd4), // 7 white
-        (0x66, 0x66, 0x66), // 8 bright black
-        (0xf4, 0x87, 0x71), // 9 bright red
-        (0x89, 0xd1, 0x85), // 10 bright green
-        (0xf5, 0xd7, 0x8a), // 11 bright yellow
-        (0x7d, 0xc4, 0xff), // 12 bright blue
-        (0xd6, 0x99, 0xe8), // 13 bright magenta
-        (0x72, 0xd1, 0xdc), // 14 bright cyan
-        (0xff, 0xff, 0xff), // 15 bright white
-    ];
     match idx {
         0..=15 => ANSI16[usize::from(idx)],
         16..=231 => {

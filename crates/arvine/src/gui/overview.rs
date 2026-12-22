@@ -5,15 +5,16 @@ use std::collections::HashSet;
 use arvine_mux::workspace::{AgentKind, Workspace};
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 
-use super::diff_view::DiffTab;
+use super::diff_view::{pr_color, DiffTab};
 use super::feed_view::{self, parse_feed_entries};
+use super::icons;
 use super::pane_header::HEADER_PX;
 use super::tooltips::tip_shortcut;
 use super::ArvineView;
 use crate::gui::{MENUBAR_PX, STATUS_BAR_PX};
 use crate::shortcuts::long_label;
 use crate::terminal_input::AppShortcut;
-use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
+use crate::theme::{Radius, Space, Theme};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OverviewMode {
@@ -118,7 +119,7 @@ fn count_label(t: Theme, count: usize, highlight: bool) -> gpui::AnyElement {
     div()
         .text_size(px(10.))
         .text_color(if highlight {
-            warm_orange(0xff)
+            t.warm_orange(0xff)
         } else {
             t.text_muted()
         })
@@ -136,6 +137,7 @@ enum HeaderClick {
 struct SectionHeaderSpec {
     id: &'static str,
     title: &'static str,
+    icon: &'static str,
     count: usize,
     highlight: bool,
     shortcut: Option<String>,
@@ -178,6 +180,7 @@ fn clickable_section_header(
                 .flex_row()
                 .items_center()
                 .gap(Space::xs())
+                .child(icons::icon(spec.icon, 12., t.text_secondary()))
                 .child(
                     div()
                         .text_xs()
@@ -353,6 +356,7 @@ impl ArvineView {
                         SectionHeaderSpec {
                             id: "ov-open-diff",
                             title: "Git Diff",
+                            icon: icons::DIFF,
                             count: git_files.len(),
                             highlight: false,
                             shortcut: long_label(AppShortcut::ToggleDiff),
@@ -397,6 +401,7 @@ impl ArvineView {
                                             cx.notify();
                                         }),
                                     )
+                                    .child(icons::file_icon(t, &f.path))
                                     .child(
                                         div()
                                             .flex_1()
@@ -442,6 +447,7 @@ impl ArvineView {
                         SectionHeaderSpec {
                             id: "ov-open-worktrees",
                             title: "Worktrees",
+                            icon: icons::BRANCH,
                             count: worktrees.len(),
                             highlight: false,
                             shortcut: None,
@@ -489,6 +495,7 @@ impl ArvineView {
                                             );
                                         }),
                                     )
+                                    .child(icons::icon(icons::BRANCH, 12., t.text_muted()))
                                     .child(
                                         div()
                                             .flex_1()
@@ -534,6 +541,7 @@ impl ArvineView {
                         SectionHeaderSpec {
                             id: "ov-open-prs",
                             title: "Pull Requests",
+                            icon: icons::PULL_REQUEST,
                             count: prs.len(),
                             highlight: false,
                             shortcut: None,
@@ -574,6 +582,11 @@ impl ArvineView {
                                         }
                                     }),
                                 )
+                                .child(icons::icon(
+                                    icons::PULL_REQUEST,
+                                    12.,
+                                    pr_color(t, pr.checks_state),
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
@@ -582,12 +595,7 @@ impl ArvineView {
                                         .text_color(t.text_primary())
                                         .child(format!("#{} {}", pr.number, pr.title)),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(t.text_muted())
-                                        .child("↗"),
-                                )
+                                .child(icons::icon(icons::EXTERNAL, 12., t.text_muted()))
                         },
                     ))
                     .when(has_more(prs.len(), 3), |el| {
@@ -606,6 +614,7 @@ impl ArvineView {
                         SectionHeaderSpec {
                             id: "ov-open-barn",
                             title: "Barn",
+                            icon: icons::BARN,
                             count: barn_total,
                             highlight: false,
                             shortcut: long_label(AppShortcut::ToggleBarn),
@@ -647,19 +656,14 @@ impl ArvineView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_color(r.outcome.color(t))
-                                            .child(r.outcome.glyph()),
-                                    )
+                                    .child(icons::icon(r.outcome.icon(), 12., r.outcome.color(t)))
                                     .child(
                                         div()
                                             .flex_shrink_0()
                                             .max_w(px(120.))
                                             .truncate()
                                             .font_family("Consolas")
-                                            .text_color(warm_orange(0xff))
+                                            .text_color(t.warm_orange(0xff))
                                             .child(r.tool.clone()),
                                     )
                                     .child(
@@ -747,7 +751,7 @@ impl ArvineView {
                                                 .flex_shrink_0()
                                                 .rounded(Radius::pill())
                                                 .bg(if unread {
-                                                    warm_yellow(0xff)
+                                                    t.warm_yellow(0xff)
                                                 } else if alive {
                                                     t.diff_add()
                                                 } else {
@@ -809,6 +813,7 @@ impl ArvineView {
             .w(px(width))
             .rounded(Radius::lg())
             .bg(t.bg_floating())
+            .shadow_lg()
             .border_1()
             .border_color(t.border_focus())
             .flex()
@@ -857,7 +862,7 @@ impl ArvineView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child("←"),
+                                    .child(icons::icon(icons::ARROW_LEFT, 12., t.text_primary())),
                             )
                             .child(
                                 div()
@@ -874,9 +879,8 @@ impl ArvineView {
                             .px(Space::xs())
                             .py(px(2.))
                             .rounded(Radius::sm())
-                            .text_color(t.text_muted())
                             .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()).text_color(t.text_primary()))
+                            .hover(|s| s.bg(t.bg_card_active()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -885,7 +889,7 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .child("✕"),
+                            .child(icons::icon(icons::CLOSE, 12., t.text_muted())),
                     ),
             )
             .child(body)
