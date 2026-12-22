@@ -29,12 +29,13 @@ pub struct WorktreeAllocation {
     pub isolated: bool,
 }
 
+/// Generous, because killing `worktree add` mid-checkout leaves a partial worktree behind.
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .output()
+    let mut git = Command::new("git");
+    git.arg("-C").arg(cwd).args(args);
+    let out = output_with_timeout(&mut git, GIT_TIMEOUT)
         .map_err(|e| format!("failed to run git: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -112,37 +113,101 @@ pub fn allocate_worktree(repo_dir: &Path, slug: &str) -> Result<WorktreeAllocati
             isolated: false,
         });
     };
-    let repo_name = root.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
-    let parent = root.parent().unwrap_or(&root);
-    let clean = sanitize_slug(slug);
-    // legacy wire name: shared with out-of-repo plugin (existing worktrees keep this prefix)
-    let branch = format!("arvine/{clean}");
-    let wt_dir = parent
-        .join(format!("{repo_name}-wt"))
-        .join(format!("arvine-{clean}"));
+    // Run from the caller's directory so HEAD is the caller's, not the main checkout's.
+    add_new_branch(repo_dir, &root, slug, "HEAD")
+}
 
+/// Like [`allocate_worktree`], but branching from the local or remote-tracking branch `base`.
+pub fn allocate_worktree_from(
+    repo_dir: &Path,
+    slug: &str,
+    base: &str,
+) -> Result<WorktreeAllocation, String> {
+    let root =
+        primary_repo_root(repo_dir).ok_or_else(|| "not inside a git repository".to_string())?;
+    // The full ref can never be read as an option or as some other revision syntax.
+    let start = branch_ref(&root, base).ok_or_else(|| format!("no such branch: '{base}'"))?;
+    add_new_branch(repo_dir, &root, slug, &start)
+}
+
+/// Checks the existing local branch `branch` out into a new worktree.
+pub fn checkout_worktree(repo_dir: &Path, branch: &str) -> Result<WorktreeAllocation, String> {
+    let root =
+        primary_repo_root(repo_dir).ok_or_else(|| "not inside a git repository".to_string())?;
+    if branch.starts_with('-') || !ref_exists(&root, &format!("refs/heads/{branch}")) {
+        return Err(format!("no such local branch: '{branch}'"));
+    }
+    let short = branch.strip_prefix("arvine/").unwrap_or(branch);
+    let wt_dir = new_worktree_dir(&root, &sanitize_slug(short))?;
+    let wt_str = wt_dir.to_string_lossy().to_string();
+    run_git(repo_dir, &["worktree", "add", &wt_str, branch])?;
+    Ok(WorktreeAllocation {
+        path: wt_dir,
+        branch: Some(branch.to_string()),
+        isolated: true,
+    })
+}
+
+fn ref_exists(cwd: &Path, full_ref: &str) -> bool {
+    run_git(cwd, &["show-ref", "--verify", "--quiet", full_ref]).is_ok()
+}
+
+/// The full ref of the local, else remote-tracking, branch called `name`.
+fn branch_ref(cwd: &Path, name: &str) -> Option<String> {
+    ["refs/heads/", "refs/remotes/"]
+        .iter()
+        .map(|prefix| format!("{prefix}{name}"))
+        .find(|r| ref_exists(cwd, r))
+}
+
+/// The (not yet existing) directory for a new worktree, with its parent created.
+fn new_worktree_dir(root: &Path, clean: &str) -> Result<PathBuf, String> {
+    let repo_name = root.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
+    let parent = root
+        .parent()
+        .unwrap_or(root)
+        .join(format!("{repo_name}-wt"));
+    let wt_dir = parent.join(format!("arvine-{clean}"));
     if wt_dir.exists() {
         return Err(format!(
             "worktree directory already exists: {}",
             wt_dir.display()
         ));
     }
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| format!("create worktree dir {}: {e}", parent.display()))?;
+    Ok(wt_dir)
+}
+
+fn add_new_branch(
+    repo_dir: &Path,
+    root: &Path,
+    slug: &str,
+    start: &str,
+) -> Result<WorktreeAllocation, String> {
+    let clean = sanitize_slug(slug);
+    // legacy wire name: shared with out-of-repo plugin (existing worktrees keep this prefix)
+    let branch = format!("arvine/{clean}");
     let ref_name = format!("refs/heads/{branch}");
-    if run_git(&root, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok() {
+    if ref_exists(root, &ref_name) {
         return Err(format!(
             "branch '{branch}' already exists; pick another name"
         ));
     }
 
-    if let Some(p) = wt_dir.parent() {
-        std::fs::create_dir_all(p)
-            .map_err(|e| format!("create worktree dir {}: {e}", p.display()))?;
-    }
+    let wt_dir = new_worktree_dir(root, &clean)?;
     let wt_str = wt_dir.to_string_lossy().to_string();
-    // Run from the caller's directory so HEAD is the caller's, not the main checkout's.
     run_git(
         repo_dir,
-        &["worktree", "add", "-b", &branch, &wt_str, "HEAD"],
+        &[
+            "worktree",
+            "add",
+            "--no-track",
+            "-b",
+            &branch,
+            &wt_str,
+            start,
+        ],
     )?;
     Ok(WorktreeAllocation {
         path: wt_dir,
@@ -216,6 +281,72 @@ pub fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeInfo> {
 pub fn list_worktrees(cwd: &Path) -> Result<Vec<WorktreeInfo>, String> {
     let out = run_git(cwd, &["worktree", "list", "--porcelain"])?;
     Ok(parse_worktree_porcelain(&out))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeStatus {
+    /// Commits on this worktree's HEAD that the default branch lacks.
+    pub ahead: usize,
+    pub behind: usize,
+    /// Uncommitted line counts in tracked files.
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
+/// Local `main`, else the remote's default branch, else local `master`, as a full ref.
+pub fn default_branch(cwd: &Path) -> Option<String> {
+    let main = "refs/heads/main".to_string();
+    if ref_exists(cwd, &main) {
+        return Some(main);
+    }
+    run_git(
+        cwd,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    )
+    .ok()
+    .filter(|r| ref_exists(cwd, r))
+    .or_else(|| branch_ref(cwd, "master"))
+}
+
+/// Parses `rev-list --left-right --count base...HEAD` into `(ahead, behind)`.
+pub fn parse_ahead_behind(raw: &str) -> Option<(usize, usize)> {
+    let mut counts = raw.split_whitespace().map(|n| n.parse::<usize>().ok());
+    let behind = counts.next()??;
+    let ahead = counts.next()??;
+    Some((ahead, behind))
+}
+
+/// Counts are zero where there is nothing to compare: no default branch or no commit yet.
+pub fn worktree_status(path: &Path) -> Result<WorktreeStatus, String> {
+    // Fails for a missing or bare worktree, so that is not reported as clean.
+    run_git(path, &["rev-parse", "--show-toplevel"])?;
+    let mut status = WorktreeStatus::default();
+    if run_git(path, &["rev-parse", "--verify", "HEAD"]).is_err() {
+        return Ok(status);
+    }
+    if let Some(base) = default_branch(path) {
+        let range = format!("{base}...HEAD");
+        let raw = run_git(path, &["rev-list", "--left-right", "--count", &range])?;
+        (status.ahead, status.behind) =
+            parse_ahead_behind(&raw).ok_or_else(|| format!("unexpected rev-list output: {raw}"))?;
+    }
+    let numstat = run_git(
+        path,
+        &[
+            "diff",
+            "HEAD",
+            "--numstat",
+            "--no-ext-diff",
+            "--no-relative",
+        ],
+    )?;
+    for line in numstat.lines() {
+        // Binary files show "-" and count as zero.
+        let mut counts = line.split('\t').map(|n| n.parse::<usize>().unwrap_or(0));
+        status.insertions += counts.next().unwrap_or(0);
+        status.deletions += counts.next().unwrap_or(0);
+    }
+    Ok(status)
 }
 
 pub fn remove_worktree(cwd: &Path, target: &Path, force: bool) -> Result<(), String> {
@@ -343,6 +474,7 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Output>
         .spawn()?;
     let stdout = child.stdout.take().map(drain);
     let stderr = child.stderr.take().map(drain);
+    let mut nap = Duration::from_millis(1);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -352,7 +484,8 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Output>
             child.wait()?;
             return Err(timed_out());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(20));
     };
     // A grandchild can keep a pipe open after the child exits, so this wait is bounded too.
     let collect = |rx: Option<Receiver<io::Result<Vec<u8>>>>| {

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -7,9 +8,13 @@ use crate::barn::{
     cap_utf8, BarnEntry, MAX_BARN_ENTRIES, MAX_BARN_KEY_BYTES, MAX_BARN_VALUE_BYTES,
 };
 use crate::git::{GitSummary, PullRequestInfo, WorktreeInfo};
+use crate::review::{ReviewMode, ReviewQueue};
 use crate::wake::Wake;
 
 mod lineage;
+mod review;
+
+pub(crate) use review::review_files;
 
 pub use lineage::AgentLimits;
 
@@ -274,7 +279,7 @@ impl Workspace {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WorkspaceManager {
     next_workspace_id: WorkspaceId,
     next_pane_id: PaneId,
@@ -288,6 +293,12 @@ pub struct WorkspaceManager {
     revision: u64,
     #[serde(skip)]
     wake: Wake,
+    #[serde(skip)]
+    review_queue: ReviewQueue,
+    #[serde(skip)]
+    review_mode: ReviewMode,
+    #[serde(skip)]
+    stale_worktrees: BTreeSet<WorkspaceId>,
     active_workspace: Option<WorkspaceId>,
     order: Vec<WorkspaceId>,
     workspaces: BTreeMap<WorkspaceId, Workspace>,
@@ -988,7 +999,22 @@ pub fn detect_agent_from_hint(hint: &str) -> Option<AgentKind> {
     None
 }
 
-/// Environment injected into a pane: only the `ARVINE_*` coordination variables.
+/// `PATH` with `shims` first, under the variable's inherited spelling (`Path` on Windows).
+fn shim_path(
+    shims: PathBuf,
+    vars: impl Iterator<Item = (OsString, OsString)>,
+) -> Option<(String, String)> {
+    let (key, path) = vars
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v)))
+        .find(|(k, _)| k == "PATH" || cfg!(windows) && k.eq_ignore_ascii_case("PATH"))
+        .unwrap_or_else(|| ("PATH".into(), OsString::new()));
+    let rest = std::env::split_paths(&path).filter(|p| *p != shims && !p.as_os_str().is_empty());
+    let joined = std::env::join_paths(std::iter::once(shims.clone()).chain(rest)).ok()?;
+    Some((key, joined.into_string().ok()?))
+}
+
+/// Environment injected into a pane: the `ARVINE_*` coordination variables, and `PATH` with
+/// `$ARVINE_HOME/shims` first.
 /// Agent credentials and endpoints are never set here; a pane sees only what the app inherited.
 pub fn pane_env(
     home: &std::path::Path,
@@ -1003,6 +1029,7 @@ pub fn pane_env(
     if let Some(pane) = pane_id {
         env.insert("ARVINE_PANE".to_string(), pane.to_string());
     }
+    env.extend(shim_path(home.join("shims"), std::env::vars_os()));
     env
 }
 
@@ -1026,6 +1053,20 @@ mod tests {
         let q = m.split_pane(a, p, SplitAxis::Horizontal).unwrap();
         let (b, _) = m.create_workspace("b", PathBuf::from("."));
         (m, a, q, b)
+    }
+
+    #[test]
+    fn shim_path_goes_first_once_and_keeps_the_inherited_key() {
+        let shims = PathBuf::from("shims");
+        let old = std::env::join_paths(["a", "shims", "b"]).unwrap();
+        let key = if cfg!(windows) { "Path" } else { "PATH" };
+        let vars = [(OsString::from(key), old)];
+        let (name, path) = shim_path(shims.clone(), vars.into_iter()).unwrap();
+        assert_eq!(name, key);
+        let parts: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(parts, ["shims", "a", "b"].map(PathBuf::from));
+        let (name, path) = shim_path(shims, std::iter::empty()).unwrap();
+        assert_eq!((name.as_str(), path.as_str()), ("PATH", "shims"));
     }
 
     #[test]

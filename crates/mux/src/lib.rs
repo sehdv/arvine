@@ -1,5 +1,5 @@
-pub mod agent_context;
 pub mod agent_adapter;
+pub mod agent_context;
 pub mod approval;
 pub mod barn;
 pub mod git;
