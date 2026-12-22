@@ -272,7 +272,7 @@ fn map_keystroke_handles_shifted_c0_control_punctuation() {
 
 #[test]
 fn split_ratio_updates_grid_sizes_for_horizontal_vertical_and_nested_splits() {
-    use arvine::layout::compute_pane_grid_sizes;
+    use arvine::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
     use arvine_mux::workspace::{SplitAxis, SplitNode, WorkspaceManager};
 
     // 1. Horizontal split resized via WorkspaceManager::resize_root updates cols proportionally.
@@ -283,7 +283,7 @@ fn split_ratio_updates_grid_sizes_for_horizontal_vertical_and_nested_splits() {
     mgr.resize_root(ws_id, 0.25).unwrap();
     let layout = &mgr.workspace(ws_id).unwrap().layout;
     assert_eq!(layout.ratio(), Some(0.25));
-    let narrow_first = compute_pane_grid_sizes(layout, 1600.0, 900.0);
+    let narrow_first = compute_pane_grid_sizes(layout, 1600.0, 900.0, FALLBACK_CELL_PX);
     assert!(
         narrow_first[&p2].0 > narrow_first[&p1].0,
         "ratio=0.25 must give second horizontal pane more cols: {narrow_first:?}"
@@ -292,7 +292,7 @@ fn split_ratio_updates_grid_sizes_for_horizontal_vertical_and_nested_splits() {
 
     mgr.resize_root(ws_id, 0.75).unwrap();
     let layout = &mgr.workspace(ws_id).unwrap().layout;
-    let wide_first = compute_pane_grid_sizes(layout, 1600.0, 900.0);
+    let wide_first = compute_pane_grid_sizes(layout, 1600.0, 900.0, FALLBACK_CELL_PX);
     assert!(
         wide_first[&p1].0 > wide_first[&p2].0,
         "ratio=0.75 must give first horizontal pane more cols: {wide_first:?}"
@@ -304,7 +304,7 @@ fn split_ratio_updates_grid_sizes_for_horizontal_vertical_and_nested_splits() {
     let vp2 = vmgr.split_pane(vws, vp1, SplitAxis::Vertical).unwrap();
     vmgr.resize_root(vws, 0.75).unwrap();
     let vlayout = &vmgr.workspace(vws).unwrap().layout;
-    let vsizes = compute_pane_grid_sizes(vlayout, 1200.0, 1000.0);
+    let vsizes = compute_pane_grid_sizes(vlayout, 1200.0, 1000.0, FALLBACK_CELL_PX);
     assert!(
         vsizes[&vp1].1 > vsizes[&vp2].1,
         "ratio=0.75 must give first vertical pane more rows: {vsizes:?}"
@@ -323,7 +323,7 @@ fn split_ratio_updates_grid_sizes_for_horizontal_vertical_and_nested_splits() {
             second: Box::new(SplitNode::Leaf(3)),
         }),
     };
-    let nsizes = compute_pane_grid_sizes(&nested, 1600.0, 1000.0);
+    let nsizes = compute_pane_grid_sizes(&nested, 1600.0, 1000.0, FALLBACK_CELL_PX);
     assert_eq!(nsizes.len(), 3);
     assert!(
         nsizes[&3].1 > nsizes[&2].1,

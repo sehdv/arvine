@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use arvine::layout::compute_pane_grid_sizes;
+use arvine::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use arvine::palette::{build_palette_entries, filter_palette, PaletteAction};
 use arvine::terminal_input::{insert_cursor_marker, map_keystroke, AppShortcut, InputAction};
 use arvine::theme::{load_ui_prefs, save_ui_prefs, Radius, Space, Theme, UiPrefs};
@@ -279,6 +279,7 @@ fn ui_prefs_persist_frosted_toggle_and_default_cleanly() {
         frosted: true,
         opacity_pct: 25,
         glass_style: arvine::theme::GlassStyle::Liquid,
+        ..UiPrefs::default()
     };
     save_ui_prefs(dir.path(), &custom).unwrap();
     assert_eq!(load_ui_prefs(dir.path()), custom);
@@ -301,12 +302,12 @@ fn cursor_marker_positions_accurately_including_utf8_and_mid_line() {
 #[test]
 fn compute_pane_grid_sizes_splits_proportionally_and_handles_edge_bounds() {
     let single = SplitNode::Leaf(1);
-    let full = compute_pane_grid_sizes(&single, 1000.0, 760.0);
+    let full = compute_pane_grid_sizes(&single, 1000.0, 760.0, FALLBACK_CELL_PX);
     let (c_full, r_full) = full[&1];
     assert!(c_full >= 100 && r_full >= 35, "got ({c_full}, {r_full})");
 
     // Shrinking canvas width (e.g. opening Barn/Diff drawer) reduces cols.
-    let narrowed = compute_pane_grid_sizes(&single, 640.0, 760.0);
+    let narrowed = compute_pane_grid_sizes(&single, 640.0, 760.0, FALLBACK_CELL_PX);
     assert!(narrowed[&1].0 < c_full);
 
     // Horizontal split with 0.3 / 0.7 ratio gives second pane wider cols.
@@ -316,13 +317,13 @@ fn compute_pane_grid_sizes_splits_proportionally_and_handles_edge_bounds() {
         first: Box::new(SplitNode::Leaf(1)),
         second: Box::new(SplitNode::Leaf(2)),
     };
-    let sizes = compute_pane_grid_sizes(&split, 1200.0, 760.0);
+    let sizes = compute_pane_grid_sizes(&split, 1200.0, 760.0, FALLBACK_CELL_PX);
     assert_eq!(sizes.len(), 2);
     assert!(sizes[&2].0 > sizes[&1].0);
     assert_eq!(sizes[&1].1, sizes[&2].1);
 
     // NaN / zero / negative dimensions never panic and clamp safely.
-    let degenerate = compute_pane_grid_sizes(&single, f32::NAN, -50.0);
+    let degenerate = compute_pane_grid_sizes(&single, f32::NAN, -50.0, FALLBACK_CELL_PX);
     let (c_min, r_min) = degenerate[&1];
     assert!(c_min >= 20 && r_min >= 6);
 }

@@ -42,7 +42,10 @@ $z = [UIntPtr]::Zero
 
 function Test-Foreground([int]$tries) {
   for ($n = 0; $n -lt $tries; $n++) {
-    [UiIn]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+    # keep an owned dialog of the target active: only raise the window when another process has focus
+    $cur = 0
+    [UiIn]::GetWindowThreadProcessId([UiIn]::GetForegroundWindow(), [ref]$cur) | Out-Null
+    if ($cur -ne $TargetPid) { [UiIn]::SetForegroundWindow($p.MainWindowHandle) | Out-Null }
     Start-Sleep -Milliseconds 400
     $script:fp = 0
     [UiIn]::GetWindowThreadProcessId([UiIn]::GetForegroundWindow(), [ref]$script:fp) | Out-Null

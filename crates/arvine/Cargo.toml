@@ -12,9 +12,12 @@ arvine-pty = { path = "../pty" }
 arvine-runner = { path = "../runner" }
 gpui.workspace = true
 gpui_platform.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+# The version `vt100` measures cells with.
+unicode-width = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

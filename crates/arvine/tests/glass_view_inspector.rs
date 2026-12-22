@@ -2,8 +2,9 @@
 //! opacity slider mouse capture, hover-expand sidebar, and sidebar scroll layout.
 
 use arvine::theme::{
-    load_ui_prefs, save_ui_prefs, GlassStyle, Theme, UiPrefs, DEFAULT_OPACITY_PCT,
+    load_ui_prefs, save_ui_prefs, EditorChoice, GlassStyle, Theme, UiPrefs, DEFAULT_OPACITY_PCT,
 };
+use arvine_mux::review::ReviewMode;
 use gpui::WindowBackgroundAppearance;
 use tempfile::tempdir;
 
@@ -36,6 +37,10 @@ fn ui_prefs_backwards_compatible_with_legacy_json_and_clamps_opacity() {
             frosted: true,
             opacity_pct: DEFAULT_OPACITY_PCT,
             glass_style: GlassStyle::FrostedLiquid,
+            review_mode: ReviewMode::No,
+            require_deny_reason: true,
+            auto_execute_approved: true,
+            preferred_editor: EditorChoice::SystemDefault,
         }
     );
 
@@ -46,10 +51,20 @@ fn ui_prefs_backwards_compatible_with_legacy_json_and_clamps_opacity() {
             frosted: true,
             opacity_pct: raw_pct,
             glass_style: GlassStyle::Liquid,
+            review_mode: ReviewMode::Heavy,
+            require_deny_reason: false,
+            auto_execute_approved: false,
+            preferred_editor: EditorChoice::Zed,
         };
         let theme = Theme::from_prefs(prefs);
         assert!(theme.opacity_pct <= 100);
-        assert_eq!(theme.to_prefs().opacity_pct, raw_pct.min(100));
+        assert_eq!(
+            theme.to_prefs(),
+            UiPrefs {
+                opacity_pct: raw_pct.min(100),
+                ..prefs
+            }
+        );
         assert_eq!(
             theme.window_background(),
             WindowBackgroundAppearance::LiquidGlass
@@ -59,6 +74,7 @@ fn ui_prefs_backwards_compatible_with_legacy_json_and_clamps_opacity() {
             frosted: true,
             opacity_pct: raw_pct,
             glass_style: GlassStyle::FrostedLiquid,
+            ..Theme::from_frosted(true)
         };
         assert_eq!(
             direct.window_background(),
@@ -79,6 +95,7 @@ fn ui_prefs_backwards_compatible_with_legacy_json_and_clamps_opacity() {
         frosted: false,
         opacity_pct: 80,
         glass_style: GlassStyle::Liquid,
+        ..UiPrefs::default()
     };
     save_ui_prefs(dir.path(), &solid_liquid).unwrap();
     assert_eq!(load_ui_prefs(dir.path()), solid_liquid);
@@ -91,15 +108,11 @@ fn ui_prefs_backwards_compatible_with_legacy_json_and_clamps_opacity() {
 #[test]
 fn opacity_slider_drag_handles_mouse_up_out_pressed_button_and_escape() {
     let src = read("src/gui/mod.rs");
-    let vs_src = read("src/gui/view_settings.rs");
+    let vs_src = read("src/gui/settings_overlay.rs");
 
     // 1. Slider step on_mouse_move must check ev.pressed_button so releasing Left outside
     //    the window cannot leave hover mutating opacity_pct without a button held.
-    let slider_section = between(
-        &vs_src,
-        "let slider_steps =",
-        ".id(\"view-settings-popover\")",
-    );
+    let slider_section = between(&vs_src, "let slider_steps =", "fn review_section");
     let move_pos = slider_section
         .find(".on_mouse_move(")
         .expect("opacity slider should handle on_mouse_move");
@@ -161,13 +174,13 @@ fn sidebar_hover_is_suppressed_by_overlays_active_drags_and_negative_x() {
 #[test]
 fn view_settings_popover_dismisses_on_outside_click_and_respects_escape_z_order() {
     let src = read("src/gui/mod.rs");
-    let vs_src = read("src/gui/view_settings.rs");
+    let vs_src = read("src/gui/settings_overlay.rs");
 
     // 1. render_view_settings_popover should wrap the popover in a full-size outside-click
     //    dismiss backdrop (just like render_menu_dropdown and render_context_menu).
     assert!(
-        vs_src.contains("fn render_view_settings_popover") && vs_src.contains(".size_full()"),
-        "render_view_settings_popover has stop_propagation() on the panel but no full-size \
+        vs_src.contains("fn render_settings_overlay") && vs_src.contains(".size_full()"),
+        "render_settings_overlay has stop_propagation() on the panel but no full-size \
          outside-click backdrop (`.size_full()`), so clicking outside the popover cannot dismiss it"
     );
 
@@ -209,7 +222,7 @@ fn expanded_sidebar_scroll_container_has_min_h_zero() {
 
 #[test]
 fn revamped_drawers_and_settings_menus_wire_all_controls() {
-    let vs = read("src/gui/view_settings.rs");
+    let vs = read("src/gui/settings_overlay.rs");
     for id in [
         "vs-frosted-liquid",
         "vs-liquid",
@@ -219,12 +232,12 @@ fn revamped_drawers_and_settings_menus_wire_all_controls() {
     ] {
         assert!(
             vs.contains(id),
-            "view_settings.rs missing control id `{id}`"
+            "settings_overlay.rs missing control id `{id}`"
         );
     }
     assert!(
         !vs.contains("vs-sidebar-pin") && !vs.contains("vs-drawer-"),
-        "view_settings.rs should be compact vertical without sidebar or drawer toggles"
+        "settings_overlay.rs should be compact vertical without sidebar or drawer toggles"
     );
 
     let menu = read("src/gui/menu.rs");
@@ -298,5 +311,37 @@ fn palette_and_overlays_stop_scroll_propagation_and_zen_hides_overview_reopenabl
     assert!(
         esc_section.contains("overview_visible(self.overview_mode, self.overview_hover)"),
         "Overview must dismiss on Escape even while Zen mode is active"
+    );
+}
+
+#[test]
+fn settings_overlay_has_every_section_and_pushes_review_mode_to_the_manager() {
+    let src = read("src/gui/settings_overlay.rs");
+    for id in [
+        "settings-rail-view",
+        "settings-rail-review",
+        "settings-rail-editor",
+        "settings-rail-worktrees",
+        "settings-review-no",
+        "settings-review-light",
+        "settings-review-heavy",
+        "settings-deny-reason",
+        "settings-auto-execute",
+        "settings-editor-default",
+        "settings-editor-vscode",
+        "settings-editor-cursor",
+        "settings-editor-zed",
+        "settings-worktree-new",
+        "settings-worktree-manage",
+    ] {
+        assert!(src.contains(id), "missing control id `{id}`");
+    }
+    let setter = between(&src, "fn set_review_mode(", "fn view_section(");
+    assert!(setter.contains(".set_review_mode(mode)") && setter.contains("save_prefs"));
+
+    let mod_src = read("src/gui/mod.rs");
+    assert!(
+        mod_src.contains("mgr.set_review_mode(prefs.review_mode)"),
+        "the persisted review mode must reach the manager at startup"
     );
 }

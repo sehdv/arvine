@@ -13,8 +13,9 @@ use crate::approval::{Approvals, Decision};
 use crate::barn::BarnEntry;
 use crate::git::allocate_worktree;
 use crate::pane_io::PaneIo;
+use crate::review::{classify, reads_stdin, PendingReview};
 use crate::workspace::{
-    AgentLimits, LaunchSpec, MoveTarget, PaneId, SplitAxis, Workspace, WorkspaceId,
+    review_files, AgentLimits, LaunchSpec, MoveTarget, PaneId, SplitAxis, Workspace, WorkspaceId,
     WorkspaceManager,
 };
 
@@ -115,6 +116,21 @@ pub enum IpcCommand {
         to_workspace: Option<WorkspaceId>,
         name: Option<String>,
     },
+    /// A `git` or `gh` call seen by a pane's shim; `args` excludes the program.
+    Shim {
+        workspace_id: WorkspaceId,
+        pane_id: PaneId,
+        cwd: PathBuf,
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// The pane added, removed or pruned a worktree at `path`.
+    WorktreeChanged {
+        workspace_id: WorkspaceId,
+        pane_id: PaneId,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +156,12 @@ pub enum IpcResponse {
         exit_code: Option<i32>,
     },
     Ok,
+    /// Shim answer: run the real command.
+    PassThrough,
+    /// Shim answer: the command waits for review and must not run.
+    ReviewQueued {
+        id: u64,
+    },
     Error {
         message: String,
     },
@@ -400,6 +422,16 @@ fn fix_workspace(manager: &Arc<Mutex<WorkspaceManager>>, mut cmd: IpcCommand) ->
             workspace_id: w,
             pane_id: p,
             ..
+        }
+        | IpcCommand::Shim {
+            workspace_id: w,
+            pane_id: p,
+            ..
+        }
+        | IpcCommand::WorktreeChanged {
+            workspace_id: w,
+            pane_id: p,
+            ..
         } => *w = resolve_ws(&mgr, *w, *p),
         _ => {}
     }
@@ -564,6 +596,74 @@ fn agent_send(
     IpcResponse::Ok
 }
 
+async fn shim(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> IpcResponse {
+    let IpcCommand::Shim {
+        workspace_id,
+        pane_id,
+        cwd,
+        program,
+        args,
+    } = cmd
+    else {
+        return err("not a shim call");
+    };
+    // Classify first: a command nobody asked to review must run, whatever pane it came from.
+    let mode = manager
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .review_mode();
+    let Some((kind, dir)) = classify(mode, &program, &args, &cwd) else {
+        return IpcResponse::PassThrough;
+    };
+    if reads_stdin(kind, &args) {
+        return err(
+            "cannot hold a command that reads from stdin for review, so it was not run; \
+             pass the message with -m (gh: --body) or a file instead",
+        );
+    }
+    if let Some(message) = validate_run(&program, &args, &BTreeMap::new()) {
+        return err(message);
+    }
+    if !cwd.is_absolute() {
+        return err("cwd must be absolute");
+    }
+    if let Err(message) = resolve_pane(manager, Some(workspace_id), pane_id) {
+        return err(message);
+    }
+    let argv: Vec<String> = std::iter::once(program.clone())
+        .chain(args.iter().cloned())
+        .collect();
+    let from = cwd.clone();
+    let words = argv.clone();
+    let listed = tokio::task::spawn_blocking(move || {
+        // Snapshot first: anything that changes while listing then counts as moved.
+        let snapshot = WorkspaceManager::review_snapshot(kind, &from, &words)?;
+        Ok::<_, String>((review_files(kind, &from, &dir, &args)?, snapshot))
+    })
+    .await;
+    let (files, snapshot) = match listed {
+        Ok(Ok((files, _))) if files.is_empty() => return IpcResponse::PassThrough,
+        Ok(Ok(listed)) => listed,
+        Ok(Err(message)) => return err(message),
+        Err(e) => return err(format!("list review files: {e}")),
+    };
+    let id = manager
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue_review(PendingReview {
+            id: 0,
+            ws_id: workspace_id,
+            pane_id,
+            cwd,
+            kind,
+            argv,
+            files,
+            snapshot,
+            verdicts: BTreeMap::new(),
+        });
+    IpcResponse::ReviewQueued { id }
+}
+
 async fn dispatch(
     manager: &Arc<Mutex<WorkspaceManager>>,
     io: Option<&Arc<dyn PaneIo>>,
@@ -619,6 +719,7 @@ async fn dispatch(
                 Err(message) => IpcResponse::Error { message },
             }
         }
+        cmd @ IpcCommand::Shim { .. } => shim(manager, cmd).await,
         other => dispatch_locked(manager, other),
     }
 }
@@ -690,6 +791,23 @@ fn dispatch_locked(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> I
         }
         IpcCommand::PaneSend { .. } | IpcCommand::PaneTail { .. } => {
             err("pane input is not available")
+        }
+        IpcCommand::Shim { .. } => err("shim calls are not handled here"),
+        IpcCommand::WorktreeChanged {
+            workspace_id,
+            pane_id,
+            path: _,
+        } => {
+            if !mgr
+                .workspace(workspace_id)
+                .is_some_and(|w| w.panes.contains_key(&pane_id))
+            {
+                return err(format!(
+                    "pane {pane_id} not found in workspace {workspace_id}"
+                ));
+            }
+            mgr.mark_worktrees_stale(workspace_id);
+            IpcResponse::Ok
         }
         IpcCommand::PaneRun {
             workspace_id,

@@ -1,4 +1,7 @@
 mod approval;
+mod canvas;
+mod code_peek;
+mod context_view;
 pub mod cwd;
 mod diff_view;
 pub mod feed_view;
@@ -11,8 +14,11 @@ mod pane_io;
 mod panels;
 mod rename;
 mod resize;
+mod sessions_view;
+mod settings_overlay;
+mod terminal_element;
 mod tooltips;
-mod view_settings;
+mod wiring;
 mod worktrees_view;
 
 use std::collections::BTreeMap;
@@ -38,7 +44,7 @@ use gpui::{
     WindowOptions,
 };
 
-use crate::layout::compute_pane_grid_sizes;
+use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
 use crate::palette::{
     build_palette_entries, filter_palette, PaletteAction, MAX_VISIBLE_PALETTE_ITEMS,
@@ -77,6 +83,7 @@ pub(super) struct ArvineView {
     pub(super) show_sidebar: bool,
     sidebar_hover: bool,
     pub(super) show_view_settings: bool,
+    settings_section: settings_overlay::SettingsSection,
     pub(super) dragging_opacity: bool,
     pub(super) sync_input: bool,
     pub(super) zen_mode: bool,
@@ -91,6 +98,7 @@ pub(super) struct ArvineView {
     pub(super) palette_selected: usize,
     pub(super) theme: Theme,
     mouse: mouse::MouseState,
+    canvas_scroll: gpui::ScrollHandle,
     resize: resize::ResizeState,
     rename_edit: Option<crate::rename::NameEdit>,
     pub(super) focus_handle: FocusHandle,
@@ -105,6 +113,7 @@ pub(super) struct ArvineView {
     last_pty_sizes: BTreeMap<PaneId, (u16, u16)>,
     approvals: Arc<Approvals>,
     approval_seen: Option<(u64, Instant)>,
+    wiring: wiring::Wiring,
     _ipc: Option<IpcServer>,
     _runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -126,6 +135,7 @@ impl ArvineView {
             .unwrap_or("workspace")
             .to_string();
         let (ws_id, pane_id) = mgr.create_workspace(ws_name, cwd.clone());
+        mgr.set_review_mode(prefs.review_mode);
         if let Ok(git) = inspect_git(&cwd) {
             mgr.set_workspace_git(ws_id, git);
         }
@@ -179,7 +189,7 @@ impl ArvineView {
                 .await;
             let keep_going = view
                 .update(cx, |this, cx| {
-                    if this.poll_dirty_events() | this.approval_changed() {
+                    if this.poll_dirty_events() | this.approval_changed() | this.poll_wiring() {
                         cx.notify();
                     }
                 })
@@ -194,7 +204,15 @@ impl ArvineView {
         let tick_wake = wake.clone();
         cx.spawn(async move |view, cx| loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            if view.update(cx, |_, _| tick_wake.notify()).is_err() {
+            let ticked = view.update(cx, |this, cx| {
+                // Redraw once more so a finished stream drops its status ring.
+                let recent = |at: &Instant| at.elapsed() < canvas::STREAMING * 3;
+                if this.last_activity.values().any(recent) {
+                    cx.notify();
+                }
+                tick_wake.notify();
+            });
+            if ticked.is_err() {
                 break;
             }
         })
@@ -227,6 +245,7 @@ impl ArvineView {
             show_sidebar: false,
             sidebar_hover: false,
             show_view_settings: false,
+            settings_section: settings_overlay::SettingsSection::View,
             dragging_opacity: false,
             sync_input: false,
             zen_mode: false,
@@ -238,6 +257,7 @@ impl ArvineView {
             last_rss_refresh: Instant::now(),
             last_rss_bytes: process_rss_bytes().unwrap_or(0),
             last_activity: BTreeMap::new(),
+            canvas_scroll: gpui::ScrollHandle::new(),
             cached_snapshots: BTreeMap::new(),
             mouse: mouse::MouseState::default(),
             resize: Default::default(),
@@ -256,6 +276,7 @@ impl ArvineView {
             last_pty_sizes: BTreeMap::new(),
             approvals,
             approval_seen: None,
+            wiring: Default::default(),
             _ipc: ipc,
             _runtime: runtime,
         }
@@ -861,6 +882,9 @@ impl ArvineView {
         if self.approval_key(event, window, cx) {
             return; // a pending agent launch captures every key
         }
+        if self.peek_key(event, window, cx) {
+            return; // the deny reason never reaches the terminal
+        }
         let armed = leader_live(self.leader_armed, Instant::now());
         if !armed {
             self.leader_armed = None; // a stale arm must never swallow a key
@@ -1001,7 +1025,17 @@ impl ArvineView {
             };
         }
         let canvas_h = f32::from(vp.height) - MENUBAR_PX - STATUS_BAR_PX;
-        let desired = compute_pane_grid_sizes(layout, canvas_w, canvas_h);
+        // One font for all panes, so any painted grid gives the cell size.
+        let cell = self
+            .mouse
+            .bounds
+            .borrow()
+            .values()
+            .next()
+            .map_or(FALLBACK_CELL_PX, |g| {
+                (f32::from(g.cell_w), f32::from(g.line_h))
+            });
+        let desired = compute_pane_grid_sizes(layout, canvas_w, canvas_h, cell);
         let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
         for (pid, (cols, rows)) in desired {
             if self.last_pty_sizes.get(&pid) != Some(&(cols, rows)) {
@@ -1056,7 +1090,7 @@ impl ArvineView {
                 let is_pulsing = self
                     .last_activity
                     .get(&pid)
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(1500));
+                    .is_some_and(|at| at.elapsed() < canvas::STREAMING);
 
                 let border_color = if has_notif {
                     t.notify()
@@ -1078,7 +1112,7 @@ impl ArvineView {
                     t.text_muted()
                 };
 
-                let rendered_rows = self.render_terminal_rows(pid, snap, is_focused);
+                let terminal = self.terminal_element(pid, snap, is_focused);
 
                 div()
                     .flex_1()
@@ -1114,22 +1148,17 @@ impl ArvineView {
                         cx,
                     ))
                     .child(
-                        wire_pane_mouse(
-                            div().id(("pane-scroll", pid)),
-                            pid,
-                            &self.mouse.bounds,
-                            cx,
-                        )
-                        .flex_1()
-                        .overflow_scroll()
-                        .scrollbar_width(px(0.))
-                        .p(Space::sm())
-                        .flex()
-                        .flex_col()
-                        .font_family("Consolas")
-                        .text_xs()
-                        .text_color(t.text_primary())
-                        .children(rendered_rows),
+                        wire_pane_mouse(div().id(("pane-scroll", pid)), pid, cx)
+                            .flex_1()
+                            .overflow_scroll()
+                            .scrollbar_width(px(0.))
+                            .p(Space::sm())
+                            .flex()
+                            .flex_col()
+                            .font_family("Consolas")
+                            .text_xs()
+                            .text_color(t.text_primary())
+                            .child(terminal),
                     )
                     .into_any_element()
             }
@@ -1183,6 +1212,8 @@ impl Render for ArvineView {
             self.zoomed_pane = None;
             self.cached_snapshots.clear();
         }
+
+        self.sync_pages(active_ws.as_ref(), cx);
 
         let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
         let sidebar = if self.show_sidebar || self.sidebar_hover {
@@ -1255,9 +1286,11 @@ impl Render for ArvineView {
                 .h_full()
                 .flex()
                 .flex_col()
+                .relative()
                 .child(
                     div()
                         .id("canvas-scroll")
+                        .track_scroll(&self.canvas_scroll)
                         .flex_1()
                         .min_h(px(0.))
                         .scrollbar_width(px(0.))
@@ -1265,7 +1298,8 @@ impl Render for ArvineView {
                         .overflow_y_hidden()
                         .flex()
                         .child(canvas),
-                ),
+                )
+                .children(self.render_pagination(cx)),
         );
 
         let status_bar = self.render_status_bar(status_left, cx);
@@ -1298,7 +1332,9 @@ impl Render for ArvineView {
                     this.sidebar_hover = false;
                     cx.notify();
                 }
-                if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
+                if this.wiring.code_peek.reason.is_some() {
+                    // Typing a deny reason: the panel stays.
+                } else if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
                     let vp_w = f32::from(vp.width);
                     let panel_w = overview::overview_panel_width(this.overview_page) + 20.0;
                     let next_ov_hover = overview::hover_after_move(
@@ -1352,7 +1388,7 @@ impl Render for ArvineView {
         }
 
         if self.show_view_settings {
-            root = root.child(self.render_view_settings_popover(cx));
+            root = root.child(self.render_settings_overlay(cx));
         }
 
         if self.show_palette {

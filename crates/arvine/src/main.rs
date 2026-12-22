@@ -3,9 +3,25 @@ use std::path::PathBuf;
 use arvine::cli::{parse_args, run_ipc_command, Command};
 
 fn main() {
+    let mut argv = std::env::args_os();
+    let argv0 = PathBuf::from(argv.next().unwrap_or_default());
+    // As a `git` or `gh` shim, nothing below applies: the arguments belong to the real program.
+    if let Some(name) = arvine::shim::program_name(&argv0) {
+        std::process::exit(arvine::shim::run(&home(), name, argv.collect()));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = parse_args(&args).and_then(|cmd| match cmd {
-        Command::Gui => arvine::gui::launch_gui(home()),
+        Command::Gui => {
+            // Panes inherit this process's environment.
+            std::env::remove_var(arvine::shim::APPROVED_ENV);
+            let home = home();
+            if let Err(e) =
+                std::env::current_exe().and_then(|exe| arvine::shim::install(&home, &exe))
+            {
+                eprintln!("arvine: git/gh review shims not installed: {e}");
+            }
+            arvine::gui::launch_gui(home)
+        }
         Command::Hook { json } => {
             let env = |k| std::env::var(k).ok();
             let note = arvine::hook::run(

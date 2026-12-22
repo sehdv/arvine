@@ -63,8 +63,11 @@ fn pane_env_has_only_arvine_vars_and_no_agent_account_or_endpoint_vars() {
     );
     assert_eq!(env.get("ARVINE_PANE").map(String::as_str), Some("pane-1"));
     assert!(env.contains_key("ARVINE_HOME"));
-    assert_eq!(pane_env(dir.path(), None, None).len(), 1);
-    for key in env.keys() {
+    assert_eq!(pane_env(dir.path(), None, None).len(), 2);
+    let path_key = env.keys().find(|k| k.eq_ignore_ascii_case("PATH")).unwrap();
+    let first = std::env::split_paths(&env[path_key]).next().unwrap();
+    assert_eq!(first, dir.path().join("shims"));
+    for key in env.keys().filter(|k| *k != path_key) {
         let k = key.to_ascii_uppercase();
         assert!(k.starts_with("ARVINE_"), "unexpected pane env var {key}");
         assert!(
