@@ -13,8 +13,12 @@ env:
 
 jobs:
   gates:
-    name: "lint: gates"
-    runs-on: ubuntu-latest
+    name: "lint: gates (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -76,7 +80,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: clippy
+          shared-key: clippy-${{ matrix.crate }}
 
       - name: Rust clippy (-D warnings)
         run: cargo clippy -p ${{ matrix.crate }} --all-targets -- -D warnings
@@ -97,7 +101,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test
+          shared-key: test-${{ matrix.crate }}
 
       - name: Tests
         run: cargo test -p ${{ matrix.crate }}
