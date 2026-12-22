@@ -67,3 +67,29 @@ fn a_notice_without_kind_loads_as_finished() {
     let n: Notification = serde_json::from_str(r#"{"title":null,"body":"x"}"#).expect("json");
     assert_eq!(n.kind, Finished);
 }
+
+#[test]
+fn user_input_clears_only_that_panes_notice() {
+    let mut m = WorkspaceManager::new();
+    let (ws, a) = m.create_workspace("w", PathBuf::from("."));
+    let b = m
+        .split_pane(ws, a, arvine_mux::workspace::SplitAxis::Horizontal)
+        .expect("split");
+    for pane in [a, b] {
+        m.notify_pane_as(ws, pane, None, "?".into(), Some(NeedsInput))
+            .expect("notify");
+    }
+    let before = m.revision();
+    m.clear_notice(ws, a);
+    assert_eq!(kind_of(&m, ws, a), None);
+    assert_eq!(kind_of(&m, ws, b), Some(NeedsInput));
+    assert!(m.revision() > before, "the ring must redraw");
+    let cleared = m.revision();
+    m.clear_notice(ws, a);
+    m.clear_notice(ws + 99, a);
+    assert_eq!(
+        m.revision(),
+        cleared,
+        "typing without a notice costs nothing"
+    );
+}

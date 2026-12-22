@@ -808,17 +808,17 @@ impl ArvineView {
             return; // keys, pastes and drops never reach a hidden terminal
         }
         let targets: Vec<PaneId> = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.active_workspace_id()
-                .and_then(|id| mgr.workspace(id))
-                .map(|w| {
-                    if self.sync_input {
-                        w.panes.keys().copied().collect()
-                    } else {
-                        vec![w.active_pane]
-                    }
-                })
-                .unwrap_or_default()
+            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ws) = mgr.active_workspace_id() else {
+                return;
+            };
+            let targets: Vec<PaneId> = match mgr.workspace(ws) {
+                Some(w) if self.sync_input => w.panes.keys().copied().collect(),
+                Some(w) => vec![w.active_pane],
+                None => return,
+            };
+            targets.iter().for_each(|&p| mgr.clear_notice(ws, p));
+            targets
         };
 
         if !targets.is_empty() {

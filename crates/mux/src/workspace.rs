@@ -756,6 +756,15 @@ impl WorkspaceManager {
         Ok(())
     }
 
+    /// The user typed or pasted into the pane, so its notice is answered.
+    pub fn clear_notice(&mut self, ws_id: WorkspaceId, pane_id: PaneId) {
+        let pane = self.workspaces.get_mut(&ws_id);
+        let pane = pane.and_then(|ws| ws.panes.get_mut(&pane_id));
+        if pane.is_some_and(|p| p.notification.take().is_some()) {
+            self.bump();
+        }
+    }
+
     pub fn resize_root(&mut self, ws_id: WorkspaceId, ratio: f32) -> Result<(), String> {
         if ratio.is_nan() {
             return Err("split ratio must not be NaN".to_string());
