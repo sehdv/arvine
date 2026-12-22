@@ -656,6 +656,8 @@ pub(super) fn render_code_peek(
     div()
         .size_full()
         .flex()
+        // GPUI text defaults to black; names, buttons and notes inherit this.
+        .text_color(t.text_primary())
         .child(rail)
         .child(
             div()

@@ -44,7 +44,7 @@ use gpui::{
     WindowOptions,
 };
 
-use crate::layout::compute_pane_grid_sizes;
+use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
 use crate::palette::{
     build_palette_entries, filter_palette, PaletteAction, MAX_VISIBLE_PALETTE_ITEMS,
@@ -1025,7 +1025,17 @@ impl ArvineView {
             };
         }
         let canvas_h = f32::from(vp.height) - MENUBAR_PX - STATUS_BAR_PX;
-        let desired = compute_pane_grid_sizes(layout, canvas_w, canvas_h);
+        // One font for all panes, so any painted grid gives the cell size.
+        let cell = self
+            .mouse
+            .bounds
+            .borrow()
+            .values()
+            .next()
+            .map_or(FALLBACK_CELL_PX, |g| {
+                (f32::from(g.cell_w), f32::from(g.line_h))
+            });
+        let desired = compute_pane_grid_sizes(layout, canvas_w, canvas_h, cell);
         let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
         for (pid, (cols, rows)) in desired {
             if self.last_pty_sizes.get(&pid) != Some(&(cols, rows)) {
@@ -1138,22 +1148,17 @@ impl ArvineView {
                         cx,
                     ))
                     .child(
-                        wire_pane_mouse(
-                            div().id(("pane-scroll", pid)),
-                            pid,
-                            &self.mouse.bounds,
-                            cx,
-                        )
-                        .flex_1()
-                        .overflow_scroll()
-                        .scrollbar_width(px(0.))
-                        .p(Space::sm())
-                        .flex()
-                        .flex_col()
-                        .font_family("Consolas")
-                        .text_xs()
-                        .text_color(t.text_primary())
-                        .child(terminal),
+                        wire_pane_mouse(div().id(("pane-scroll", pid)), pid, cx)
+                            .flex_1()
+                            .overflow_scroll()
+                            .scrollbar_width(px(0.))
+                            .p(Space::sm())
+                            .flex()
+                            .flex_col()
+                            .font_family("Consolas")
+                            .text_xs()
+                            .text_color(t.text_primary())
+                            .child(terminal),
                     )
                     .into_any_element()
             }

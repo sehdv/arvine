@@ -1,17 +1,12 @@
 //! Mouse input glue for terminal panes. Pure logic lives in the sibling modules.
 
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::rc::Rc;
-
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
 use gpui::{
-    div, font, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context, Div, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful,
-    Window,
+    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful, Window,
 };
 
-use super::terminal_element::{highlight_segments, Segment};
+use super::terminal_element::{highlight_segments, Grids, Segment};
 use super::ArvineView;
 use crate::context_menu::{menu_entries, MenuAction};
 use crate::links::link_at;
@@ -19,19 +14,14 @@ use crate::selection::{char_at_col, select_all, word_range, Pos, Selection};
 use crate::theme::{Radius, Space, Theme};
 use crate::wheel::{wheel_to_lines, WheelDelta};
 
-/// Row height of the pane text (`text_xs` line height).
-const ROW_PX: f32 = 16.0;
-const FALLBACK_CELL_PX: f32 = 7.2;
-
 #[derive(Default)]
 pub(super) struct MouseState {
     pub selection: Option<(PaneId, Selection)>,
     /// Open right-click menu: workspace, pane and window position.
     context_menu: Option<(WorkspaceId, PaneId, Point<Pixels>)>,
     dragging: bool,
-    /// Text-area bounds per pane, written during prepaint by the pane's canvas.
-    pub bounds: Rc<RefCell<BTreeMap<PaneId, Bounds<Pixels>>>>,
-    cell_px: Cell<f32>,
+    /// Painted cell grid per pane, written by the terminal element.
+    pub bounds: Grids,
     /// Link under the pointer: pane, row and char index.
     hover: Option<(PaneId, usize, usize)>,
 }
@@ -59,33 +49,16 @@ impl MouseState {
     }
 }
 
-/// Invisible child that records the pane text area so pixels map to cells.
-fn mouse_bounds_probe(
-    store: &Rc<RefCell<BTreeMap<PaneId, Bounds<Pixels>>>>,
-    pid: PaneId,
-) -> impl IntoElement {
-    let store = Rc::clone(store);
-    gpui::canvas(
-        move |b, _, _| {
-            store.borrow_mut().insert(pid, b);
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .size_full()
-}
-
 /// Attach every mouse handler a terminal pane needs to its scroll area.
 pub(super) fn wire_pane_mouse(
     el: Stateful<Div>,
     pid: PaneId,
-    bounds: &Rc<RefCell<BTreeMap<PaneId, Bounds<Pixels>>>>,
     cx: &mut Context<ArvineView>,
 ) -> Stateful<Div> {
     el.on_scroll(cx.listener(move |this, ev, _, cx| this.wheel_pane(pid, ev, cx)))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, ev, w, cx| this.mouse_down_left(pid, ev, w, cx)),
+            cx.listener(move |this, ev, _, cx| this.mouse_down_left(pid, ev, cx)),
         )
         .on_mouse_down(
             MouseButton::Right,
@@ -100,7 +73,7 @@ pub(super) fn wire_pane_mouse(
                 this.paste_clipboard(cx);
             }),
         )
-        .on_mouse_move(cx.listener(move |this, ev, w, cx| this.mouse_move(pid, ev, w, cx)))
+        .on_mouse_move(cx.listener(move |this, ev, _, cx| this.mouse_move(pid, ev, cx)))
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.mouse_up_left(cx)),
@@ -109,8 +82,6 @@ pub(super) fn wire_pane_mouse(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.mouse_up_left(cx)),
         )
-        .relative()
-        .child(mouse_bounds_probe(bounds, pid))
 }
 
 impl ArvineView {
@@ -141,28 +112,11 @@ impl ArvineView {
         cx.notify();
     }
 
-    fn cell_px(&self, window: &Window) -> f32 {
-        let cached = self.mouse.cell_px.get();
-        if cached > 0.0 {
-            return cached;
-        }
-        let ts = window.text_system();
-        let w = ts
-            .advance(ts.resolve_font(&font("Consolas")), px(12.), 'm')
-            .map_or(FALLBACK_CELL_PX, |s| f32::from(s.width));
-        let w = if w > 1.0 { w } else { FALLBACK_CELL_PX };
-        self.mouse.cell_px.set(w);
-        w
-    }
-
     /// Snapshot row and char index under a window point, clamped into the pane.
-    fn pos_at(&self, pid: PaneId, at: Point<Pixels>, window: &Window) -> Option<Pos> {
+    fn pos_at(&self, pid: PaneId, at: Point<Pixels>) -> Option<Pos> {
         let snap = self.cached_snapshots.get(&pid).map(|(_, s)| s.clone())?;
-        let b = *self.mouse.bounds.borrow().get(&pid)?;
-        let x = f32::from(at.x - b.origin.x) - Space::SM;
-        let y = f32::from(at.y - b.origin.y) - Space::SM;
-        let row = ((y / ROW_PX).floor().max(0.0) as usize).min(snap.lines.len().saturating_sub(1));
-        let col = (x / self.cell_px(window)).floor().max(0.0) as usize;
+        let (row, col) = self.mouse.bounds.borrow().get(&pid)?.cell_at(at);
+        let row = row.min(snap.lines.len().saturating_sub(1));
         let line = snap.lines.get(row).map_or("", String::as_str);
         Some(Pos {
             row,
@@ -174,10 +128,9 @@ impl ArvineView {
         &mut self,
         pid: PaneId,
         ev: &MouseDownEvent,
-        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pos) = self.pos_at(pid, ev.position, window) else {
+        let Some(pos) = self.pos_at(pid, ev.position) else {
             return;
         };
         if ev.modifiers.control {
@@ -224,13 +177,7 @@ impl ArvineView {
     }
 
     /// Focus follows the mouse; never during a divider drag or a selection.
-    pub(super) fn mouse_move(
-        &mut self,
-        pid: PaneId,
-        ev: &MouseMoveEvent,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn mouse_move(&mut self, pid: PaneId, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let selecting = self.mouse.dragging || ev.pressed_button.is_some();
         let active = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,7 +191,7 @@ impl ArvineView {
             self.focus_pane_by_id(pid);
             cx.notify();
         }
-        let Some(pos) = self.pos_at(pid, ev.position, window) else {
+        let Some(pos) = self.pos_at(pid, ev.position) else {
             return;
         };
         if !self.mouse.dragging || ev.pressed_button != Some(MouseButton::Left) {

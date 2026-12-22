@@ -1,18 +1,40 @@
 //! Terminal rows as one custom element: each row is a single shaped line, no div per span.
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use arvine_mux::workspace::PaneId;
 use arvine_pty::{CellColor, ScreenSnapshot, StyledSpan};
 use gpui::{
     point, px, relative, rgba, size, App, Bounds, Element, ElementId, FontStyle, FontWeight,
-    GlobalElementId, InspectorElementId, LayoutId, Pixels, Rgba, ShapedLine, SharedString, Style,
-    TextAlign, TextRun, UnderlineStyle, Window,
+    GlobalElementId, InspectorElementId, LayoutId, Pixels, Point, Rgba, ShapedLine, SharedString,
+    Style, TextAlign, TextRun, UnderlineStyle, Window,
 };
 
 use super::ArvineView;
-use crate::terminal_input::insert_cursor_marker;
+use crate::selection::cell_width;
 use crate::theme::Theme;
 
-/// Height of a row that has no text.
-const EMPTY_ROW_PX: f32 = 15.0;
+/// Where a pane's cells were last painted; hit-testing reads exactly what paint used.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Grid {
+    pub origin: Point<Pixels>,
+    pub cell_w: Pixels,
+    pub line_h: Pixels,
+}
+
+impl Grid {
+    /// Row and cell column under a window point, clamped to the top left.
+    pub fn cell_at(&self, at: Point<Pixels>) -> (usize, usize) {
+        let index = |d: Pixels, step: Pixels| (f32::from(d) / f32::from(step)).max(0.0) as usize;
+        (
+            index(at.y - self.origin.y, self.line_h),
+            index(at.x - self.origin.x, self.cell_w),
+        )
+    }
+}
+
+pub(super) type Grids = Rc<RefCell<BTreeMap<PaneId, Grid>>>;
 
 /// A stretch of one row that shares a look.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,14 +124,18 @@ pub(super) fn highlight_segments(
         .collect()
 }
 
-/// Segments per row. A highlighted row wins over the cursor row, which wins over styled spans.
+/// `(row, cell column)` of the cursor, hidden while scrolled back.
+fn cursor_cell(snap: &ScreenSnapshot, show_cursor: bool) -> Option<(usize, usize)> {
+    (show_cursor && snap.scrollback_offset == 0)
+        .then(|| (snap.cursor_row.into(), snap.cursor_col.into()))
+}
+
+/// Segments per row. A highlighted row wins over styled spans.
 fn screen_rows(
     snap: &ScreenSnapshot,
-    show_cursor: bool,
     t: &Theme,
     highlight: impl Fn(usize, &str) -> Option<Vec<Segment>>,
 ) -> Vec<Vec<Segment>> {
-    let cursor_row = (show_cursor && snap.scrollback_offset == 0).then_some(snap.cursor_row);
     snap.styled_lines
         .iter()
         .enumerate()
@@ -118,24 +144,26 @@ fn screen_rows(
             if let Some(segments) = line.and_then(|l| highlight(row, l)) {
                 return segments;
             }
-            if cursor_row.is_some_and(|c| usize::from(c) == row) {
-                let text =
-                    insert_cursor_marker(line.unwrap_or_default(), usize::from(snap.cursor_col));
-                return vec![Segment::plain(text, t.text_primary())];
-            }
             spans.iter().map(|sp| styled_segment(sp, t)).collect()
         })
         .collect()
 }
 
-/// One line of text plus its runs; run lengths are UTF-8 bytes.
+/// One line of text plus its runs; run lengths are UTF-8 bytes. A wide char is followed by a
+/// filler space so that every cell holds one glyph when the glyphs are forced to the cell width.
 fn shaping_input(segments: &[Segment], base: &TextRun) -> (String, Vec<TextRun>) {
     let mut text = String::new();
     let runs = segments
         .iter()
         .filter(|s| !s.text.is_empty())
         .map(|s| {
-            text.push_str(&s.text);
+            let start = text.len();
+            for ch in s.text.chars() {
+                text.push(ch);
+                if cell_width(ch) == 2 {
+                    text.push(' ');
+                }
+            }
             let mut font = base.font.clone();
             if s.bold {
                 font.weight = FontWeight::BOLD;
@@ -144,7 +172,7 @@ fn shaping_input(segments: &[Segment], base: &TextRun) -> (String, Vec<TextRun>)
                 font.style = FontStyle::Italic;
             }
             TextRun {
-                len: s.text.len(),
+                len: text.len() - start,
                 font,
                 color: s.fg.into(),
                 background_color: s.bg.map(Into::into),
@@ -161,6 +189,10 @@ fn shaping_input(segments: &[Segment], base: &TextRun) -> (String, Vec<TextRun>)
 
 pub(super) struct TerminalElement {
     rows: Vec<Vec<Segment>>,
+    cursor: Option<(usize, usize)>,
+    cursor_color: Rgba,
+    pid: PaneId,
+    grids: Grids,
 }
 
 impl ArvineView {
@@ -172,17 +204,27 @@ impl ArvineView {
     ) -> TerminalElement {
         let t = self.theme;
         let rows = snap.map_or_else(Vec::new, |s| {
-            screen_rows(s, is_focused, &t, |row, line| {
+            screen_rows(s, &t, |row, line| {
                 self.mouse.row_highlight(pid, row, line, &t)
             })
         });
-        TerminalElement { rows }
+        TerminalElement {
+            rows,
+            cursor: snap.and_then(|s| cursor_cell(s, is_focused)),
+            // Translucent so the glyph under the cursor stays readable.
+            cursor_color: Rgba {
+                a: 0.5,
+                ..t.text_primary()
+            },
+            pid,
+            grids: Rc::clone(&self.mouse.bounds),
+        }
     }
 }
 
 impl Element for TerminalElement {
-    /// Shaped rows (`None` when empty) and the row height for text rows.
-    type RequestLayoutState = (Vec<Option<ShapedLine>>, Pixels);
+    /// Shaped rows (`None` when empty), cell width and row height.
+    type RequestLayoutState = (Vec<Option<ShapedLine>>, Pixels, Pixels);
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -204,25 +246,30 @@ impl Element for TerminalElement {
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
         let base = text_style.to_run(0);
+        let text_system = window.text_system();
+        let cell_w = text_system
+            .advance(text_system.resolve_font(&base.font), font_size, 'm')
+            .map(|s| s.width)
+            .ok()
+            .filter(|w| *w > px(1.))
+            .unwrap_or(font_size * 0.6);
         let mut width = px(0.);
-        let mut height = px(0.);
+        let height = line_height * self.rows.len() as f32;
         let lines: Vec<Option<ShapedLine>> = self
             .rows
             .iter()
             .map(|segments| {
                 let (text, runs) = shaping_input(segments, &base);
                 if text.is_empty() {
-                    height += px(EMPTY_ROW_PX);
                     return None;
                 }
                 let line = window.text_system().shape_line(
                     SharedString::from(text),
                     font_size,
                     &runs,
-                    None,
+                    Some(cell_w),
                 );
-                width = width.max(line.width());
-                height += line_height;
+                width = width.max(cell_w * line.text.chars().count() as f32);
                 Some(line)
             })
             .collect();
@@ -234,7 +281,7 @@ impl Element for TerminalElement {
         style.size.width = relative(1.).into();
         style.size.height = height.into();
         let id = window.request_layout(style, [], cx);
-        (id, (lines, line_height))
+        (id, (lines, cell_w, line_height))
     }
 
     fn prepaint(
@@ -253,15 +300,25 @@ impl Element for TerminalElement {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        (lines, line_height): &mut Self::RequestLayoutState,
+        (lines, cell_w, line_height): &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let grid = Grid {
+            origin: bounds.origin,
+            cell_w: *cell_w,
+            line_h: *line_height,
+        };
+        let old = self.grids.borrow_mut().insert(self.pid, grid);
+        // PTY sizes follow these metrics: render once more when they change.
+        if old.map(|g| (g.cell_w, g.line_h)) != Some((*cell_w, *line_height)) {
+            window.on_next_frame(|window, _| window.refresh());
+        }
         let mut origin = bounds.origin;
         for line in lines {
             let Some(line) = line else {
-                origin = point(origin.x, origin.y + px(EMPTY_ROW_PX));
+                origin = point(origin.x, origin.y + *line_height);
                 continue;
             };
             let row = Bounds::new(origin, size(bounds.size.width, *line_height));
@@ -272,6 +329,14 @@ impl Element for TerminalElement {
                 let _ = line.paint(origin, *line_height, align, None, window, cx);
             }
             origin = point(origin.x, origin.y + *line_height);
+        }
+        if let Some((row, col)) = self.cursor {
+            let at = point(
+                bounds.origin.x + *cell_w * col as f32,
+                bounds.origin.y + *line_height * row as f32,
+            );
+            let cell = Bounds::new(at, size(*cell_w, *line_height));
+            window.paint_quad(gpui::fill(cell, self.cursor_color));
         }
     }
 }
@@ -374,18 +439,53 @@ mod tests {
             alive: true,
         };
         let none = |_: usize, _: &str| None;
-        let rows = screen_rows(&snap, true, &t, none);
+        let rows = screen_rows(&snap, &t, none);
         assert_eq!(texts(&rows[0]), ["o", "ne"]);
-        assert_eq!(texts(&rows[1]), ["t█wo"]);
+        assert_eq!(texts(&rows[1]), ["two"]);
         assert!(rows[2].is_empty());
-
-        assert_eq!(texts(&screen_rows(&snap, false, &t, none)[1]), ["two"]);
-        let marked = screen_rows(&snap, true, &t, |row, _| {
+        let marked = screen_rows(&snap, &t, |row, _| {
             (row == 1).then(|| vec![Segment::plain("hl".into(), t.text_primary())])
         });
         assert_eq!(texts(&marked[1]), ["hl"]);
+
+        assert_eq!(cursor_cell(&snap, true), Some((1, 1)));
+        assert_eq!(cursor_cell(&snap, false), None);
         snap.scrollback_offset = 2;
-        assert_eq!(texts(&screen_rows(&snap, true, &t, none)[1]), ["two"]);
+        assert_eq!(cursor_cell(&snap, true), None);
+    }
+
+    #[test]
+    fn one_char_per_cell() {
+        let t = theme();
+        let base = gpui::TextStyle::default().to_run(0);
+        for line in ["ab|", "界面|", "a🎉b漢|", "─é|"] {
+            let segment = Segment::plain(line.into(), t.text_primary());
+            let (text, runs) = shaping_input(&[segment], &base);
+            let cells: usize = line.chars().map(cell_width).sum();
+            assert_eq!(text.chars().count(), cells, "{line}");
+            assert_eq!(runs[0].len, text.len(), "{line}");
+        }
+    }
+
+    #[test]
+    fn cell_at_follows_painted_metrics() {
+        for (cell_w, line_h) in [(6.6, 19.0), (13.2, 38.0)] {
+            let grid = Grid {
+                origin: point(px(10.), px(20.)),
+                cell_w: px(cell_w),
+                line_h: px(line_h),
+            };
+            for (row, col) in [(0, 0), (9, 3), (40, 120)] {
+                for inset in [0.1, 0.9] {
+                    let at = point(
+                        px(10. + (col as f32 + inset) * cell_w),
+                        px(20. + (row as f32 + inset) * line_h),
+                    );
+                    assert_eq!(grid.cell_at(at), (row, col));
+                }
+            }
+            assert_eq!(grid.cell_at(point(px(0.), px(0.))), (0, 0));
+        }
     }
 
     #[test]
@@ -406,8 +506,8 @@ mod tests {
             },
         ];
         let (text, runs) = shaping_input(&segments, &base);
-        assert_eq!(text, "λ界x");
-        assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), [5, 1]);
+        assert_eq!(text, "λ界 x");
+        assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), [6, 1]);
         assert_eq!(runs[0].font.weight, FontWeight::BOLD);
         assert!(runs[0].underline.is_some() && runs[0].background_color.is_none());
         assert_eq!(runs[1].font.style, FontStyle::Italic);
