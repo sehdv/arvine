@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
@@ -42,8 +42,13 @@ pub struct Captured {
 }
 
 /// Runs one job to completion or timeout. `Err` means it could not be started or waited on.
+///
+/// A relative program path is resolved against the job's `cwd`, a bare name on `PATH`.
 pub fn run(job: &Job) -> io::Result<Output> {
-    let mut command = hidden(Command::new(&job.program));
+    let mut command = hidden(Command::new(program(job)?));
+    // Its own group, so a timeout can kill everything it started.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     command
         .args(&job.args)
         .current_dir(&job.cwd)
@@ -73,6 +78,49 @@ pub fn run(job: &Job) -> io::Result<Output> {
         stdout: take(stdout),
         stderr: take(stderr),
     })
+}
+
+fn program(job: &Job) -> io::Result<PathBuf> {
+    let program = Path::new(&job.program);
+    if program.components().nth(1).is_none() && !job.program.to_string_lossy().contains(['/']) {
+        #[cfg(windows)]
+        if let Some(found) = on_path(program) {
+            return Ok(found);
+        }
+        Ok(program.to_path_buf())
+    } else if program.is_absolute() {
+        Ok(program.to_path_buf())
+    } else {
+        std::path::absolute(job.cwd.join(program))
+    }
+}
+
+/// The first match on `PATH`, trying the `PATHEXT` extensions; std alone only tries `.exe`.
+#[cfg(windows)]
+fn on_path(name: &Path) -> Option<PathBuf> {
+    // Only what CreateProcess can start; PATHEXT also lists scripts it cannot.
+    const RUNNABLE: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| RUNNABLE.join(";"));
+    let extensions: Vec<_> = pathext
+        .split(';')
+        .map(str::to_ascii_lowercase)
+        .filter(|e| RUNNABLE.contains(&e.as_str()))
+        .collect();
+    let path = std::env::var_os("PATH")?;
+    // Relative entries would search the server's own directory.
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| {
+            let plain = dir.join(name);
+            if name.extension().is_some() && plain.is_file() {
+                return Some(plain);
+            }
+            extensions.iter().find_map(|extension| {
+                let mut file = plain.clone().into_os_string();
+                file.push(extension);
+                Some(PathBuf::from(file)).filter(|f| f.is_file())
+            })
+        })
 }
 
 /// Runs jobs in parallel on at most [`MAX_WORKERS`] threads; results are in input order.
@@ -149,6 +197,14 @@ fn wait(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> 
     #[cfg(windows)]
     let _ = hidden(Command::new("taskkill"))
         .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    // The child is not reaped yet, so its id still names its process group.
+    #[cfg(unix)]
+    let _ = Command::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{}", child.id())])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -297,6 +353,18 @@ mod tests {
         assert!(ok(&job).timed_out);
         thread::sleep(Duration::from_secs(5));
         assert!(!dir.path().join("survived").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bare_names_resolve_on_path_through_pathext() {
+        let found = |name: &str| {
+            let path = on_path(Path::new(name))?;
+            Some(path.file_name()?.to_string_lossy().to_ascii_lowercase())
+        };
+        assert_eq!(found("cmd").as_deref(), Some("cmd.exe"));
+        assert_eq!(found("cmd.exe").as_deref(), Some("cmd.exe"));
+        assert_eq!(found("arvine-no-such-program"), None);
     }
 
     #[test]

@@ -133,6 +133,8 @@ impl Ctx<'_> {
         fs::metadata(&base).map_err(|e| format!("{root}: {e}"))?;
         let prefix = match root.trim_end_matches(['/', '\\']) {
             "." => String::new(),
+            // Nothing but separators: the filesystem root.
+            "" if !root.is_empty() => "/".into(),
             trimmed => trimmed.replace('\\', "/"),
         };
         let entries = WalkDir::new(&base)
@@ -150,6 +152,7 @@ impl Ctx<'_> {
             let shown = match (prefix.is_empty(), relative.is_empty()) {
                 (true, _) => relative,
                 (false, true) => prefix.clone(),
+                (false, false) if prefix.ends_with('/') => format!("{prefix}{relative}"),
                 (false, false) => format!("{prefix}/{relative}"),
             };
             (entry, shown)
@@ -234,7 +237,7 @@ fn outline(ctx: &Ctx, _: &str, rest: &[&str], out: &mut Out) -> Result<(), Strin
         return Err("usage: outline FILE".into());
     };
     let definition = regex(
-        r#"^(pub(\([^)]*\))?\s+)?(export\s+)?(default\s+)?((async|unsafe|const|abstract|static|declare|extern(\s+"[^"]*")?)\s+)*(fn|func|function|def|class|struct|enum|trait|impl|interface|type|mod|const|static|let|macro_rules!)\b"#,
+        r#"^(pub(\([^)]*\))?\s+)?(export\s+)?(default\s+)?((async|unsafe|const|abstract|static|declare|extern(\s+"[^"]*")?)\s+)*(fn|func|function|def|class|struct|enum|trait|impl|interface|type|mod|const|static|let)\b|^(pub(\([^)]*\))?\s+)?macro_rules!"#,
         false,
     )?;
     for (number, line) in ctx.text(file)?.lines().enumerate() {
@@ -312,13 +315,21 @@ fn ls(ctx: &Ctx, _: &str, rest: &[&str], out: &mut Out) -> Result<(), String> {
     Ok(())
 }
 
-/// `diff A B`: unified diff, empty when the files match.
+/// `diff A B`: unified diff, empty only when the bytes are identical.
 fn diff(ctx: &Ctx, _: &str, rest: &[&str], out: &mut Out) -> Result<(), String> {
     let [a, b] = rest else {
         return Err("usage: diff A B".into());
     };
-    let (old, new) = (ctx.text(a)?, ctx.text(b)?);
-    let ops = line_ops(&lines(&old), &lines(&new))?;
+    let (old, new) = (ctx.read(a)?, ctx.read(b)?);
+    if old == new {
+        return Ok(());
+    }
+    // Lossy decoding could make different bytes look equal.
+    let (Ok(old), Ok(new)) = (std::str::from_utf8(&old), std::str::from_utf8(&new)) else {
+        out.push(&format!("Binary files {a} and {b} differ"));
+        return Ok(());
+    };
+    let ops = line_ops(&lines(old), &lines(new))?;
     let changed: Vec<usize> = (0..ops.len()).filter(|&i| ops[i].0 != ' ').collect();
     if changed.is_empty() {
         return Ok(());

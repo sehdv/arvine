@@ -7,7 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-/// File contents keyed by path, served only while mtime and length still match.
+/// Timestamps tick coarsely (up to ~16 ms), so a file changed this recently can change
+/// again without any of them moving.
+const RACY: Duration = Duration::from_millis(50);
+
+/// File contents keyed by path, served only while mtime, length and change time still match.
 pub struct RamCache {
     cap: usize,
     ttl: Duration,
@@ -22,10 +26,56 @@ struct State {
 }
 
 struct Entry {
-    stamp: (SystemTime, u64),
+    stamp: Stamp,
+    /// The stamp was too fresh to trust: compare bytes before serving.
+    racy: bool,
     data: Arc<[u8]>,
     tick: u64,
     touched: Instant,
+}
+
+/// Modified time, length, change time. Unlike the first, the last cannot be set back.
+type Stamp = (SystemTime, u64, SystemTime);
+
+fn is_racy(stamp: Stamp) -> bool {
+    // A change time in the future counts as recent.
+    !matches!(stamp.2.elapsed(), Ok(age) if age >= RACY)
+}
+
+#[cfg(unix)]
+fn change_time(_: &Path, meta: &fs::Metadata) -> io::Result<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    // Times before 1970 all map to the epoch.
+    let seconds = u64::try_from(meta.ctime()).unwrap_or(0);
+    Ok(SystemTime::UNIX_EPOCH + Duration::new(seconds, meta.ctime_nsec() as u32))
+}
+
+#[cfg(windows)]
+fn change_time(path: &Path, _: &fs::Metadata) -> io::Result<SystemTime> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    /// 100 ns ticks from 1601 to 1970.
+    const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+    let file = fs::File::open(path)?;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open for the whole call and the buffer matches the class and size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ticks = u64::try_from(info.ChangeTime - UNIX_EPOCH_TICKS).unwrap_or(0);
+    let since = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+    Ok(SystemTime::UNIX_EPOCH + since)
 }
 
 impl State {
@@ -71,14 +121,15 @@ impl RamCache {
     /// Files larger than the cap are read every time and never stored.
     pub fn read(&self, path: &Path) -> io::Result<Arc<[u8]>> {
         let meta = fs::metadata(path)?;
-        let stamp = (meta.modified()?, meta.len());
+        let stamp = (meta.modified()?, meta.len(), change_time(path, &meta)?);
         {
             let mut state = self.lock();
             state.expire(self.ttl);
             state.tick += 1;
             let tick = state.tick;
             if let Some(entry) = state.entries.get_mut(path) {
-                if entry.stamp == stamp {
+                if entry.stamp == stamp && (!entry.racy || *entry.data == *fs::read(path)?) {
+                    entry.racy = is_racy(stamp);
                     entry.tick = tick;
                     entry.touched = Instant::now();
                     return Ok(entry.data.clone());
@@ -96,6 +147,7 @@ impl RamCache {
             state.tick += 1;
             let entry = Entry {
                 stamp,
+                racy: is_racy(stamp),
                 data: data.clone(),
                 tick: state.tick,
                 touched: Instant::now(),

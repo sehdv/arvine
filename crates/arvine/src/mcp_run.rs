@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use arvine_runner::builtins::run_builtin;
 use arvine_runner::cache::RamCache;
-use arvine_runner::exec::{self, Captured, Job};
+use arvine_runner::exec::{self, Job};
 use serde_json::{json, Map, Value};
 
 use crate::mcp::{abs_dir, cap_bytes, tool_result, MAX_OUT};
@@ -101,39 +101,110 @@ fn parse_all(name: &str, a: &Map<String, Value>) -> Result<Vec<Cmd>, String> {
         .collect()
 }
 
-fn stream(out: &mut String, c: &Captured) {
-    out.push_str(&String::from_utf8_lossy(&c.bytes));
-    if c.truncated {
-        out.push_str("\n[truncated]");
-    }
+/// What one command left, before it is fitted into its share of the reply.
+#[derive(Default)]
+struct Done {
+    stdout: String,
+    stderr: String,
+    /// The runner already dropped bytes from that stream.
+    lost: (bool, bool),
+    status: Option<String>,
+    failed: bool,
 }
 
-fn show(res: std::io::Result<exec::Output>) -> (String, bool) {
+fn show(res: std::io::Result<exec::Output>) -> Done {
     let o = match res {
         Ok(o) => o,
-        Err(e) => return (format!("could not run: {e}"), true),
-    };
-    let mut s = String::new();
-    stream(&mut s, &o.stdout);
-    if !o.stderr.bytes.is_empty() {
-        s.push_str("\n[stderr]\n");
-        stream(&mut s, &o.stderr);
-    }
-    if o.timed_out {
-        s.push_str("\n[timed out]");
-    } else if o.code != Some(0) {
-        match o.code {
-            Some(c) => s.push_str(&format!("\n[exit {c}]")),
-            None => s.push_str("\n[killed by signal]"),
+        Err(e) => {
+            return Done {
+                stdout: format!("could not run: {e}"),
+                failed: true,
+                ..Done::default()
+            }
         }
+    };
+    let status = match o.code {
+        _ if o.timed_out => Some("[timed out]".to_string()),
+        Some(0) => None,
+        Some(c) => Some(format!("[exit {c}]")),
+        None => Some("[killed by signal]".to_string()),
+    };
+    Done {
+        stdout: String::from_utf8_lossy(&o.stdout.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr.bytes).into_owned(),
+        lost: (o.stdout.truncated, o.stderr.truncated),
+        status,
+        failed: o.code != Some(0),
     }
-    (s, o.code != Some(0))
 }
 
-/// Blocking. One (text, failed) per command, in order.
-fn execute(cmds: &[Cmd], cache: &RamCache) -> Vec<(String, bool)> {
+/// Start and end of `s`, together at most `max` bytes, cut at line breaks. The end is dropped
+/// rather than started mid-line, where a secret would have lost the name that marks it.
+fn ends(s: &str, max: usize) -> (&str, &str) {
+    let head = cap_bytes(s, max / 2);
+    let head = head.rfind('\n').map_or(head, |i| &head[..i]);
+    let mut from = s.len() - max / 2;
+    while !s.is_char_boundary(from) {
+        from += 1;
+    }
+    let from = s[from..].find('\n').map_or(s.len(), |i| from + i + 1);
+    // nor inside a key block whose opening line is gone
+    let open = s[..from]
+        .rfind("-----BEGIN ")
+        .is_some_and(|i| !s[i..from].contains("-----END "));
+    (head, if open { "" } else { &s[from..] })
+}
+
+/// Redacted `s` in at most about `max` bytes. Only what can be shown is redacted: the cost of
+/// redaction grows with the square of its input.
+fn clip(s: &str, max: usize) -> String {
+    const CUT: &str = "\n[truncated]\n";
+    let out = if s.len() <= max {
+        arvine_feed::redact(s)
+    } else {
+        let lower = s.to_lowercase();
+        // redact() blanks the whole text for these names, wherever they are
+        if lower.contains("auth.json") || lower.contains(".credentials.json") {
+            return arvine_feed::redact("auth.json");
+        }
+        let (head, tail) = ends(s, max);
+        let (head, tail) = (arvine_feed::redact(head), arvine_feed::redact(tail));
+        format!("{head}{CUT}{tail}")
+    };
+    // redaction can lengthen text
+    if out.len() <= max + CUT.len() {
+        return out;
+    }
+    let (head, tail) = ends(&out, max);
+    format!("{head}{CUT}{tail}")
+}
+
+/// Fits one result into `share` bytes of output; the status lines are never cut.
+fn render(d: &Done, share: usize) -> String {
+    let err_max = (share / 2).max(share.saturating_sub(d.stdout.len()));
+    let out_max = share - d.stderr.len().min(err_max);
+    let mut s = clip(&d.stdout, out_max);
+    if d.lost.0 {
+        s.push_str("\n[truncated]");
+    }
+    if !d.stderr.is_empty() {
+        s.push_str("\n[stderr]\n");
+        s.push_str(&clip(&d.stderr, err_max));
+        if d.lost.1 {
+            s.push_str("\n[truncated]");
+        }
+    }
+    if let Some(status) = &d.status {
+        s.push('\n');
+        s.push_str(status);
+    }
+    s
+}
+
+/// Blocking. One result per command, in order.
+fn execute(cmds: &[Cmd], cache: &RamCache) -> Vec<Done> {
     let mut jobs = Vec::new();
-    let builtin: Vec<Option<(String, bool)>> = cmds
+    let builtin: Vec<Option<Done>> = cmds
         .iter()
         .map(|c| {
             let done = run_builtin(cache, Path::new(&c.cwd), &c.program, &c.args);
@@ -145,9 +216,13 @@ fn execute(cmds: &[Cmd], cache: &RamCache) -> Vec<(String, bool)> {
                     timeout: c.timeout,
                 });
             }
-            done.map(|r| match r {
-                Ok(t) => (t, false),
-                Err(e) => (e, true),
+            done.map(|r| {
+                let failed = r.is_err();
+                Done {
+                    stdout: r.unwrap_or_else(|e| e),
+                    failed,
+                    ..Done::default()
+                }
             })
         })
         .collect();
@@ -163,21 +238,21 @@ pub(crate) async fn call(name: &str, a: &Map<String, Value>) -> Result<Value, St
     let cmds = parse_all(name, a)?;
     let batch = name == "run_batch";
     // each result gets an equal share, so one noisy command cannot hide the others
-    let share = MAX_OUT / cmds.len() - 100;
+    let share = MAX_OUT / cmds.len() - 150;
     let done = tokio::task::spawn_blocking(move || {
         let res = execute(&cmds, &CACHE);
-        let failed = res.iter().any(|r| r.1);
+        let failed = res.iter().any(|r| r.failed);
         let text: Vec<String> = res
-            .into_iter()
+            .iter()
             .zip(&cmds)
             .enumerate()
-            .map(|(i, ((out, _), c))| {
-                let out = arvine_feed::redact(&out);
-                let out = cap_bytes(&out, share);
+            .map(|(i, (done, c))| {
+                let out = render(done, share);
                 if batch {
-                    format!("## {} {}\n{out}", i + 1, arvine_feed::redact(&c.program))
+                    let program = arvine_feed::redact(cap_bytes(&c.program, 200));
+                    format!("## {} {}\n{out}", i + 1, cap_bytes(&program, 30))
                 } else {
-                    out.to_string()
+                    out
                 }
             })
             .collect();
@@ -188,4 +263,22 @@ pub(crate) async fn call(name: &str, a: &Map<String, Value>) -> Result<Value, St
         Ok((text, failed)) => tool_result(cap_bytes(&text, MAX_OUT), failed),
         Err(e) => tool_result(&format!("run failed: {e}"), true),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_never_starts_inside_a_secret() {
+        let pad = "line\n".repeat(100);
+        let line = format!("{pad}password={}\n", "q".repeat(300));
+        assert!(!clip(&line, 200).contains("qqqq"));
+        let key = format!(
+            "{pad}-----BEGIN KEY-----\n{}-----END KEY-----\n",
+            "qqqq\n".repeat(90)
+        );
+        assert!(!clip(&key, 200).contains("qqqq"));
+        assert!(clip(&format!("{pad}last\n"), 200).ends_with("last\n"));
+    }
 }
