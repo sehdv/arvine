@@ -5,6 +5,7 @@ members = [
   "crates/pty",
   "crates/feed",
   "crates/arvine",
+  "crates/runner",
 ]
 
 [workspace.package]

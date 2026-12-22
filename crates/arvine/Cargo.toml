@@ -9,6 +9,7 @@ publish.workspace = true
 arvine-feed = { path = "../feed" }
 arvine-mux = { path = "../mux" }
 arvine-pty = { path = "../pty" }
+arvine-runner = { path = "../runner" }
 gpui.workspace = true
 gpui_platform.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }

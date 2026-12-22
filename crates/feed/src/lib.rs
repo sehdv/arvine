@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
 
 const REDACTED: &str = "[redacted]";
 const MAX_SUMMARY_BYTES: usize = 200;
@@ -117,78 +118,254 @@ fn skip_ws_escapes(c: &[char], mut i: usize) -> usize {
     }
 }
 
-/// End (exclusive) of a value starting at `v`: quoted, bracketed or a bare word.
-fn value_range(c: &[char], v: usize) -> (usize, usize) {
-    value_range_in(c, v, false)
+/// Line facts for an opener whose closer is missing: its block is the opener line plus the
+/// following lines indented deeper. A diff's `+`/`-` column counts as indentation.
+struct Blocks<'a> {
+    line_of: Vec<usize>,
+    indent: Vec<Option<usize>>,
+    /// First later non-blank line indented no deeper than this one.
+    next: Vec<usize>,
+    /// End of each line's block.
+    end: Vec<usize>,
+    /// The `path:12:` prefix path of grep output, empty without one.
+    path: Vec<&'a [char]>,
 }
 
-/// `escaped` means the text is itself inside a JSON string, so its own quotes appear as `\"`.
-fn value_range_in(c: &[char], v: usize, escaped: bool) -> (usize, usize) {
-    let Some(&first) = c.get(v) else {
-        return (v, v);
-    };
-    if is_quote(first) {
-        let mut k = v + 1;
-        while k < c.len() {
-            if c[k] == first {
-                if !escaped {
-                    return (v + 1, k);
-                }
-                let slashes = c[v + 1..k].iter().rev().take_while(|&&x| x == '\\').count();
-                if slashes == 1 {
-                    return (v + 1, k - 1);
-                }
-            } else if c[k] == '\\' && !escaped {
-                k += 1;
-            }
-            k += 1;
+/// Splits `path:12:text` or `path-12-text` (rg/grep output) into path and text.
+// shortcut: paths with spaces or quotes are not recognized, so their blocks end at the opener.
+fn grep_prefix(line: &[char]) -> (&[char], &[char]) {
+    let stop = line.iter().position(|&x| x.is_whitespace() || is_quote(x));
+    for (i, &sep) in line.iter().enumerate().take(stop.unwrap_or(line.len())) {
+        if i == 0 || !matches!(sep, ':' | '-') {
+            continue;
         }
-        return (v + 1, c.len());
+        let digits = line[i + 1..]
+            .iter()
+            .take_while(|x| x.is_ascii_digit())
+            .count();
+        if digits > 0 && line.get(i + 1 + digits) == Some(&sep) {
+            return (&line[..i], &line[i + digits + 2..]);
+        }
     }
-    if first == '{' || first == '[' {
-        let mut depth = 0usize;
-        for (k, &x) in c.iter().enumerate().skip(v) {
+    (&[], line)
+}
+
+impl<'a> Blocks<'a> {
+    fn new(c: &'a [char]) -> Self {
+        let mut line_of = Vec::with_capacity(c.len() + 1);
+        let (mut indent, mut ends) = (Vec::new(), Vec::new());
+        let mut start = 0;
+        let mut path = Vec::new();
+        for line in c.split(|&x| x == '\n') {
+            let (file, text) = grep_prefix(line);
+            path.push(file);
+            let marker = usize::from(matches!(text.first(), Some('+' | '-')));
+            let first = text[marker..].iter().position(|x| !x.is_whitespace());
+            line_of.extend(std::iter::repeat_n(indent.len(), line.len() + 1));
+            indent.push(first.map(|p| p + marker));
+            ends.push(start + line.len() - usize::from(line.last() == Some(&'\r')));
+            start += line.len() + 1;
+        }
+        let n = indent.len();
+        let (mut next, mut end) = (vec![n; n], ends.clone());
+        let mut open: Vec<usize> = Vec::new();
+        // Last non-blank line before each line.
+        let mut prev = Vec::with_capacity(n + 1);
+        let mut last = 0;
+        for (l, i) in indent.iter().enumerate() {
+            prev.push(last);
+            if i.is_some() {
+                last = l;
+            }
+        }
+        prev.push(last);
+        for l in (0..n).rev() {
+            if indent[l].is_none() {
+                continue;
+            }
+            while open
+                .last()
+                .is_some_and(|&j| path[j] == path[l] && indent[j] > indent[l])
+            {
+                open.pop();
+            }
+            next[l] = open.last().copied().unwrap_or(n);
+            end[l] = ends[prev[next[l]].max(l)];
+            open.push(l);
+        }
+        Self {
+            line_of,
+            indent,
+            next,
+            end,
+            path,
+        }
+    }
+
+    fn end_of(&self, v: usize) -> usize {
+        self.end[self.line_of[v]]
+    }
+
+    /// Whether a closer at `k` still belongs to the block opened at `v`.
+    fn holds(&self, v: usize, k: usize) -> bool {
+        let (open, close) = (self.line_of[v], self.line_of[k]);
+        close == open
+            || close < self.next[open]
+            || (close == self.next[open]
+                && self.path[close] == self.path[open]
+                && self.indent[close] == self.indent[open])
+    }
+}
+
+/// Where a value ends from every position, built once so repeated lookups cannot rescan.
+struct Ends<'a> {
+    c: &'a [char],
+    bare: Vec<usize>,
+    /// Closing quote, per quote kind (`"`, `'`); `escaped` wants one written as `\"`.
+    quoted: [Vec<usize>; 2],
+    escaped: [Vec<usize>; 2],
+    bracket: Vec<usize>,
+    cookie: Vec<usize>,
+    colon: Vec<usize>,
+    blocks: Blocks<'a>,
+}
+
+/// For every index, the first position at or after it where the scan stops, else `len`.
+/// `step` says how far to move from a position, 0 meaning stop there.
+fn scan(len: usize, step: impl Fn(usize) -> usize) -> Vec<usize> {
+    let mut end = vec![len; len + 1];
+    for k in (0..len).rev() {
+        end[k] = match step(k) {
+            0 => k,
+            n => end[(k + n).min(len)],
+        };
+    }
+    end
+}
+
+impl<'a> Ends<'a> {
+    fn new(c: &'a [char]) -> Self {
+        let n = c.len();
+        let bare = scan(n, |k| match c[k] {
+            x if x.is_whitespace() || is_quote(x) || matches!(x, '&' | ';') => 0,
+            '\\' if matches!(c.get(k + 1), None | Some('n' | 'r' | 't' | '"' | '\'')) => 0,
+            '\\' => 2,
+            _ => 1,
+        });
+        let quoted = ['"', '\''].map(|q| {
+            scan(n, |k| match c[k] {
+                x if x == q => 0,
+                '\\' => 2,
+                _ => 1,
+            })
+        });
+        // Exactly one backslash before the quote.
+        let escaped = ['"', '\''].map(|q| {
+            scan(n, |k| {
+                usize::from(
+                    !(c[k] == q && k >= 1 && c[k - 1] == '\\' && (k < 2 || c[k - 2] != '\\')),
+                )
+            })
+        });
+        let mut bracket = vec![n; n];
+        let mut open = Vec::new();
+        for (k, &x) in c.iter().enumerate() {
             if x == '{' || x == '[' {
-                depth += 1;
+                open.push(k);
             } else if x == '}' || x == ']' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return (v, k + 1);
+                if let Some(o) = open.pop() {
+                    bracket[o] = k + 1;
                 }
             }
         }
-        return (v, c.len());
-    }
-    let mut k = v;
-    while k < c.len() {
-        let x = c[k];
-        if x.is_whitespace() || is_quote(x) || matches!(x, '&' | ';') {
-            break;
+        let cookie = scan(n, |k| {
+            usize::from(!(is_quote(c[k]) || matches!(c[k], '\n' | '\\')))
+        });
+        let colon = scan(n, |k| usize::from(c[k] != ':'));
+        Self {
+            c,
+            bare,
+            quoted,
+            escaped,
+            bracket,
+            cookie,
+            colon,
+            blocks: Blocks::new(c),
         }
-        if x == '\\' {
-            match c.get(k + 1) {
-                None | Some('n' | 'r' | 't' | '"' | '\'') => break,
-                Some(_) => k += 1,
+    }
+
+    /// End (exclusive) of a value starting at `v`: quoted, bracketed or a bare word. An
+    /// unclosed one runs to the end of the text.
+    fn value_range(&self, v: usize) -> (usize, usize) {
+        self.value_range_in(v, false, false)
+    }
+
+    /// `escaped` means the text is itself inside a JSON string, so its own quotes appear as `\"`.
+    /// `limited` keeps a quoted or bracketed value inside its indented block; only layouts with
+    /// space before the separator and typed declarations may ask for it.
+    fn value_range_in(&self, v: usize, escaped: bool, limited: bool) -> (usize, usize) {
+        let c = self.c;
+        let Some(&first) = c.get(v) else {
+            return (v, v);
+        };
+        if is_quote(first) {
+            let q = usize::from(first == '\'');
+            // The backslash before the closing quote cannot be the opening quote itself.
+            let k = if escaped {
+                self.escaped[q][(v + 2).min(c.len())]
+            } else {
+                self.quoted[q][v + 1]
+            };
+            let end = if k >= c.len() && limited {
+                self.blocks.end_of(v).max(v + 1)
+            } else if k >= c.len() {
+                c.len()
+            } else {
+                k - usize::from(escaped)
+            };
+            return (v + 1, end);
+        }
+        if first == '{' || first == '[' {
+            let e = self.bracket[v];
+            let closed = e > v && e <= c.len() && matches!(c[e - 1], '}' | ']');
+            if !limited || closed && self.blocks.holds(v, e - 1) {
+                return (v, e);
             }
+            return (v, self.blocks.end_of(v));
         }
-        k += 1;
+        (v, self.bare[v])
     }
-    (v, k)
 }
 
 fn word_eq(c: &[char], s: usize, e: usize, w: &str) -> bool {
-    c[s..e].iter().collect::<String>().eq_ignore_ascii_case(w)
+    e - s == w.len()
+        && c[s..e]
+            .iter()
+            .zip(w.chars())
+            .all(|(x, y)| x.eq_ignore_ascii_case(&y))
 }
 
 /// `NAME=value`, `NAME: value`, `"NAME":"value"` where NAME looks like a secret.
-fn assignment_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
+fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+    let c = ends.c;
     for i in 0..c.len() {
         if c[i] != '=' && c[i] != ':' {
             continue;
         }
+        // Back over quotes, whitespace and escaped whitespace: `"name" = value`.
         let mut end = i;
-        while end > 0 && (is_quote(c[end - 1]) || c[end - 1] == '\\') {
-            end -= 1;
+        let mut spaced = false;
+        while end > 0 {
+            let x = c[end - 1];
+            if is_quote(x) || x == '\\' || x.is_whitespace() {
+                spaced |= x.is_whitespace();
+                end -= 1;
+            } else if matches!(x, 'n' | 'r' | 't') && end >= 2 && c[end - 2] == '\\' {
+                spaced = true;
+                end -= 2;
+            } else {
+                break;
+            }
         }
         let mut start = end;
         while start > 0 && is_name(c[start - 1]) {
@@ -202,26 +379,35 @@ fn assignment_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
         if (lname == "cookie" || lname == "set-cookie")
             && !is_quote(c.get(v).copied().unwrap_or(' '))
         {
-            let e = c[v..]
-                .iter()
-                .position(|&x| is_quote(x) || x == '\n' || x == '\\')
-                .map_or(c.len(), |p| v + p);
+            let e = ends.cookie[v];
             if e > v {
                 out.push((v, e));
             }
             continue;
+        }
+        // The rest of `==`, `:=` or `=>` is not the value.
+        while matches!(c.get(v), Some('=' | '>')) {
+            let e = ends.bare[v];
+            if !c[v..e].iter().all(|x| matches!(x, '=' | '>')) {
+                break;
+            }
+            out.push((v, e));
+            v = skip_ws_escapes(c, e);
+        }
+        if c[i] == ':' {
+            typed_value(ends, v, out);
         }
         let mut escaped = false;
         while c.get(v) == Some(&'\\') {
             v += 1;
             escaped = true;
         }
-        let (mut s, mut e) = value_range_in(c, v, escaped);
+        let (mut s, mut e) = ends.value_range_in(v, escaped, spaced);
         if !is_quote(c.get(v).copied().unwrap_or(' ')) && e > s {
             for scheme in ["bearer", "basic", "token"] {
                 if word_eq(c, s, e, scheme) {
                     v = skip_ws_escapes(c, e);
-                    (s, e) = value_range_in(c, v, escaped);
+                    (s, e) = ends.value_range_in(v, escaped, spaced);
                     break;
                 }
             }
@@ -232,8 +418,156 @@ fn assignment_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
     }
 }
 
+/// Whether `head` ends in a capitalised path (`pkg.Creds`, `Vec::<u8>`), so a `{` after it opens a
+/// composite literal and not a body.
+fn ends_in_type(head: &[char]) -> bool {
+    let mut e = head.len();
+    while e > 0 && head[e - 1].is_whitespace() {
+        e -= 1;
+    }
+    let mut angle = 0_usize;
+    while e > 0 && (angle > 0 || head[e - 1] == '>') {
+        angle += usize::from(head[e - 1] == '>');
+        angle = angle.saturating_sub(usize::from(head[e - 1] == '<'));
+        e -= 1;
+    }
+    let path = head[..e].iter().rev();
+    let last = path
+        .take_while(|&&x| is_name(x) || x == ':')
+        .collect::<Vec<_>>();
+    let last = last
+        .split(|&&x| x == '.' || x == ':')
+        .find(|s| !s.is_empty());
+    last.and_then(|s| s.last())
+        .is_some_and(|x| x.is_uppercase())
+}
+
+/// Whether the first non-blank line after the newline at `i` is indented deeper than the line of
+/// `v` and starts with an operator.
+fn continued(c: &[char], v: usize, i: usize) -> bool {
+    let next = skip_spaces(c, i);
+    let indent = |at: usize| {
+        let start = c[..at]
+            .iter()
+            .rposition(|&x| x == '\n')
+            .map_or(0, |p| p + 1);
+        c[start..at]
+            .iter()
+            .take_while(|x| x.is_whitespace())
+            .count()
+    };
+    c.get(next).is_some_and(|&x| "|?+.&,-*/%^:".contains(x)) && indent(next) > indent(v)
+}
+
+/// Where an unquoted default starting at `v` ends: a `,` `)` `;` or spaced `{` outside its own
+/// brackets, or the line's end. `None` if it goes on: a bracket or quote still open, a trailing
+/// operator, or a continuation line.
+fn expr_end(c: &[char], v: usize) -> Option<usize> {
+    // Angles are counted apart so the `>` of `->` or `a > b` closes no paren.
+    let (mut depth, mut angle) = (0_usize, 0_usize);
+    let mut quote = None;
+    let mut i = v;
+    while i < c.len() && c[i] != '\n' {
+        // Bounded so repeated `key:` stays linear; a longer one goes with its block.
+        if i - v >= 1000 {
+            return None;
+        }
+        let x = c[i];
+        if let Some(q) = quote {
+            if x == '\\' && i + 1 < c.len() {
+                i += 1;
+            } else if x == q {
+                quote = None;
+            }
+        } else {
+            match x {
+                ',' | ')' | ';' if depth == 0 && angle == 0 => break,
+                // A glued brace (`Creds{`) or one after a type is the expression's own.
+                '{' if depth == 0
+                    && angle == 0
+                    && c[i - 1].is_whitespace()
+                    && !ends_in_type(&c[v..i]) =>
+                {
+                    break;
+                }
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                '<' => angle += 1,
+                '>' => angle = angle.saturating_sub(1),
+                _ if is_quote(x) => quote = Some(x),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let mut e = i;
+    while e > v && c[e - 1].is_whitespace() {
+        e -= 1;
+    }
+    let at_line_end = i >= c.len() || c[i] == '\n';
+    let goes_on = at_line_end && (e > v && "\\+-*/%|&?.=".contains(c[e - 1]) || continued(c, v, i));
+    (depth == 0 && angle == 0 && quote.is_none() && !goes_on).then_some(e)
+}
+
+/// The value of `name: Type = value`, where `t` starts the type. The `=` is not the name's if an
+/// unbalanced `,` `)` or `;` comes first. A value that is not quoted or bracketed is an
+/// expression; only one left open (`Some(`) goes with its whole block.
+fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
+    let c = ends.c;
+    // Bounded so repeated `key:` stays linear.
+    let limit = c.len().min(t + 200);
+    let mut depth = 0_usize;
+    while t < limit {
+        if matches!(c[t], ',' | ')') && depth == 0 {
+            return;
+        }
+        depth += usize::from(matches!(c[t], '(' | '[' | '<'));
+        depth = depth.saturating_sub(usize::from(matches!(c[t], ')' | ']' | '>')));
+        match (c[t], c.get(t + 1)) {
+            // The arrow's `>` closes nothing.
+            ('=', Some('>')) => t += 2,
+            ('=', Some('=')) => return,
+            ('=', _) => break,
+            // `[u8; 32]`
+            (';', _) if depth > 0 => t += 1,
+            (x, _) if x.is_alphanumeric() || " \t_.:<>[](),&'|?*".contains(x) => t += 1,
+            _ => return,
+        }
+    }
+    if t >= limit {
+        return;
+    }
+    let v = skip_ws_escapes(c, t + 1);
+    let (s, e) = match c.get(v) {
+        // Go's `[]byte("x")`: the empty brackets are a type, not the value.
+        Some('[') if c.get(v + 1) == Some(&']') => (v, ends.blocks.end_of(v)),
+        Some(&x) if is_quote(x) || x == '{' || x == '[' => ends.value_range_in(v, false, true),
+        Some(_) => (v, expr_end(c, v).unwrap_or_else(|| ends.blocks.end_of(v))),
+        None => return,
+    };
+    if e > s {
+        out.push((s, e));
+    }
+}
+
+/// Go's `var password string = "x"`: the name and type have no `:` between them.
+fn go_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+    let c = ends.c;
+    for w in words(c).windows(3) {
+        let [(ks, ke), (s, e), (t, _)] = [w[0], w[1], w[2]];
+        if (word_eq(c, ks, ke, "var") || word_eq(c, ks, ke, "const"))
+            && c[s..e].iter().all(|&x| is_name(x))
+            && sensitive_name(&c[s..e])
+            && !matches!(c[t], '=' | ':')
+        {
+            typed_value(ends, t, out);
+        }
+    }
+}
+
 /// A secret-like flag followed by its value (`--token abc`).
-fn flag_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
+fn flag_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+    let c = ends.c;
     let mut i = 0;
     while i < c.len() {
         let at_word = i == 0 || c[i - 1].is_whitespace();
@@ -247,7 +581,7 @@ fn flag_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
                 && c.get(e).is_none_or(|x| x.is_whitespace())
             {
                 let v = skip_spaces(c, e);
-                let (s, ve) = value_range(c, v);
+                let (s, ve) = ends.value_range(v);
                 if ve > s {
                     out.push((s, ve));
                 }
@@ -273,7 +607,9 @@ fn userinfo_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
                 .map_or(c.len(), |p| s + p);
             if let Some(at) = c[s..end].iter().rposition(|&x| x == '@') {
                 let info: String = c[s..s + at].iter().collect();
-                if at > 0 && (info.contains(':') || shaped_secret(&info) || tokenish(&info)) {
+                if at > 0
+                    && (info.contains(':') || Tail::new(&info).shaped(&info) || tokenish(&info))
+                {
                     out.push((s, s + at));
                 }
             }
@@ -302,8 +638,9 @@ fn words(c: &[char]) -> Vec<(usize, usize)> {
 }
 
 /// Short flags that carry credentials only for specific programs, plus `-u user:pass`.
-fn short_flag_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
-    let mut seen: Vec<String> = Vec::new();
+fn short_flag_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+    let c = ends.c;
+    let mut seen: HashSet<String> = HashSet::new();
     for (s, e) in words(c) {
         let raw: String = c[s..e].iter().collect();
         if matches!(raw.as_str(), "&&" | "||" | "|" | ";") {
@@ -311,17 +648,17 @@ fn short_flag_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
             continue;
         }
         let word = raw.trim_start_matches(|x| is_quote(x) || x == '(' || x == '\\');
-        let has = |names: &[&str]| seen.iter().any(|w| names.contains(&w.as_str()));
+        let has = |names: &[&str]| names.iter().any(|&n| seen.contains(n));
         let next = |from: usize| skip_spaces(c, from);
         if word == "-u" || word == "--user" {
-            let (vs, ve) = value_range(c, next(e));
-            if c[vs..ve].contains(&':') {
+            let (vs, ve) = ends.value_range(next(e));
+            if ends.colon[vs] < ve {
                 out.push((vs, ve));
             }
         } else if word == "-p"
             && ((has(&["login"]) && has(&["docker", "podman"])) || has(&["sshpass"]))
         {
-            let (vs, ve) = value_range(c, next(e));
+            let (vs, ve) = ends.value_range(next(e));
             if ve > vs {
                 out.push((vs, ve));
             }
@@ -332,19 +669,19 @@ fn short_flag_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
         {
             let off = raw.len() - word.len() + 2;
             let start = s + raw[..off].chars().count();
-            let (vs, ve) = value_range(c, start);
+            let (vs, ve) = ends.value_range(start);
             if ve > vs {
                 out.push((vs, ve));
             }
         }
         if has(&["configure"]) && has(&["set"]) && sensitive_name(&word.chars().collect::<Vec<_>>())
         {
-            let (vs, ve) = value_range(c, next(e));
+            let (vs, ve) = ends.value_range(next(e));
             if ve > vs {
                 out.push((vs, ve));
             }
         }
-        seen.push(
+        seen.insert(
             word.trim_end_matches(|x| is_quote(x) || x == ';')
                 .to_string(),
         );
@@ -380,7 +717,8 @@ fn long_after_auth_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
 }
 
 /// Known credential shapes and the word after `Bearer`.
-fn token_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
+fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+    let c = ends.c;
     let mut i = 0;
     while i < c.len() {
         if !is_name(c[i]) {
@@ -394,11 +732,12 @@ fn token_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
         let run: String = c[start..i].iter().collect();
         if run.eq_ignore_ascii_case("bearer") {
             let v = skip_spaces(c, i);
-            let (s, e) = value_range(c, v);
+            let (s, e) = ends.value_range(v);
             if e > s {
                 out.push((s, e));
             }
         }
+        let tail = Tail::new(&run);
         for (p, _) in run.char_indices() {
             let prev_alnum = run[..p]
                 .chars()
@@ -407,7 +746,7 @@ fn token_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
             if prev_alnum {
                 continue;
             }
-            if shaped_secret(&run[p..]) {
+            if tail.shaped(&run[p..]) {
                 let off = run[..p].chars().count();
                 out.push((start + off, i));
                 break;
@@ -416,56 +755,94 @@ fn token_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// `prefix` followed by a URL-safe body of at least `min_body` characters with a digit.
-fn body_secret(w: &str, prefix: &str, min_body: usize) -> bool {
-    w.strip_prefix(prefix).is_some_and(|b| {
-        b.chars().count() >= min_body
-            && b.chars()
-                .all(|x| x.is_ascii_alphanumeric() || matches!(x, '_' | '-' | '.' | '='))
-            && b.chars().any(|x| x.is_ascii_digit())
-    })
+/// Facts about a run, shared by all its suffixes so each shape check stays cheap.
+struct Tail {
+    len: usize,
+    /// Longest suffix (bytes) made only of secret-body characters.
+    clean: usize,
+    /// Shortest suffix (bytes) holding a digit.
+    digit: usize,
+    dots: Vec<usize>,
 }
 
-fn shaped_secret(w: &str) -> bool {
-    let n = w.chars().count();
-    [
-        ("github_pat_", 20),
-        ("glpat-", 16),
-        ("npm_", 30),
-        ("pypi-", 30),
-        ("sk_", 24),
-        ("SG.", 30),
-        ("xapp-", 10),
-        ("hf_", 30),
-        ("dop_v1_", 30),
-        ("ya29.", 30),
-    ]
-    .iter()
-    .any(|(p, m)| body_secret(w, p, *m))
-        || [
-            "sk_live_", "sk_test_", "pk_live_", "pk_test_", "rk_live_", "rk_test_",
+/// Whether `w` has at least `n` characters, without counting all of them.
+fn at_least(w: &str, n: usize) -> bool {
+    w.chars().nth(n - 1).is_some()
+}
+
+impl Tail {
+    fn new(run: &str) -> Self {
+        let len = run.len();
+        Self {
+            len,
+            clean: run
+                .char_indices()
+                .rfind(|&(_, x)| !(x.is_ascii_alphanumeric() || matches!(x, '_' | '-' | '.' | '=')))
+                .map_or(len, |(i, x)| len - i - x.len_utf8()),
+            digit: run
+                .rfind(|x: char| x.is_ascii_digit())
+                .map_or(usize::MAX, |i| len - i),
+            dots: run.match_indices('.').map(|(i, _)| i).collect(),
+        }
+    }
+
+    /// `prefix` followed by a URL-safe body of at least `min_body` characters with a digit.
+    fn body_secret(&self, w: &str, prefix: &str, min_body: usize) -> bool {
+        w.strip_prefix(prefix).is_some_and(|b| {
+            at_least(b, min_body) && b.len() <= self.clean && b.len() >= self.digit
+        })
+    }
+
+    /// Three non-empty dot-separated parts at the start of the suffix `w`.
+    fn jwt_parts(&self, w: &str) -> bool {
+        let from = self.len - w.len();
+        let i = self.dots.partition_point(|&d| d < from);
+        match self.dots.get(i..i + 2) {
+            Some(&[a, b]) => {
+                a > from && b > a + 1 && b + 1 < self.len && self.dots.get(i + 2) != Some(&(b + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `w`, a suffix of the run, has a known credential shape.
+    fn shaped(&self, w: &str) -> bool {
+        [
+            ("github_pat_", 20),
+            ("glpat-", 16),
+            ("npm_", 30),
+            ("pypi-", 30),
+            ("sk_", 24),
+            ("SG.", 30),
+            ("xapp-", 10),
+            ("hf_", 30),
+            ("dop_v1_", 30),
+            ("ya29.", 30),
         ]
         .iter()
-        .any(|p| body_secret(w, p, 10))
-        || (w.starts_with("sk-") && n >= 10)
-        || (["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+        .any(|(p, m)| self.body_secret(w, p, *m))
+            || [
+                "sk_live_", "sk_test_", "pk_live_", "pk_test_", "rk_live_", "rk_test_",
+            ]
             .iter()
-            .any(|p| w.starts_with(p))
-            && n >= 12)
-        || (w.starts_with("AIza") && n >= 20)
-        || (["AKIA", "ASIA"].iter().any(|p| w.starts_with(p))
-            && n >= 20
-            && w.chars()
-                .take(20)
-                .all(|x| x.is_ascii_uppercase() || x.is_ascii_digit()))
-        || (w.starts_with("xox")
-            && w.chars().nth(3).is_some_and(|x| "baprs".contains(x))
-            && w.chars().nth(4) == Some('-')
-            && n >= 10)
-        || (w.starts_with("eyJ") && n >= 20 && {
-            let parts: Vec<&str> = w.split('.').collect();
-            parts.len() >= 3 && parts.iter().take(3).all(|p| !p.is_empty())
-        })
+            .any(|p| self.body_secret(w, p, 10))
+            || (w.starts_with("sk-") && at_least(w, 10))
+            || (["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+                .iter()
+                .any(|p| w.starts_with(p))
+                && at_least(w, 12))
+            || (w.starts_with("AIza") && at_least(w, 20))
+            || (["AKIA", "ASIA"].iter().any(|p| w.starts_with(p))
+                && at_least(w, 20)
+                && w.chars()
+                    .take(20)
+                    .all(|x| x.is_ascii_uppercase() || x.is_ascii_digit()))
+            || (w.starts_with("xox")
+                && w.chars().nth(3).is_some_and(|x| "baprs".contains(x))
+                && w.chars().nth(4) == Some('-')
+                && at_least(w, 10))
+            || (w.starts_with("eyJ") && at_least(w, 20) && self.jwt_parts(w))
+    }
 }
 
 /// Whole `-----BEGIN ...-----` through `-----END ...-----` blocks (or to the end if unterminated).
@@ -484,20 +861,28 @@ fn pem_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// Replace credential values in `input` with `[redacted]`.
+/// Replace credential values in `input` with `[redacted]`. Text that mentions a credentials file
+/// is replaced whole.
 pub fn redact(input: &str) -> String {
     let lower = input.to_lowercase();
     if lower.contains("auth.json") || lower.contains(".credentials.json") {
         return REDACTED.to_string();
     }
+    redact_output(input)
+}
+
+/// [`redact`] for command output: a credentials file name alone does not blank the text.
+pub fn redact_output(input: &str) -> String {
     let c: Vec<char> = input.chars().collect();
+    let ends = Ends::new(&c);
     let mut ranges = Vec::new();
     pem_ranges(&c, &mut ranges);
-    assignment_ranges(&c, &mut ranges);
-    flag_ranges(&c, &mut ranges);
+    assignment_ranges(&ends, &mut ranges);
+    go_ranges(&ends, &mut ranges);
+    flag_ranges(&ends, &mut ranges);
     userinfo_ranges(&c, &mut ranges);
-    short_flag_ranges(&c, &mut ranges);
-    token_ranges(&c, &mut ranges);
+    short_flag_ranges(&ends, &mut ranges);
+    token_ranges(&ends, &mut ranges);
     long_after_auth_ranges(&c, &mut ranges);
     ranges.sort_unstable();
     let mut out = String::with_capacity(input.len());

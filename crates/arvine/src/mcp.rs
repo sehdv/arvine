@@ -2,14 +2,19 @@
 //! Identity comes from ARVINE_WORKSPACE/ARVINE_PANE (the existing CLI resolution); stdout carries
 //! only JSON-RPC lines.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use arvine_mux::ipc::{AgentRun, AgentSend, IpcClient, IpcCommand, IpcResponse};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Semaphore};
 
 use crate::cli::{resolve_ws, run_ipc_command, Command};
+use crate::mcp_run::{self, RUN_TOOLS};
 use arvine_mux::workspace::{AgentLimits, SplitAxis};
 
 pub const TOOLS: [&str; 1] = ["pane_tail"];
@@ -33,6 +38,8 @@ pub enum Tier {
     Read,
     Layout,
     Launch,
+    /// Adds run and run_batch: any program, with no allowlist or confirmation.
+    All,
 }
 
 impl Tier {
@@ -41,7 +48,8 @@ impl Tier {
             "base" => Ok(Tier::Base),
             "read" => Ok(Tier::Read),
             "layout" => Ok(Tier::Layout),
-            "launch" | "all" => Ok(Tier::Launch),
+            "launch" => Ok(Tier::Launch),
+            "all" => Ok(Tier::All),
             _ => Err(format!(
                 "unknown tier '{s}': use base, read, layout, launch or all"
             )),
@@ -263,6 +271,8 @@ fn tool_tier(name: &str) -> Option<Tier> {
         Some(Tier::Layout)
     } else if LAUNCH_TOOLS.contains(&name) {
         Some(Tier::Launch)
+    } else if RUN_TOOLS.contains(&name) {
+        Some(Tier::All)
     } else {
         None
     }
@@ -270,13 +280,13 @@ fn tool_tier(name: &str) -> Option<Tier> {
 
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const MAX_LINE: usize = 1024 * 1024;
-const MAX_OUT: usize = 32768;
+pub(crate) const MAX_OUT: usize = 32768;
 
 fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
     let s = |d: &str| json!({"type": "string", "description": d});
     let obj =
         |props: Value, req: Value| json!({"type": "object", "properties": props, "required": req});
-    vec![
+    let mut table = vec![
         (
             "pane_tail",
             "Read the last lines of a pane's output.",
@@ -361,7 +371,9 @@ fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
                 json!(["pane", "text"]),
             ),
         ),
-    ]
+    ];
+    table.extend(mcp_run::tools());
+    table
 }
 
 fn pick_version(client: Option<&str>) -> &'static str {
@@ -373,7 +385,7 @@ fn pick_version(client: Option<&str>) -> &'static str {
 }
 
 /// The longest prefix of s that fits max bytes and ends on a char boundary.
-fn cap_bytes(s: &str, max: usize) -> &str {
+pub(crate) fn cap_bytes(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -417,7 +429,7 @@ fn req_u64(a: &Map<String, Value>, k: &str) -> Result<u64, String> {
 
 /// Err is an invalid-params message (-32602).
 /// Absolute form of `c` against the server's cwd; must be an existing directory.
-fn abs_dir(c: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn abs_dir(c: &str) -> Result<std::path::PathBuf, String> {
     let p = std::path::absolute(c).map_err(|e| format!("cwd is not usable: {e}"))?;
     if p.is_dir() {
         Ok(p)
@@ -480,7 +492,7 @@ fn panes_of(ls_json: &str, ws: Option<&str>) -> Result<String, String> {
         .ok_or_else(|| "ARVINE_WORKSPACE not found".to_string())
 }
 
-fn tool_result(text: &str, is_error: bool) -> Value {
+pub(crate) fn tool_result(text: &str, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
@@ -595,6 +607,9 @@ async fn call_tool(
     }
     if LAUNCH_TOOLS.contains(&name) {
         return launch_tool(home, name, args, opts).await;
+    }
+    if RUN_TOOLS.contains(&name) {
+        return mcp_run::call(name, args).await;
     }
     if name == "pane_split" || name == "pane_close" {
         return agent_layout(home, name, args, opts).await;
@@ -847,9 +862,24 @@ async fn read_line<R: AsyncBufRead + Unpin>(
     })
 }
 
+/// run and run_batch calls executing at once; later ones queue while other requests are served.
+const MAX_RUNNING: usize = 4;
+
 pub async fn serve(home: &Path, opts: McpOptions) -> Result<(), String> {
     let mut input = tokio::io::BufReader::new(tokio::io::stdin());
-    let mut out = tokio::io::stdout();
+    // one writer, so concurrent replies never interleave
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        let mut out = tokio::io::stdout();
+        while let Some(r) = rx.recv().await {
+            out.write_all(format!("{r}\n").as_bytes()).await?;
+            out.flush().await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let slots = Arc::new(Semaphore::new(MAX_RUNNING));
+    // cancel flags of the run calls in flight, by request id
+    let mut running: HashMap<String, Arc<AtomicBool>> = HashMap::new();
     while let Some(line) = read_line(&mut input, MAX_LINE)
         .await
         .map_err(|e| format!("stdin: {e}"))?
@@ -858,18 +888,54 @@ pub async fn serve(home: &Path, opts: McpOptions) -> Result<(), String> {
             None => Some(rpc_err(&Value::Null, -32700, "request line too long")),
             Some(bytes) => match String::from_utf8(bytes) {
                 Ok(s) if s.trim().is_empty() => None,
-                Ok(s) => handle_line_with(home, s.trim_end_matches('\r'), &opts).await,
+                Ok(s) => {
+                    let msg: Value = serde_json::from_str(&s).unwrap_or_default();
+                    let is_run = msg["method"] == "tools/call"
+                        && msg["params"]["name"]
+                            .as_str()
+                            .is_some_and(|n| RUN_TOOLS.contains(&n));
+                    if msg["method"] == "notifications/cancelled" {
+                        // shortcut: the runner cannot kill a started command, so only its reply is
+                        // dropped (a queued one never starts); add a kill handle to the runner
+                        if let Some(c) = running.get(&msg["params"]["requestId"].to_string()) {
+                            c.store(true, Ordering::Relaxed);
+                        }
+                        None
+                    } else if is_run && !msg["id"].is_null() {
+                        let cancelled = Arc::new(AtomicBool::new(false));
+                        running.retain(|_, c| Arc::strong_count(c) > 1);
+                        running.insert(msg["id"].to_string(), cancelled.clone());
+                        let (tx, slots) = (tx.clone(), slots.clone());
+                        let (home, opts) = (home.to_path_buf(), opts.clone());
+                        tokio::spawn(async move {
+                            let _slot = slots.acquire_owned().await;
+                            if cancelled.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let r = handle_line_with(&home, &s, &opts).await;
+                            if let Some(r) = r.filter(|_| !cancelled.load(Ordering::Relaxed)) {
+                                // fails only once stdout is gone
+                                let _ = tx.send(r);
+                            }
+                        });
+                        None
+                    } else {
+                        handle_line_with(home, s.trim_end_matches('\r'), &opts).await
+                    }
+                }
                 Err(_) => Some(rpc_err(&Value::Null, -32700, "parse error")),
             },
         };
-        if let Some(r) = resp {
-            out.write_all(format!("{r}\n").as_bytes())
-                .await
-                .map_err(|e| format!("stdout: {e}"))?;
-            out.flush().await.map_err(|e| format!("stdout: {e}"))?;
+        if resp.is_some_and(|r| tx.send(r).is_err()) {
+            break;
         }
     }
-    Ok(())
+    // the writer ends once the calls still running have replied; their timeouts bound the wait
+    drop(tx);
+    writer
+        .await
+        .map_err(|e| format!("stdout: {e}"))?
+        .map_err(|e| format!("stdout: {e}"))
 }
 
 #[cfg(test)]
@@ -884,6 +950,7 @@ mod tests {
             .chain(&READ_TOOLS)
             .chain(&LAYOUT_TOOLS)
             .chain(&LAUNCH_TOOLS)
+            .chain(&RUN_TOOLS)
             .copied()
             .collect();
         assert_eq!(names, all);
@@ -899,10 +966,13 @@ mod tests {
         assert_eq!(Tier::parse("read"), Ok(Tier::Read));
         assert_eq!(Tier::parse("layout"), Ok(Tier::Layout));
         assert_eq!(Tier::parse("launch"), Ok(Tier::Launch));
-        assert_eq!(Tier::parse("all"), Ok(Tier::Launch));
+        assert_eq!(Tier::parse("all"), Ok(Tier::All));
         assert!(Tier::parse("x").unwrap_err().contains("launch or all"));
         assert!(
-            Tier::Base < Tier::Read && Tier::Read < Tier::Layout && Tier::Layout < Tier::Launch
+            Tier::Base < Tier::Read
+                && Tier::Read < Tier::Layout
+                && Tier::Layout < Tier::Launch
+                && Tier::Launch < Tier::All
         );
     }
 
@@ -918,7 +988,7 @@ mod tests {
         assert!(parse_flags(&["--tools", "read", "--tools", "read"]).is_err());
         assert_eq!(
             parse_flags(&["--tools", "all"]).map(|o| o.tools),
-            Ok(Tier::Launch)
+            Ok(Tier::All)
         );
     }
 
