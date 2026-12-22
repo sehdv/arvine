@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use arvine_mux::commit_tree::{CommitTree, DIFF_FLAGS};
 use arvine_mux::git::{output_with_timeout, repo_toplevel};
-use arvine_mux::review::{classify, commit_plan, CommitPlan, ReviewKind, ReviewMode};
+use arvine_mux::review::{classify, ReviewKind, ReviewMode};
 
 use super::diff_view::{parse_unified_diff, unquote, DiffLineKind, ParsedDiffLine};
 
@@ -58,10 +58,16 @@ pub(super) struct Loaded {
     pub partial: bool,
 }
 
-/// Characters that draw as nothing, or reorder what is around them.
+/// Characters that draw as nothing, or reorder what is around them: controls, Unicode's
+/// default-ignorables (bidi controls and tags included) and the line and paragraph separators.
 fn hidden_char(c: char) -> bool {
     (c.is_control() && c != '\t')
-        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// The line as drawn: tabs, carriage returns and invisible characters get a mark.
@@ -217,8 +223,14 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
         } else {
             Change::Modified
         };
-        let binary = meta("Binary files ") || meta("GIT binary patch");
-        let rows = rows(&section.lines);
+        // Diffed with `--text`, so attributes cannot call text binary; NUL bytes decide.
+        let nul = section.lines.iter().any(|l| l.text.contains('\0'));
+        let binary = nul || meta("Binary files ") || meta("GIT binary patch");
+        let rows = if nul {
+            Vec::new()
+        } else {
+            rows(&section.lines)
+        };
         let empty = rows.is_empty() && !binary;
         let mut notes = notes(&section.lines, change, empty);
         notes.extend(newline_notes(&section.lines));
@@ -299,7 +311,7 @@ fn add_moved_from(files: &mut BTreeMap<String, FileView>) {
 /// Git shows no lines for a pure rename or mode change: put the whole file on both sides.
 /// `at` names the blob to read for a new and an old path.
 fn fill_unchanged(
-    repo: &Repo,
+    git: impl Fn(&[&str]) -> Result<String, String>,
     files: &mut BTreeMap<String, FileView>,
     at: impl Fn(&str, &str) -> String,
 ) {
@@ -307,8 +319,7 @@ fn fill_unchanged(
         let Some(old) = file.unread.take() else {
             continue;
         };
-        let args = ["cat-file".into(), "blob".into(), at(path, &old)];
-        match repo.git(&args) {
+        match git(&["cat-file", "blob", &at(path, &old)]) {
             Ok(text) if text.contains('\0') => file.binary = true,
             Ok(text) if text.is_empty() => file.notes.push("the file is empty".into()),
             Ok(text) => {
@@ -352,207 +363,33 @@ fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| (*a).to_string()).collect()
 }
 
-/// Where git runs for a command, resolved as git resolves the command's own globals.
-struct Repo {
-    dir: PathBuf,
-    globals: Vec<String>,
-    /// Set for a throwaway index.
-    index: Option<PathBuf>,
-}
-
-impl Repo {
-    fn git(&self, args: &[String]) -> Result<String, String> {
-        let mut command = Command::new("git");
-        command
-            .current_dir(&self.dir)
-            .args(&self.globals)
-            .args(args);
-        if let Some(index) = &self.index {
-            command.env("GIT_INDEX_FILE", index);
-        }
-        run(&mut command)
-    }
-
-    fn line(&self, args: &[&str]) -> Result<String, String> {
-        let out = self.git(&strings(args))?;
-        Ok(out.trim_end_matches(['\r', '\n']).to_string())
-    }
-}
-
-/// A directory of our own under the system temp directory, removed on drop.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self, String> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("arvine-peek-{}-{nanos}-{n}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        std::fs::create_dir(&dir).map_err(|e| format!("temp dir: {e}"))?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Keeps the modification time, which git compares to spot files changed since.
-fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
-    let modified = std::fs::metadata(from)?.modified()?;
-    std::fs::copy(from, to)?;
-    let copy = std::fs::File::options().write(true).open(to)?;
-    copy.set_modified(modified)
-}
-
-/// The pathspecs of the command, from its arguments or the file it names.
-fn pathspecs(repo: &Repo, plan: &CommitPlan) -> Result<Vec<String>, String> {
-    let mut specs = plan.paths.clone();
-    if let Some(file) = &plan.paths_file {
-        let text = std::fs::read_to_string(repo.dir.join(file))
-            .map_err(|e| format!("read {file}: {e}"))?;
-        let by = if plan.paths_file_nul { '\0' } else { '\n' };
-        let lines = text.split(by).map(|l| l.trim_end_matches('\r'));
-        specs.extend(lines.filter(|l| !l.is_empty()).map(unquote));
-    }
-    Ok(specs)
-}
-
-/// Builds in `index` the tree the command would commit. The real index and worktree are
-/// only read.
-fn build_index(
-    here: &Repo,
-    top: &Repo,
-    plan: &CommitPlan,
-    real: &Path,
-    index: &Path,
-) -> Result<(), String> {
-    let paths = pathspecs(here, plan)?;
-    let head = here
-        .git(&strings(&["rev-parse", "-q", "--verify", "HEAD"]))
-        .is_ok();
-    // `git commit <paths>` (and a bare `--amend -o`) starts from HEAD, not the index.
-    let from_head = !plan.all && !plan.include && (!paths.is_empty() || (plan.only && plan.amend));
-    if from_head {
-        let tree = if head { "HEAD" } else { "--empty" };
-        top.git(&strings(&["read-tree", tree]))?;
-    } else if real.exists() {
-        copy_index(real, index).map_err(|e| format!("copy the index: {e}"))?;
-    }
-    if plan.all {
-        top.git(&strings(&["add", "-u", "--", ":/"]))?;
-        return Ok(());
-    }
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let mut list = strings(&["ls-files", "-z", "--full-name"]);
-    if from_head && head {
-        list.push("--with-tree=HEAD".into());
-    }
-    list.push("--".into());
-    list.extend(paths);
-    let matched = here.git(&list)?;
-    let matched: Vec<String> = matched.split_terminator('\0').map(str::to_owned).collect();
-    // Batched to stay under the command line limit.
-    for batch in matched.chunks(100) {
-        let mut add = strings(&["update-index", "--add", "--remove", "--"]);
-        add.extend_from_slice(batch);
-        top.git(&add)?;
-    }
-    Ok(())
-}
-
-/// `git diff` with whole files; the user's config must not change what is parsed.
-fn diff_args() -> Vec<String> {
-    strings(&[
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "-c",
-        "diff.noprefix=false",
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--submodule=short",
-        "-M",
-        "-U1000000",
-    ])
-}
-
-/// The files a held commit would change, against the commit it builds on.
+/// The files a held commit would change, from the tree git says it would land.
 fn load_commit(cwd: &Path, argv: &[String]) -> Result<BTreeMap<String, FileView>, String> {
-    let at = argv
-        .iter()
-        .position(|a| a == "commit")
-        .ok_or("not a git commit")?;
-    // The options ahead of `commit`, exactly as the held snapshot passes them.
-    let globals = argv.get(1..at).unwrap_or_default().to_vec();
-    let asked = Repo {
-        dir: cwd.to_path_buf(),
-        globals,
-        index: None,
+    let args = argv.get(1..).unwrap_or_default();
+    let Some(landing) = CommitTree::new(cwd, args)? else {
+        let view = FileView {
+            change: Change::Modified,
+            binary: false,
+            rows: Vec::new(),
+            hidden: 0,
+            notes: vec!["interactive commit: what it takes is chosen when it runs".into()],
+            unread: None,
+        };
+        return Ok(BTreeMap::from([("(interactive)".to_string(), view)]));
     };
-    let git_dir = asked.line(&["rev-parse", "--absolute-git-dir"])?;
-    let root = PathBuf::from(asked.line(&["rev-parse", "--show-toplevel"])?);
-    let prefix = asked.line(&["rev-parse", "--show-prefix"])?;
-    // Absolute from here on, so relative globals cannot resolve a second time.
-    let mut pinned = Vec::new();
-    let mut words = asked.globals.iter();
-    while let Some(word) = words.next() {
-        match word.as_str() {
-            "-C" | "--git-dir" | "--work-tree" => {
-                words.next();
-            }
-            w if w.starts_with("--git-dir=") || w.starts_with("--work-tree=") => {}
-            "-c" | "--config-env" | "--namespace" => {
-                pinned.push(word.clone());
-                pinned.extend(words.next().cloned());
-            }
-            _ => pinned.push(word.clone()),
+    let mut files = file_views(&landing.diff(&["-p"])?);
+    let base = &landing.base;
+    fill_unchanged(
+        |args| landing.git(args),
+        &mut files,
+        |_, old| format!("{base}:{old}"),
+    );
+    if landing.hooked {
+        for file in files.values_mut() {
+            file.notes
+                .push("a commit hook may change what lands".into());
         }
     }
-    pinned.push(format!("--git-dir={git_dir}"));
-    pinned.push(format!("--work-tree={}", root.display()));
-
-    let scratch = Scratch::new()?;
-    let index = scratch.0.join("index");
-    let repo = |dir: PathBuf| Repo {
-        dir,
-        globals: pinned.clone(),
-        index: Some(index.clone()),
-    };
-    // Paths are matched against the real index, as git does; only `top` writes.
-    let here = Repo {
-        index: None,
-        ..repo(root.join(prefix))
-    };
-    let top = repo(root.clone());
-    let plan = commit_plan(argv);
-    // Asked without the throwaway index in the environment, which would name itself.
-    let real = asked.line(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-    let real = PathBuf::from(real);
-    build_index(&here, &top, &plan, &real, &index)?;
-
-    // A root commit has no `HEAD^` and a new repository no `HEAD`: diff against nothing.
-    let mut base = if plan.amend { "HEAD^" } else { "HEAD" }.to_string();
-    if top.line(&["rev-parse", "-q", "--verify", &base]).is_err() {
-        // Asked of git because the id differs between SHA-1 and SHA-256 repositories.
-        base = top.line(&["hash-object", "-t", "tree", "--stdin"])?;
-    }
-    let mut args = diff_args();
-    args.extend(["--cached".into(), base.clone(), "--".into()]);
-    let mut files = file_views(&top.git(&args)?);
-    fill_unchanged(&top, &mut files, |_, old| format!("{base}:{old}"));
     Ok(files)
 }
 
@@ -589,7 +426,8 @@ fn range_diff(root: &Path, base: &str, head: &str) -> Option<String> {
     if base.is_empty() || base.starts_with('-') || head.starts_with('-') {
         return None;
     }
-    let mut args = diff_args();
+    let mut args = strings(&["-c", "core.quotepath=false", "diff"]);
+    args.extend(strings(&DIFF_FLAGS));
     args.extend([format!("{base}...{head}"), "--".into()]);
     output(root, "git", &args).ok()
 }
@@ -613,12 +451,8 @@ fn load_merge(cwd: &Path, argv: &[String], snapshot: &str) -> Result<Loaded, Str
     };
     let mut files = file_views(&raw);
     if !partial {
-        let repo = Repo {
-            dir: root,
-            globals: Vec::new(),
-            index: None,
-        };
-        fill_unchanged(&repo, &mut files, |new, _| format!("{head}:{new}"));
+        let git = |args: &[&str]| output(&root, "git", &strings(args));
+        fill_unchanged(git, &mut files, |new, _| format!("{head}:{new}"));
     }
     Ok(Loaded { files, partial })
 }
@@ -784,6 +618,20 @@ mod tests {
         };
         git("init -q -b main");
         (repo, git)
+    }
+
+    #[test]
+    fn nul_bytes_make_a_file_binary_and_hooks_and_interactive_commits_are_noted() {
+        let (repo, git) = repo();
+        std::fs::write(repo.path().join("a"), "x\0y\n").unwrap();
+        git("add a");
+        std::fs::write(repo.path().join(".git/hooks/prepare-commit-msg"), "").unwrap();
+        let shown =
+            |line: &str| load(ReviewKind::GitCommit, repo.path(), &words(line), "").unwrap();
+        let file = &shown("git commit -m x").files["a"];
+        assert!(file.binary && file.rows.is_empty());
+        assert_eq!(file.notes, ["a commit hook may change what lands"]);
+        assert!(shown("git commit -p").files.contains_key("(interactive)"));
     }
 
     #[test]

@@ -5,11 +5,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use super::{PaneId, WorkspaceId, WorkspaceManager};
+use crate::commit_tree::CommitTree;
 use crate::git::WorktreeInfo;
-use crate::review::{
-    commit_args, commit_takes, CommitArg, FileVerdict, PendingReview, ReviewFile, ReviewKind,
-    ReviewMode, VerdictError,
-};
+use crate::review::{FileVerdict, PendingReview, ReviewFile, ReviewKind, ReviewMode, VerdictError};
 
 impl WorkspaceManager {
     pub fn review_mode(&self) -> ReviewMode {
@@ -74,7 +72,7 @@ impl WorkspaceManager {
         removed
     }
 
-    /// Identifies what `argv` (program first) would land right now: branch, HEAD and the diff
+    /// Identifies what `argv` (program first) would land right now: branch, HEAD and the tree
     /// for a commit, the PR head for a merge. Blocks on git or gh: call off the lock.
     pub fn review_snapshot(
         kind: ReviewKind,
@@ -128,15 +126,17 @@ pub(crate) fn review_files(
     args: &[String],
 ) -> Result<Vec<ReviewFile>, String> {
     let paths = match kind {
-        ReviewKind::GitCommit => commit_files(cwd, args)?.0,
+        ReviewKind::GitCommit => commit_files(cwd, args)?,
         ReviewKind::GhPrMerge => merge_files(dir, args)?,
     };
     Ok(paths.into_iter().map(|path| ReviewFile { path }).collect())
 }
 
 fn commit_snapshot(cwd: &Path, args: &[String]) -> Result<String, String> {
-    let (_, paths) = commit_files(cwd, args)?;
-    let (worktree, _) = commit_takes(args);
+    if let Some(landing) = CommitTree::new(cwd, args)? {
+        return Ok(landing.snapshot());
+    }
+    // An interactive commit picks from the index and the worktree: watch both.
     let at = args
         .iter()
         .position(|a| a == "commit")
@@ -144,21 +144,17 @@ fn commit_snapshot(cwd: &Path, args: &[String]) -> Result<String, String> {
     let globals: Vec<&str> = args[..at].iter().map(String::as_str).collect();
     let run = |rest: &[&str]| git(cwd, &[&globals[..], rest].concat());
     let text = |out: std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();
-    // Both are empty, not errors, on an unborn or detached HEAD.
     let mut snapshot = text(run(&["symbolic-ref", "-q", "HEAD"])?);
     snapshot += &text(run(&["rev-parse", "-q", "--verify", "HEAD"])?);
     // `--full-index` names the content of binary and worktree files too.
-    let base = ["diff", "--no-ext-diff", "--no-textconv", "--full-index"];
-    let specs: Vec<String> = paths.iter().map(|p| format!(":(top,literal){p}")).collect();
-    let mut diffs = vec![[&base[..], &["--cached"]].concat()];
-    if worktree || interactive(&args[at + 1..]) {
-        diffs.push(base.to_vec());
-    }
-    for mut diff in diffs {
-        if worktree && !specs.is_empty() {
-            diff.push("--");
-            diff.extend(specs.iter().map(String::as_str));
-        }
+    let base = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--full-index",
+        "--ignore-submodules=none",
+    ];
+    for diff in [[&base[..], &["--cached"]].concat(), base.to_vec()] {
         let out = run(&diff)?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -181,58 +177,20 @@ fn merge_snapshot(dir: &Path, args: &[String]) -> Result<String, String> {
     Ok(format!("local {}", String::from_utf8_lossy(&head.stdout)))
 }
 
-/// Asks git itself, so `-a`, pathspecs and `--amend` count exactly as in the real commit.
-/// Returns the files and every path they touch (renames add the old name).
-fn commit_files(cwd: &Path, args: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
-    // These would turn the listing below into a real commit.
+/// The files of the tree the commit would land; a rename counts as its new name.
+fn commit_files(cwd: &Path, args: &[String]) -> Result<Vec<String>, String> {
+    // Such a command says the opposite of itself; it is refused rather than reviewed.
     if args
         .iter()
         .any(|a| a.starts_with("--no-dr") || a.starts_with("--no-po"))
     {
         return Err("cannot review a commit that negates --dry-run or --porcelain".into());
     }
-    let at = args
-        .iter()
-        .position(|a| a == "commit")
-        .ok_or("not a git commit")?;
-    // A dry run cannot tell what an interactive commit will pick.
-    if interactive(&args[at + 1..]) {
-        return Ok((vec!["(interactive)".to_owned()], Vec::new()));
-    }
-    let mut list: Vec<&str> = args.iter().map(String::as_str).collect();
-    // `--dry-run` comes first so a shimmed git (nested app) passes it through.
-    list.splice(at + 1..at + 1, ["--dry-run", "--porcelain", "-z"]);
-    let out = git(cwd, &list)?;
-    // 1 is "nothing to commit".
-    if !matches!(out.status.code(), Some(0 | 1)) {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("cannot list files to commit: {}", stderr.trim()));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut records = text.split('\0');
-    let (mut files, mut old) = (Vec::new(), Vec::new());
-    while let Some(record) = records.next() {
-        let (Some(status), Some(path)) = (record.get(..2), record.get(3..)) else {
-            continue;
-        };
-        if status.starts_with(['R', 'C']) {
-            old.extend(records.next().map(str::to_owned));
-        }
-        if !status.starts_with([' ', '?', '!']) {
-            files.push(path.to_owned());
-        }
-    }
-    let paths = [&files[..], &old[..]].concat();
-    Ok((files, paths))
-}
-
-/// `-p`, `--patch` or `--interactive` among the arguments after `commit`.
-fn interactive(args: &[String]) -> bool {
-    commit_args(args.iter().map(String::as_str)).any(|arg| match arg {
-        CommitArg::Long(name) => name.starts_with("int") || name.starts_with("patc"),
-        CommitArg::Short(flags) => flags.contains('p'),
-        CommitArg::Path(_) => false,
-    })
+    let Some(landing) = CommitTree::new(cwd, args)? else {
+        return Ok(vec!["(interactive)".to_owned()]);
+    };
+    let names = landing.diff(&["--name-only", "-z"])?;
+    Ok(names.split_terminator('\0').map(str::to_owned).collect())
 }
 
 /// The `gh pr diff` arguments for the PR a `gh pr merge` command names.
@@ -375,30 +333,6 @@ mod tests {
         }
         for line in ["pr merge -- -x", "pr merge --repo -x 5", "pr merge -R=-x"] {
             assert!(pr_diff_args(&words(line)).is_err(), "{line}");
-        }
-    }
-
-    #[test]
-    fn interactive_commits_are_detected() {
-        for line in [
-            "-p",
-            "-ap",
-            "--patch",
-            "--interactive",
-            "-m x --inter",
-            "-q -pm x",
-        ] {
-            assert!(interactive(&words(line)), "{line}");
-        }
-        for line in [
-            "-am x",
-            "-m -p",
-            "-mpatch",
-            "-uno",
-            "--pathspec-from-file=f",
-            "-- -p",
-        ] {
-            assert!(!interactive(&words(line)), "{line}");
         }
     }
 }

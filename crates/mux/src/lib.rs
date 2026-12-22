@@ -2,6 +2,7 @@ pub mod agent_adapter;
 pub mod agent_context;
 pub mod approval;
 pub mod barn;
+pub mod commit_tree;
 pub mod git;
 pub mod ipc;
 pub mod osc;

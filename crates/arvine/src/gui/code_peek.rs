@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use arvine_mux::commit_tree::CommitTree;
 use arvine_mux::review::{FileVerdict, Outcome, PendingReview, ReviewKind};
 use arvine_mux::workspace::{PaneId, WorkspaceId, WorkspaceManager};
 use gpui::{div, prelude::*, px, rgba, AnyElement};
@@ -129,6 +130,8 @@ pub(super) enum Done {
     Tell {
         pane: PaneId,
         text: String,
+        /// Also raised as a notification on the pane.
+        warning: Option<String>,
     },
 }
 
@@ -286,7 +289,7 @@ impl CodePeekState {
                 }
                 None
             }
-            Done::Tell { pane, text } => {
+            Done::Tell { pane, text, .. } => {
                 self.status = Some(text.clone());
                 Some((pane, text))
             }
@@ -319,14 +322,29 @@ pub(super) fn run_job(job: Job) -> Done {
             shims,
         } => {
             let path = std::env::var_os("PATH").unwrap_or_default();
-            let text = match unmoved(kind, &cwd, &argv, &snapshot) {
-                Ok(()) => execute(id, &cwd, &argv, &path, &shims),
+            let mut warning = None;
+            let text = match reviewed(kind, &cwd, &argv, &snapshot) {
+                Ok(landing) => {
+                    let said = execute(id, &cwd, &argv, &path, &shims);
+                    warning = landing.and_then(|l| l.changed_after_commit());
+                    match &warning {
+                        Some(warning) => format!("arvine: {warning}. {said}"),
+                        None => said,
+                    }
+                }
                 Err(why) => format!("arvine: Review #{id} approved but not run: {why}"),
             };
-            let text = one_line(&text);
-            Done::Tell { pane, text }
+            Done::Tell {
+                pane,
+                text: one_line(&text),
+                warning: warning.map(|w| one_line(&w)),
+            }
         }
-        Job::Tell { pane, text } => Done::Tell { pane, text },
+        Job::Tell { pane, text } => Done::Tell {
+            pane,
+            text,
+            warning: None,
+        },
     }
 }
 
@@ -337,6 +355,23 @@ fn unmoved(kind: ReviewKind, cwd: &Path, argv: &[String], snapshot: &str) -> Res
     } else {
         Err(MOVED.to_string())
     }
+}
+
+/// Checks that nothing moved and keeps the reviewed tree, to compare with what lands.
+fn reviewed(
+    kind: ReviewKind,
+    cwd: &Path,
+    argv: &[String],
+    snapshot: &str,
+) -> Result<Option<CommitTree>, String> {
+    if kind == ReviewKind::GitCommit {
+        if let Some(landing) = CommitTree::new(cwd, argv.get(1..).unwrap_or_default())? {
+            return (landing.snapshot() == snapshot)
+                .then_some(Some(landing))
+                .ok_or_else(|| MOVED.to_string());
+        }
+    }
+    unmoved(kind, cwd, argv, snapshot).map(|()| None)
 }
 
 /// Pane input must not carry control characters: a newline would submit the text.

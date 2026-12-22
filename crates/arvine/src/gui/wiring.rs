@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use arvine_mux::git::list_worktrees;
 use arvine_mux::pane_io::PaneIo;
-use arvine_mux::workspace::WorkspaceId;
+use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{div, prelude::*, px, AnyView, App, Context, KeyDownEvent, MouseButton, Window};
 
-use super::code_peek::{self, run_job, Action, CodePeekState, Job, PeekTab};
+use super::code_peek::{self, run_job, Action, CodePeekState, Done, Job, PeekTab};
 use super::diff_view::{DiffLineKind, ParsedDiffLine};
 use super::icons;
 use super::pane_io::GuiPaneIo;
@@ -128,6 +128,19 @@ impl ArvineView {
         cx.spawn(async move |view, cx| {
             let done = task.await;
             let _ = view.update(cx, |this, cx| {
+                if let Done::Tell {
+                    pane,
+                    warning: Some(warning),
+                    ..
+                } = &done
+                {
+                    let mut mgr = this.manager.lock().unwrap_or_else(|e| e.into_inner());
+                    let held = |w: &&Workspace| w.panes.contains_key(pane);
+                    if let Some(ws) = mgr.workspaces().into_iter().find(held).map(|w| w.id) {
+                        let title = Some("commit changed".to_string());
+                        let _ = mgr.notify_pane(ws, *pane, title, warning.clone());
+                    }
+                }
                 if let Some((pane, text)) = this.wiring.code_peek.finish(done) {
                     let io = GuiPaneIo {
                         ptys: Arc::clone(&this.ptys),
