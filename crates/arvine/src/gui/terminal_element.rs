@@ -75,9 +75,17 @@ fn hidden(sp: &StyledSpan) -> bool {
     sp.fg == sp.bg && sp.fg != CellColor::Default
 }
 
-/// Glyphs that paint their cell like a pixel: block elements and solid powerline separators.
+/// Glyphs that paint their cell like a pixel: block elements, mosaics and solid powerline
+/// separators (the thin outline variants stay text).
 fn fills_cell(c: char) -> bool {
-    matches!(c, '\u{2580}'..='\u{259f}' | '\u{e0b0}' | '\u{e0b2}')
+    matches!(c,
+        '\u{2580}'..='\u{259f}'
+        | '\u{1fb00}'..='\u{1fb9f}'
+        | '\u{e0b0}' | '\u{e0b2}' | '\u{e0b4}' | '\u{e0b6}'
+        | '\u{e0b8}' | '\u{e0ba}' | '\u{e0bc}' | '\u{e0be}'
+        | '\u{e0c0}' | '\u{e0c2}' | '\u{e0c4}'..='\u{e0c8}' | '\u{e0ca}' | '\u{e0cc}'
+        | '\u{e0ce}' | '\u{e0d0}'..='\u{e0d2}' | '\u{e0d4}'
+    )
 }
 
 /// The span in the colors the program asked for.
@@ -654,6 +662,21 @@ mod tests {
         push_segments(&sp, &theme(), &mut dark);
         assert_eq!(dark, [styled_segment(&sp, &theme())]);
         assert_eq!(dark[0].fg, program);
+    }
+
+    #[test]
+    fn solid_separators_and_mosaics_fill_their_cell() {
+        let solid = "\u{e0b4}\u{e0b6}\u{e0b8}\u{e0ba}\u{e0bc}\u{e0be}\u{e0c0}\u{e0c2}\
+                     \u{e0c4}\u{e0c5}\u{e0c6}\u{e0c7}\u{e0c8}\u{e0ca}\u{e0cc}\u{e0ce}\
+                     \u{e0d0}\u{e0d1}\u{e0d2}\u{e0d4}";
+        for c in solid.chars().chain('\u{1fb00}'..='\u{1fb9f}') {
+            assert!(fills_cell(c), "{:x}", u32::from(c));
+        }
+        let outline = "\u{e0b1}\u{e0b3}\u{e0b5}\u{e0b7}\u{e0b9}\u{e0c1}\u{e0c3}\u{e0cd}\
+                       \u{e0cf}\u{2500}\u{1fba0}a";
+        for c in outline.chars() {
+            assert!(!fills_cell(c), "{:x}", u32::from(c));
+        }
     }
 
     /// Contrast of the text a program prints with this SGR, as the pane draws it.
