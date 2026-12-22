@@ -1,10 +1,10 @@
-<!-- Icon slot: drop assets/arvine-icon-256.png and uncomment: <p align="center"><img src="assets/arvine-icon-256.png" alt="arvine" width="160"></p> -->
+<p align="center"><img src="assets/arvine-icon-256.png" alt="arvine" width="160"></p>
 
 # arvine
 
-Terminal multiplexer for running Claude, Codex and agy side by side, with a hook-fed workspace barn and live tool-use feed.
+Terminal multiplexer for running Claude, Codex and agy side by side, with git worktrees, pull request status, a diff view and a live tool-use feed.
 
-Each workspace holds split panes that run any CLI (Claude Code, Codex, agy or a plain shell), and the barn logs their tool use. It is written in Rust on [GPUI](https://crates.io/crates/gpui), with no embedded browser.
+Each workspace holds split panes that run any CLI (Claude Code, Codex, agy or a plain shell), and an opt-in hook logs their tool use. It is written in Rust on [GPUI](https://crates.io/crates/gpui), with no embedded browser.
 
 Account switching, credential handling and API failover are not part of this app; they live in the separate tool `zen` (a Windows command-line tool that pools Claude Code logins and shows usage with `zen status`; see its README for setup).
 
@@ -15,9 +15,12 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 ## What it does
 
 - **Workspaces and panes**: vertical workspaces in a sidebar, each with split panes. Split right adds a full-height column; split down stacks panes inside a column, at most 3 per column. Drag the dividers to resize (double-click a divider to reset it), zoom one pane to the full canvas, or hide everything else in zen mode.
-- **Git-aware**: one-click isolated git worktree workspaces, live branch and `+insertions / -deletions` counters in the sidebar, and a Git Diff drawer for staged and unstaged changes. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the workspace and its git status in step with where the shell actually is.
-- **Agent activity**: a per-workspace barn, the hook-fed log of tool use, shown in the barn drawer. Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for the CLI.
-- **Tool-use feed**: an opt-in hook posts every tool call an agent makes to the barn, with credentials redacted (see below).
+- **Overview panel**: a floating panel with sections for Git Diff, Worktrees, Pull Requests and the barn. Rest the pointer at the window's right edge to reveal it.
+- **Worktree manager**: create an isolated git worktree workspace, list the repository's worktrees, open one, remove one or prune stale entries.
+- **Pull requests**: the open pull requests of the active workspace's repository, each with its check state (passing, failing, pending or none) and draft flag; click one to open it in the browser. This needs GitHub's command-line tool installed and signed in.
+- **Git diff**: live branch and `+insertions / -deletions` counters in the sidebar, and a diff view of changed files with a button that opens a file in your system's default app for it. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the workspace and its git status in step with where the shell actually is.
+- **Agent activity**: a per-workspace barn, the hook-fed log of tool use. Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for the CLI.
+- **Tool-use feed and gate**: an opt-in hook posts every tool call an agent makes to the barn, with credentials redacted (see [Tool-use feed](#tool-use-feed)), and `arvine hook --gate` lets your own command allow or deny a call (see [Gate](#gate)).
 - **Scriptable**: a loopback IPC server and the CLI below let any shell or agent create workspaces, split and close panes, rename workspaces and read pane output.
 - **Terminal comfort**: mouse selection with word and line clicks, wheel scrolling of pane history, a right-click menu, clickable links, bracketed paste, and broadcast input to every pane in a workspace.
 - **Look**: black and neutral grey, with an optional frosted-glass window (`Ctrl+Shift+T`, remembered in `$ARVINE_HOME/ui.json`), window controls in the title bar and hover tooltips.
@@ -44,8 +47,8 @@ Pasting wraps the text in `ESC[200~ … ESC[201~` only in panes whose program tu
 | `Ctrl+Shift+D` | Split active pane right |
 | `Ctrl+Shift+E` | Split active pane down |
 | `Ctrl+Shift+W` | Close active pane (or workspace if last pane) |
-| `Ctrl+Shift+G` | Toggle Git Diff drawer |
-| `Ctrl+Shift+B` | Toggle Workspace Barn drawer |
+| `Ctrl+Shift+G` | Toggle the Git Diff page of the Overview panel |
+| `Ctrl+Shift+B` | Toggle the Barn page of the Overview panel |
 | `Ctrl+Shift+P` | Open fuzzy Command Palette |
 | `Ctrl+Shift+S` | Toggle Broadcast Sync Input (type into all panes at once) |
 | `Ctrl+Shift+Z` | Toggle Zen Focus Mode |
@@ -67,9 +70,6 @@ Press `Ctrl+Space`, then one key. `Esc` or any other key cancels, and the leader
 | `Ctrl+Space` `i` | Jump to next unread notification pane |
 | `Ctrl+Space` `m` | Toggle Pane Zoom (100% canvas without losing splits) |
 | `Ctrl+Space` `v` | Paste clipboard into active terminal |
-
-## Known issues
-
 
 ## Install and run
 
@@ -176,7 +176,7 @@ Moving a pane keeps its running program and appends it as a column in the target
 
 Install the opt-in Claude Code plugin in `plugins/arvine-feed` (for example `claude plugin install` from a marketplace that lists it, or `claude --plugin-dir plugins/arvine-feed`). It runs `arvine hook` before and after every tool call.
 
-Each call is posted to the workspace barn as `feed/<pane>/<seq>` with the tool name, a one-line summary, the outcome and a timestamp, and shows in the barn drawer's Feed section, grouped by pane with a pane filter. Credentials in the summary (API keys, bearer tokens, cookies, `auth.json` contents, secret-named variables) are redacted before posting. Entries live only in memory and are gone when Arvine exits. The hook never blocks the agent: it always exits 0.
+Each call is posted to the workspace barn as `feed/<pane>/<seq>` with the tool name, a one-line summary, the outcome and a timestamp, and shows on the Barn page's Feed section, grouped by pane with a pane filter. Credentials in the summary (API keys, bearer tokens, cookies, `auth.json` contents, secret-named variables) are redacted before posting. Entries live only in memory and are gone when Arvine exits. The hook never blocks the agent: it always exits 0.
 
 ### Codex and agy
 

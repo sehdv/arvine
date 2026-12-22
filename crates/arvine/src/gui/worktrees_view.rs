@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use arvine_mux::git::{
     allocate_worktree, allocate_worktree_from, checkout_worktree, inspect_git, list_worktrees,
-    prune_worktrees, remove_worktree, sanitize_slug, worktree_status, WorktreeInfo, WorktreeStatus,
+    primary_repo_root, prune_worktrees, remove_worktree, sanitize_slug, worktree_status,
+    WorktreeInfo, WorktreeStatus,
 };
 use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId, WorkspaceManager};
 use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel, Window};
@@ -457,8 +458,10 @@ impl ArvineView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    // The action may remove `cwd`, so find where to list from first.
+                    let root = primary_repo_root(&cwd).unwrap_or_else(|| cwd.clone());
                     action(&cwd)?;
-                    list_worktrees(&cwd)
+                    list_worktrees(&root)
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {

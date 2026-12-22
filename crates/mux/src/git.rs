@@ -354,6 +354,7 @@ pub fn remove_worktree(cwd: &Path, target: &Path, force: bool) -> Result<(), Str
     if git_dirs(target).is_some_and(|(dir, common)| dir == common) {
         return Err("cannot remove main worktree".to_string());
     }
+    ensure_not_in_use(target)?;
     let target_str = target.to_string_lossy().to_string();
     if force {
         run_git(&root, &["worktree", "remove", "--force", &target_str])?;
@@ -361,6 +362,26 @@ pub fn remove_worktree(cwd: &Path, target: &Path, force: bool) -> Result<(), Str
         run_git(&root, &["worktree", "remove", &target_str])?;
     }
     Ok(())
+}
+
+/// `git worktree remove` deletes the files before it fails on a directory Windows holds open, so
+/// first prove the directory can be renamed, which Windows refuses while anything is inside it.
+fn ensure_not_in_use(target: &Path) -> Result<(), String> {
+    // A worktree already gone from disk is git's to report.
+    let Some(name) = target.file_name().filter(|_| target.is_dir()) else {
+        return Ok(());
+    };
+    let mut probe_name = name.to_os_string();
+    probe_name.push(format!(".arvine-probe-{}", std::process::id()));
+    let probe = target.with_file_name(probe_name);
+    std::fs::rename(target, &probe)
+        .map_err(|e| format!("worktree is open in a pane or program: {e}"))?;
+    std::fs::rename(&probe, target).map_err(|e| {
+        format!(
+            "could not move the worktree back, it is now at {}: {e}",
+            probe.display()
+        )
+    })
 }
 
 pub fn prune_worktrees(cwd: &Path) -> Result<(), String> {
@@ -535,9 +556,11 @@ pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
     let has_head = run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok();
     // Pin every option the parsers depend on, so user config cannot change the output shape.
     let diff = |format: &[&str]| {
-        let mut args = vec!["-c", "core.quotepath=false", "diff"];
+        let mut args = vec!["-c", "core.quotepath=false", "-c", "diff.renames=true"];
+        args.extend(["-c", "diff.suppressBlankEmpty=false", "diff"]);
         args.push(if has_head { "HEAD" } else { "--cached" });
         args.extend(["--no-color", "--no-ext-diff", "--no-relative"]);
+        args.extend(["--no-textconv", "--submodule=short"]);
         args.extend(format);
         run_git(cwd, &args).unwrap_or_default()
     };
