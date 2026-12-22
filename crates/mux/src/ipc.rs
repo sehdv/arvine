@@ -13,7 +13,7 @@ use crate::approval::{Approvals, Decision};
 use crate::barn::BarnEntry;
 use crate::git::allocate_worktree;
 use crate::pane_io::PaneIo;
-use crate::review::{classify, PendingReview};
+use crate::review::{classify, reads_stdin, PendingReview};
 use crate::workspace::{
     review_files, AgentLimits, LaunchSpec, MoveTarget, PaneId, SplitAxis, Workspace, WorkspaceId,
     WorkspaceManager,
@@ -615,6 +615,12 @@ async fn shim(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> IpcRes
     let Some((kind, dir)) = classify(mode, &program, &args, &cwd) else {
         return IpcResponse::PassThrough;
     };
+    if reads_stdin(kind, &args) {
+        return err(
+            "cannot hold a command that reads from stdin for review, so it was not run; \
+             pass the message with -m (gh: --body) or a file instead",
+        );
+    }
     if let Some(message) = validate_run(&program, &args, &BTreeMap::new()) {
         return err(message);
     }

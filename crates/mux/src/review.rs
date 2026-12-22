@@ -266,35 +266,114 @@ pub(crate) enum CommitArg<'a> {
 
 /// The arguments after `commit`, read by git's option grammar: option values are dropped.
 pub(crate) fn commit_args<'a>(
-    mut args: impl Iterator<Item = &'a str>,
+    args: impl Iterator<Item = &'a str>,
 ) -> impl Iterator<Item = CommitArg<'a>> {
+    commit_values(args).map(|(arg, _)| arg)
+}
+
+/// [`commit_args`] with the value each option took.
+fn commit_values<'a>(
+    mut args: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = (CommitArg<'a>, Option<&'a str>)> {
     std::iter::from_fn(move || {
         let arg = args.next()?;
         if arg == "--" {
             // Everything left is pathspecs; drain it so one `Path` ends the iteration.
-            return (args.by_ref().count() > 0).then_some(CommitArg::Path);
+            return (args.by_ref().count() > 0).then_some((CommitArg::Path, None));
         }
         if let Some(long) = arg.strip_prefix("--") {
-            let (name, attached) = match long.split_once('=') {
-                Some((name, _)) => (name, true),
-                None => (long, false),
+            let (name, mut value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
             };
             // git accepts abbreviated long options.
-            if !attached && VALUE_LONGS.iter().any(|v| v.starts_with(name)) {
-                args.next();
+            if value.is_none() && VALUE_LONGS.iter().any(|v| v.starts_with(name)) {
+                value = args.next();
             }
-            return Some(CommitArg::Long(name));
+            return Some((CommitArg::Long(name), value));
         }
         let Some(cluster) = arg.strip_prefix('-') else {
-            return Some(CommitArg::Path);
+            return Some((CommitArg::Path, None));
         };
         let end = cluster.find(['m', 'F', 'C', 'c', 't', 'U', 'u', 'S']);
         // `-u` and `-S` only take an attached value.
-        if end.is_some_and(|i| i + 1 == cluster.len() && !cluster.ends_with(['u', 'S'])) {
-            args.next();
-        }
-        Some(CommitArg::Short(&cluster[..end.unwrap_or(cluster.len())]))
+        let value = match end {
+            Some(i) if i + 1 < cluster.len() => Some(&cluster[i + 1..]),
+            Some(_) if !cluster.ends_with(['u', 'S']) => args.next(),
+            _ => None,
+        };
+        // Only `-F`'s value is read by anyone, so other short values are not reported.
+        let value = value.filter(|_| end.is_some_and(|i| cluster[i..].starts_with('F')));
+        let flags = &cluster[..end.unwrap_or(cluster.len())];
+        Some((CommitArg::Short(flags), value))
     })
+}
+
+fn is_stdin(value: Option<&str>) -> bool {
+    matches!(value, Some("-" | "/dev/stdin" | "/dev/fd/0"))
+}
+
+/// Whether a held command takes its message or pathspecs from stdin, which the approved
+/// run no longer has.
+pub(crate) fn reads_stdin(kind: ReviewKind, args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    match kind {
+        ReviewKind::GitCommit => {
+            commit_values(args.skip_while(|a| *a != "commit").skip(1)).any(|(arg, value)| {
+                is_stdin(value)
+                    && match arg {
+                        // `value` of a cluster is only set for `-F`.
+                        CommitArg::Short(_) => true,
+                        CommitArg::Long(name) => ["file", "pathspec-from-file"]
+                            .iter()
+                            .any(|long| long.starts_with(name)),
+                        CommitArg::Path => false,
+                    }
+            })
+        }
+        ReviewKind::GhPrMerge => {
+            while let Some(arg) = args.next() {
+                let (file, value) = if arg == "--" {
+                    break;
+                } else if let Some(long) = arg.strip_prefix("--") {
+                    let (name, mut value) = match long.split_once('=') {
+                        Some((name, value)) => (name, Some(value)),
+                        None => (long, None),
+                    };
+                    let takes = [
+                        "repo",
+                        "body",
+                        "body-file",
+                        "subject",
+                        "author-email",
+                        "match-head-commit",
+                    ];
+                    if value.is_none() && takes.contains(&name) {
+                        value = args.next();
+                    }
+                    (name == "body-file", value)
+                } else if let Some(at) = arg
+                    .starts_with('-')
+                    .then(|| arg.find(['R', 'b', 'F', 't', 'A']))
+                    .flatten()
+                {
+                    let attached = &arg[at + 1..];
+                    let value = if attached.is_empty() {
+                        args.next()
+                    } else {
+                        Some(attached.strip_prefix('=').unwrap_or(attached))
+                    };
+                    (arg[at..].starts_with('F'), value)
+                } else {
+                    continue;
+                };
+                if file && is_stdin(value) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
 }
 
 /// `(worktree, amend)` of a `git commit` argv: whether it takes worktree content (`-a`,
@@ -420,6 +499,57 @@ mod tests {
         }
         let argv = ["git", "commit", "--pathspec-from-file", "f", "--amend"].map(String::from);
         assert_eq!(commit_takes(&argv), (true, true));
+    }
+
+    #[test]
+    fn stdin_messages_are_recognised() {
+        let reads = |line: &str| {
+            let argv: Vec<String> = line.split(' ').map(String::from).collect();
+            let kind = if argv[0] == "git" {
+                ReviewKind::GitCommit
+            } else {
+                ReviewKind::GhPrMerge
+            };
+            reads_stdin(kind, &argv[1..])
+        };
+        for line in [
+            "git commit -F -",
+            "git commit -F-",
+            "git commit -aF -",
+            "git commit -qF-",
+            "git commit --file -",
+            "git commit --file=-",
+            "git commit --fil -",
+            "git commit -F /dev/stdin",
+            "git -C sub commit --amend -F -",
+            "git commit --pathspec-from-file=-",
+            "git commit -m x --pathspec-from-file -",
+            "gh pr merge 5 -F -",
+            "gh pr merge -F-",
+            "gh pr merge -sF -",
+            "gh pr merge -F=-",
+            "gh pr merge --body-file -",
+            "gh pr merge --body-file=-",
+        ] {
+            assert!(reads(line), "{line}");
+        }
+        for line in [
+            "git commit -m -",
+            "git commit -m --file=-",
+            "git commit -F msg",
+            "git commit --file=msg",
+            "git commit -mF -",
+            "git commit -C -",
+            "git commit --author -",
+            "git commit -m x -- -F -",
+            "gh pr merge -b -F",
+            "gh pr merge --body -",
+            "gh pr merge -t - -F msg",
+            "gh pr merge --body-file msg",
+            "gh pr merge -- -F -",
+        ] {
+            assert!(!reads(line), "{line}");
+        }
     }
 
     #[test]
