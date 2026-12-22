@@ -1,7 +1,6 @@
 mod approval;
 mod canvas;
 mod code_peek;
-mod context_view;
 pub mod cwd;
 mod diff_view;
 pub mod feed_view;
@@ -14,14 +13,13 @@ mod pane_io;
 mod panels;
 mod rename;
 mod resize;
-mod sessions_view;
 mod settings_overlay;
 mod terminal_element;
 mod tooltips;
 mod wiring;
 mod worktrees_view;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -73,6 +71,7 @@ pub(super) struct ArvineView {
     /// Opened by key, menu or palette: stays open until the mouse has been inside it.
     pub(super) overview_pinned: bool,
     pub(super) overview_page: overview::OverviewPage,
+    pub(super) overview_expanded: HashSet<overview::Section>,
     pub(super) feed_filter: Option<u64>,
     pub(super) selected_diff_file: Option<String>,
     pub(super) diff_tab: diff_view::DiffTab,
@@ -80,10 +79,10 @@ pub(super) struct ArvineView {
     pub(super) worktree_status: Option<String>,
     pub(super) show_palette: bool,
     pub(super) show_menu: bool,
+    show_review_flyout: bool,
     pub(super) show_sidebar: bool,
     sidebar_hover: bool,
     pub(super) show_view_settings: bool,
-    settings_section: settings_overlay::SettingsSection,
     pub(super) dragging_opacity: bool,
     pub(super) sync_input: bool,
     pub(super) zen_mode: bool,
@@ -235,6 +234,7 @@ impl ArvineView {
             overview_hover: false,
             overview_pinned: false,
             overview_page: overview::OverviewPage::Home,
+            overview_expanded: HashSet::new(),
             feed_filter: None,
             selected_diff_file: None,
             diff_tab: diff_view::DiffTab::default(),
@@ -242,10 +242,10 @@ impl ArvineView {
             worktree_status: None,
             show_palette: false,
             show_menu: false,
+            show_review_flyout: false,
             show_sidebar: false,
             sidebar_hover: false,
             show_view_settings: false,
-            settings_section: settings_overlay::SettingsSection::View,
             dragging_opacity: false,
             sync_input: false,
             zen_mode: false,
@@ -724,7 +724,7 @@ impl ArvineView {
                 }
             }
             PaletteAction::ToggleBarn => {
-                self.open_overview_page(overview::OverviewPage::Barn, cx);
+                self.open_overview_section(overview::Section::Barn, cx);
             }
             PaletteAction::ToggleDiff => {
                 self.open_overview_page(overview::OverviewPage::Diff, cx);
@@ -991,7 +991,7 @@ impl ArvineView {
                 self.open_overview_page(overview::OverviewPage::Diff, cx);
             }
             AppShortcut::ToggleBarn => {
-                self.open_overview_page(overview::OverviewPage::Barn, cx);
+                self.open_overview_section(overview::Section::Barn, cx);
             }
             AppShortcut::TogglePalette => self.toggle_palette(cx),
             AppShortcut::ToggleFrost => self.toggle_frosted(window, cx),
@@ -1213,7 +1213,7 @@ impl Render for ArvineView {
             self.cached_snapshots.clear();
         }
 
-        self.sync_pages(active_ws.as_ref(), cx);
+        self.sync_pages();
 
         let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
         let sidebar = if self.show_sidebar || self.sidebar_hover {
@@ -1388,7 +1388,7 @@ impl Render for ArvineView {
         }
 
         if self.show_view_settings {
-            root = root.child(self.render_settings_overlay(cx));
+            root = root.child(self.render_view_settings_popover(cx));
         }
 
         if self.show_palette {

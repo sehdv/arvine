@@ -59,15 +59,6 @@ pub enum GlassStyle {
     Liquid,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EditorChoice {
-    #[default]
-    SystemDefault,
-    VsCode,
-    Cursor,
-    Zed,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
@@ -75,9 +66,6 @@ pub struct UiPrefs {
     pub opacity_pct: u8,
     pub glass_style: GlassStyle,
     pub review_mode: ReviewMode,
-    pub require_deny_reason: bool,
-    pub auto_execute_approved: bool,
-    pub preferred_editor: EditorChoice,
 }
 
 impl Default for UiPrefs {
@@ -87,9 +75,6 @@ impl Default for UiPrefs {
             opacity_pct: DEFAULT_OPACITY_PCT,
             glass_style: GlassStyle::FrostedLiquid,
             review_mode: ReviewMode::No,
-            require_deny_reason: true,
-            auto_execute_approved: true,
-            preferred_editor: EditorChoice::SystemDefault,
         }
     }
 }
@@ -104,10 +89,10 @@ pub struct Theme {
     pub glass_style: GlassStyle,
     // Not visual: carried so that saving through `to_prefs` never resets them.
     pub review_mode: ReviewMode,
-    pub require_deny_reason: bool,
-    pub auto_execute_approved: bool,
-    pub preferred_editor: EditorChoice,
 }
+
+/// 92% of 255, rounded up.
+const FLOATING_MIN_ALPHA: u8 = 235;
 
 // Structural pure-neutral hex colors (strictly R == G == B).
 const BG_BASE_HEX: u32 = 0x070707;
@@ -148,9 +133,6 @@ impl Theme {
             opacity_pct: prefs.opacity_pct.min(100),
             glass_style: prefs.glass_style,
             review_mode: prefs.review_mode,
-            require_deny_reason: prefs.require_deny_reason,
-            auto_execute_approved: prefs.auto_execute_approved,
-            preferred_editor: prefs.preferred_editor,
         }
     }
 
@@ -160,9 +142,6 @@ impl Theme {
             opacity_pct: self.opacity_pct.min(100),
             glass_style: self.glass_style,
             review_mode: self.review_mode,
-            require_deny_reason: self.require_deny_reason,
-            auto_execute_approved: self.auto_execute_approved,
-            preferred_editor: self.preferred_editor,
         }
     }
 
@@ -221,9 +200,10 @@ impl Theme {
         with_alpha(BG_PANEL_HEX, 0xff)
     }
 
-    /// Floating glass panels (Overview, View Settings, Command Palette) remain translucent in glass modes.
+    /// Floating glass panels (Overview, View Settings, Command Palette) keep only a hint of
+    /// translucency in glass modes so their text never competes with what is underneath.
     pub fn bg_floating(&self) -> Rgba {
-        with_alpha(BG_PANEL_HEX, self.scaled_alpha(24))
+        with_alpha(BG_PANEL_HEX, self.scaled_alpha(24).max(FLOATING_MIN_ALPHA))
     }
 
     pub fn bg_pane(&self) -> Rgba {
@@ -350,13 +330,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_prefs_file_gets_review_and_editor_defaults() {
+    fn old_prefs_file_with_removed_keys_still_loads() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("ui.json"), r#"{"frosted":true}"#).expect("write");
-        let prefs = load_ui_prefs(dir.path());
-        assert!(prefs.frosted && prefs.require_deny_reason && prefs.auto_execute_approved);
-        assert_eq!(prefs.review_mode, ReviewMode::No);
-        assert_eq!(prefs.preferred_editor, EditorChoice::SystemDefault);
+        let old = r#"{"frosted":true,"require_deny_reason":false,"auto_execute_approved":false,"preferred_editor":"Zed","review_mode":"Heavy"}"#;
+        std::fs::write(dir.path().join("ui.json"), old).expect("write");
+        let want = UiPrefs {
+            frosted: true,
+            review_mode: ReviewMode::Heavy,
+            ..UiPrefs::default()
+        };
+        assert_eq!(load_ui_prefs(dir.path()), want);
     }
 
     #[test]
@@ -382,13 +365,34 @@ mod tests {
     fn non_default_prefs_survive_theme_and_disk_round_trip() {
         let prefs = UiPrefs {
             review_mode: ReviewMode::Heavy,
-            require_deny_reason: false,
-            auto_execute_approved: false,
-            preferred_editor: EditorChoice::Zed,
             ..UiPrefs::default()
         };
         let dir = tempfile::tempdir().expect("tempdir");
         save_ui_prefs(dir.path(), &Theme::from_prefs(prefs).to_prefs()).expect("save");
         assert_eq!(load_ui_prefs(dir.path()), prefs);
+    }
+
+    #[test]
+    fn floating_overlays_stay_legible_over_the_window() {
+        for frosted in [false, true] {
+            for glass_style in [GlassStyle::FrostedLiquid, GlassStyle::Liquid] {
+                for opacity_pct in 0..=100 {
+                    let t = Theme::from_prefs(UiPrefs {
+                        frosted,
+                        glass_style,
+                        opacity_pct,
+                        ..UiPrefs::default()
+                    });
+                    let (floating, window) = (t.bg_floating().a, t.bg_base().a);
+                    let at = format!("frosted={frosted} {glass_style:?} {opacity_pct}%");
+                    if frosted {
+                        assert!(floating >= 0.92, "{at}: {floating}");
+                        assert!(floating - window >= 0.4, "{at}: {floating} vs {window}");
+                    } else {
+                        assert!((floating - 1.0).abs() < f32::EPSILON, "{at}: {floating}");
+                    }
+                }
+            }
+        }
     }
 }

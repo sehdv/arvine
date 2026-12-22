@@ -14,7 +14,7 @@ use arvine_mux::git::{
 use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId, WorkspaceManager};
 use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel, Window};
 
-use super::overview::{overview_visible, OverviewMode, OverviewPage};
+use super::overview::{overview_visible, OverviewMode, OverviewPage, Section};
 use super::tooltips::tip;
 use super::ArvineView;
 use crate::opener::open_in_ide;
@@ -151,7 +151,8 @@ impl ArvineView {
         self.overview_mode = OverviewMode::Hidden;
         self.overview_hover = true;
         self.overview_pinned = true;
-        self.overview_page = OverviewPage::Worktrees;
+        self.overview_page = OverviewPage::Home;
+        self.overview_expanded.insert(Section::Worktrees);
         self.worktree_input = Some(WorktreeInput::default());
         self.worktree_status = None;
         cx.notify();
@@ -165,7 +166,8 @@ impl ArvineView {
     ) -> bool {
         // A prompt that is off screen must not swallow keys.
         if !overview_visible(self.overview_mode, self.overview_hover)
-            || self.overview_page != OverviewPage::Worktrees
+            || self.overview_page != OverviewPage::Home
+            || !self.overview_expanded.contains(&Section::Worktrees)
         {
             self.worktree_input = None;
         }
@@ -408,7 +410,7 @@ impl ArvineView {
     }
 
     fn open_worktree_in_ide(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let res = open_in_ide(self.theme.preferred_editor, &path, ".", 1, 1);
+        let res = open_in_ide(&path, ".");
         self.worktree_status = res.err();
         cx.notify();
     }
@@ -531,78 +533,59 @@ impl ArvineView {
             .unwrap_or_default();
 
         div()
-            .id("worktrees-scroll")
             .w_full()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .p(Space::md())
             .flex()
             .flex_col()
             .gap(Space::sm())
             .text_xs()
             .child(
-                div()
-                    .pb(Space::xs())
-                    .border_b_1()
-                    .border_color(t.border())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(t.text_primary())
-                            .child("⎇ Git Worktrees"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(Space::xs())
-                            .child(
-                                div()
-                                    .id("wt-prune-btn")
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(Radius::sm())
-                                    .bg(t.bg_card())
-                                    .border_1()
-                                    .border_color(t.border())
-                                    .text_color(t.text_secondary())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.bg_card_active()))
-                                    .tooltip(tip(t, "Prune stale worktrees".to_string()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.prune_worktrees_action(cx);
-                                        }),
-                                    )
-                                    .child("Prune"),
-                            )
-                            .child(
-                                div()
-                                    .id("wt-new-btn")
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(Radius::sm())
-                                    .bg(t.bg_card_active())
-                                    .border_1()
-                                    .border_color(t.border_focus())
-                                    .text_color(t.text_primary())
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.begin_new_worktree(cx);
-                                        }),
-                                    )
-                                    .child("+ New"),
-                            ),
-                    ),
+                div().flex().flex_row().justify_end().child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(Space::xs())
+                        .child(
+                            div()
+                                .id("wt-prune-btn")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(Radius::sm())
+                                .bg(t.bg_card())
+                                .border_1()
+                                .border_color(t.border())
+                                .text_color(t.text_secondary())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg_card_active()))
+                                .tooltip(tip(t, "Prune stale worktrees".to_string()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.prune_worktrees_action(cx);
+                                    }),
+                                )
+                                .child("Prune"),
+                        )
+                        .child(
+                            div()
+                                .id("wt-new-btn")
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(Radius::sm())
+                                .bg(t.bg_card_active())
+                                .border_1()
+                                .border_color(t.border_focus())
+                                .text_color(t.text_primary())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.begin_new_worktree(cx);
+                                    }),
+                                )
+                                .child("+ New"),
+                        ),
+                ),
             )
             .when_some(self.worktree_input.as_ref(), |el, input| {
                 let preview = match parse_new_worktree(input.buf.trim()) {

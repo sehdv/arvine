@@ -177,7 +177,6 @@ fn overview_home_links_choose_the_matching_diff_tab() {
     let changes = ["DiffTab::Changes", "DiffTab::default()"];
     let links = [
         ("ov-open-prs", ".when(prs.is_empty()", &["PullRequests"][..]),
-        ("ov-see-prs", "See all", &["PullRequests"]),
         ("ov-diff-file", ".child(f.path.clone())", &changes),
     ];
     let bad: Vec<&str> = links
@@ -186,6 +185,47 @@ fn overview_home_links_choose_the_matching_diff_tab() {
         .map(|(id, _, _)| *id)
         .collect();
     assert!(bad.is_empty(), "links that keep a stale tab: {bad:?}");
+}
+
+#[test]
+fn show_all_expands_in_place_and_keeps_every_action_reachable() {
+    let ov = read(OVERVIEW);
+    let order = [
+        "id: \"ov-open-diff\"",
+        "id: \"ov-open-worktrees\"",
+        "id: \"ov-open-prs\"",
+        "id: \"ov-open-barn\"",
+        ".child(\"Panes\")",
+    ]
+    .map(|m| ov.find(m).unwrap_or_else(|| panic!("missing {m}")));
+    assert!(order.is_sorted(), "section order: {order:?}");
+    for token in [
+        "render_worktrees_drawer(",
+        "render_barn_drawer(",
+        "Show less",
+    ] {
+        assert!(ov.contains(token), "home lacks {token}");
+    }
+    let drawer = read(WORKTREES);
+    for id in ["wt-new-btn", "wt-prune-btn", "wt-ide", "wt-reveal", "wt-rm"] {
+        assert!(drawer.contains(id), "worktree rows lost {id}");
+    }
+    assert!(read("src/gui/panels.rs").contains("barn-clear"));
+}
+
+#[test]
+fn sessions_and_context_pages_are_gone() {
+    for file in [MOD, OVERVIEW, "src/gui/wiring.rs", MENU] {
+        let src = read(file);
+        for token in [
+            "sessions_view",
+            "context_view",
+            "OverviewPage::Sessions",
+            "OverviewPage::Context",
+        ] {
+            assert!(!src.contains(token), "{file} still has {token}");
+        }
+    }
 }
 
 const ACTIONS: [(&str, &str); 3] = [

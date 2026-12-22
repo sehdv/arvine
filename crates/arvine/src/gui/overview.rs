@@ -1,10 +1,13 @@
-//! Floating Antigravity-style Overview panel: unified live sections with drill-down views.
+//! Floating Overview panel: live sections that expand in place, plus the Diff and Review pages.
+
+use std::collections::HashSet;
 
 use arvine_mux::workspace::{AgentKind, Workspace};
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 
 use super::diff_view::DiffTab;
 use super::feed_view::{self, parse_feed_entries};
+use super::pane_header::HEADER_PX;
 use super::tooltips::tip_shortcut;
 use super::ArvineView;
 use crate::gui::{MENUBAR_PX, STATUS_BAR_PX};
@@ -24,11 +27,31 @@ pub enum OverviewPage {
     #[default]
     Home,
     Diff,
-    Worktrees,
-    Barn,
-    Sessions,
-    Context,
     Review,
+}
+
+/// Home sections that can be expanded in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    Diff,
+    Worktrees,
+    Prs,
+    Barn,
+}
+
+/// Every right-side panel starts below the pane headers (1px pane border + header), leaving
+/// them the same gap it leaves to the status bar.
+const PANEL_GAP_PX: f32 = 10.0;
+const PANEL_TOP_PX: f32 = MENUBAR_PX + 1.0 + HEADER_PX + PANEL_GAP_PX;
+const PANEL_BOTTOM_PX: f32 = STATUS_BAR_PX + PANEL_GAP_PX;
+
+/// Rows a section lists: all when expanded, else the first `preview`.
+fn rows_shown(preview: usize, expanded: bool) -> usize {
+    if expanded {
+        usize::MAX
+    } else {
+        preview
+    }
 }
 
 impl OverviewPage {
@@ -36,10 +59,6 @@ impl OverviewPage {
         match self {
             Self::Home => "Overview",
             Self::Diff => "Git Diff",
-            Self::Worktrees => "Worktrees",
-            Self::Barn => "Barn",
-            Self::Sessions => "Sessions",
-            Self::Context => "Context",
             Self::Review => "Review",
         }
     }
@@ -50,9 +69,6 @@ pub fn overview_panel_width(page: OverviewPage) -> f32 {
     match page {
         OverviewPage::Home => 316.0,
         OverviewPage::Diff => 460.0,
-        OverviewPage::Worktrees => 400.0,
-        OverviewPage::Barn => 372.0,
-        OverviewPage::Sessions | OverviewPage::Context => 400.0,
         OverviewPage::Review => 760.0,
     }
 }
@@ -107,15 +123,21 @@ fn count_pill(t: Theme, count: usize, highlight: bool) -> gpui::AnyElement {
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+enum HeaderClick {
+    /// Opens the Diff page on this tab.
+    Diff(DiffTab),
+    Toggle(Section),
+}
+
 struct SectionHeaderSpec {
     id: &'static str,
     title: &'static str,
     count: usize,
     highlight: bool,
     shortcut: Option<String>,
-    target: OverviewPage,
-    /// Diff tab to show, for headers that lead to the Diff page.
-    tab: Option<DiffTab>,
+    click: HeaderClick,
+    expanded: bool,
 }
 
 fn clickable_section_header(
@@ -123,8 +145,7 @@ fn clickable_section_header(
     spec: SectionHeaderSpec,
     cx: &mut Context<ArvineView>,
 ) -> gpui::AnyElement {
-    let target = spec.target;
-    let tab = spec.tab;
+    let click = spec.click;
     div()
         .id(spec.id)
         .px(Space::xs())
@@ -140,10 +161,13 @@ fn clickable_section_header(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
-                if let Some(tab) = tab {
-                    this.diff_tab = tab;
+                match click {
+                    HeaderClick::Diff(tab) => {
+                        this.diff_tab = tab;
+                        this.overview_page = OverviewPage::Diff;
+                    }
+                    HeaderClick::Toggle(section) => this.toggle_section(section),
                 }
-                this.overview_page = target;
                 cx.notify();
             }),
         )
@@ -162,14 +186,19 @@ fn clickable_section_header(
                 )
                 .child(count_pill(t, spec.count, spec.highlight)),
         )
-        .child(div().text_color(t.text_muted()).child("›"))
+        .child(
+            div()
+                .text_color(t.text_muted())
+                .child(if spec.expanded { "⌄" } else { "›" }),
+        )
         .into_any_element()
 }
 
 fn see_all_link(
     t: Theme,
     id: &'static str,
-    target: OverviewPage,
+    section: Section,
+    expanded: bool,
     cx: &mut Context<ArvineView>,
 ) -> gpui::AnyElement {
     div()
@@ -183,14 +212,11 @@ fn see_all_link(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
-                if target == OverviewPage::Diff {
-                    this.diff_tab = DiffTab::Changes;
-                }
-                this.overview_page = target;
+                this.toggle_section(section);
                 cx.notify();
             }),
         )
-        .child("See all")
+        .child(if expanded { "Show less" } else { "Show all" })
         .into_any_element()
 }
 
@@ -226,6 +252,27 @@ impl ArvineView {
         cx.notify();
     }
 
+    /// Opens the panel with `section` expanded, or closes it when that is already on screen.
+    pub(super) fn open_overview_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        if overview_visible(self.overview_mode, self.overview_hover)
+            && self.overview_page == OverviewPage::Home
+            && self.overview_expanded.remove(&section)
+        {
+            self.overview_hover = false;
+        } else {
+            self.overview_expanded.insert(section);
+            self.overview_hover = false; // open, never toggle shut
+            self.open_overview_page(OverviewPage::Home, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_section(&mut self, section: Section) {
+        if !self.overview_expanded.remove(&section) {
+            self.overview_expanded.insert(section);
+        }
+    }
+
     pub(super) fn render_overview_edge_hint(&self) -> gpui::AnyElement {
         let t = self.theme;
         div()
@@ -256,6 +303,11 @@ impl ArvineView {
             .unwrap_or_default();
         let feed_rows = parse_feed_entries(&barn_entries);
         let barn_total = barn_entries.len();
+        let open: HashSet<Section> = self.overview_expanded.clone();
+        let diff_open = open.contains(&Section::Diff);
+        let wt_open = open.contains(&Section::Worktrees);
+        let prs_open = open.contains(&Section::Prs);
+        let barn_open = open.contains(&Section::Barn);
 
         let panes_list: Vec<_> = active_ws
             .map(|w| {
@@ -305,8 +357,8 @@ impl ArvineView {
                             count: git_files.len(),
                             highlight: false,
                             shortcut: long_label(AppShortcut::ToggleDiff),
-                            target: OverviewPage::Diff,
-                            tab: Some(DiffTab::Changes),
+                            click: HeaderClick::Diff(DiffTab::Changes),
+                            expanded: false,
                         },
                         cx,
                     ))
@@ -319,59 +371,65 @@ impl ArvineView {
                                 .child("Working tree clean"),
                         )
                     })
-                    .children(git_files.iter().take(4).enumerate().map(|(i, f)| {
-                        let click_path = f.path.clone();
-                        div()
-                            .id(("ov-diff-file", i))
-                            .px(Space::xs())
-                            .py(px(4.))
-                            .rounded(Radius::sm())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(Space::xs())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.selected_diff_file = Some(click_path.clone());
-                                    this.diff_tab = DiffTab::Changes;
-                                    this.overview_page = OverviewPage::Diff;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
+                    .children(
+                        git_files
+                            .iter()
+                            .take(rows_shown(4, diff_open))
+                            .enumerate()
+                            .map(|(i, f)| {
+                                let click_path = f.path.clone();
                                 div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .font_family("Consolas")
-                                    .text_color(t.text_primary())
-                                    .child(f.path.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
+                                    .id(("ov-diff-file", i))
+                                    .px(Space::xs())
+                                    .py(px(4.))
+                                    .rounded(Radius::sm())
                                     .flex()
                                     .flex_row()
-                                    .gap(px(4.))
-                                    .font_family("Consolas")
-                                    .child(
-                                        div()
-                                            .text_color(t.diff_add())
-                                            .child(format!("+{}", f.insertions)),
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(Space::xs())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_card_active()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.selected_diff_file = Some(click_path.clone());
+                                            this.diff_tab = DiffTab::Changes;
+                                            this.overview_page = OverviewPage::Diff;
+                                            cx.notify();
+                                        }),
                                     )
                                     .child(
                                         div()
-                                            .text_color(t.diff_del())
-                                            .child(format!("-{}", f.deletions)),
-                                    ),
-                            )
-                    }))
-                    .when(!git_files.is_empty(), |el| {
-                        el.child(see_all_link(t, "ov-see-diff", OverviewPage::Diff, cx))
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .font_family("Consolas")
+                                            .text_color(t.text_primary())
+                                            .child(f.path.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(4.))
+                                            .font_family("Consolas")
+                                            .child(
+                                                div()
+                                                    .text_color(t.diff_add())
+                                                    .child(format!("+{}", f.insertions)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(t.diff_del())
+                                                    .child(format!("-{}", f.deletions)),
+                                            ),
+                                    )
+                            }),
+                    )
+                    .when(git_files.len() > 4, |el| {
+                        el.child(see_all_link(t, "ov-see-diff", Section::Diff, diff_open, cx))
                     }),
             )
             .child(div().h(px(1.)).w_full().bg(t.border()))
@@ -389,12 +447,12 @@ impl ArvineView {
                             count: worktrees.len(),
                             highlight: false,
                             shortcut: None,
-                            target: OverviewPage::Worktrees,
-                            tab: None,
+                            click: HeaderClick::Toggle(Section::Worktrees),
+                            expanded: wt_open,
                         },
                         cx,
                     ))
-                    .when(worktrees.is_empty(), |el| {
+                    .when(!wt_open && worktrees.is_empty(), |el| {
                         el.child(
                             div()
                                 .px(Space::xs())
@@ -403,49 +461,67 @@ impl ArvineView {
                                 .child("No git worktrees"),
                         )
                     })
-                    .children(worktrees.iter().take(3).enumerate().map(|(i, wt)| {
-                        let label = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
-                        let wt_click = wt.clone();
-                        div()
-                            .id(("ov-wt-item", i))
-                            .px(Space::xs())
-                            .py(px(3.))
-                            .rounded(Radius::sm())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(Space::xs())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_or_switch_worktree(wt_click.clone(), window, cx);
-                                }),
-                            )
-                            .child(
+                    .children(
+                        worktrees
+                            .iter()
+                            .take(if wt_open { 0 } else { 3 })
+                            .enumerate()
+                            .map(|(i, wt)| {
+                                let label =
+                                    wt.branch.clone().unwrap_or_else(|| "detached".to_string());
+                                let wt_click = wt.clone();
                                 div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .font_family("Consolas")
-                                    .text_color(t.text_primary())
-                                    .child(label),
-                            )
-                            .when(wt.is_main, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(t.text_muted())
-                                        .child("main"),
-                                )
-                            })
-                    }))
-                    .when(!worktrees.is_empty(), |el| {
-                        el.child(see_all_link(t, "ov-see-wt", OverviewPage::Worktrees, cx))
-                    }),
+                                    .id(("ov-wt-item", i))
+                                    .px(Space::xs())
+                                    .py(px(3.))
+                                    .rounded(Radius::sm())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(Space::xs())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_card_active()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_or_switch_worktree(
+                                                wt_click.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .font_family("Consolas")
+                                            .text_color(t.text_primary())
+                                            .child(label),
+                                    )
+                                    .when(wt.is_main, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(t.text_muted())
+                                                .child("main"),
+                                        )
+                                    })
+                            }),
+                    )
+                    .when(wt_open, |el| {
+                        el.child(self.render_worktrees_drawer(active_ws, cx))
+                    })
+                    .child(see_all_link(
+                        t,
+                        "ov-see-wt",
+                        Section::Worktrees,
+                        wt_open,
+                        cx,
+                    )),
             )
             .child(div().h(px(1.)).w_full().bg(t.border()))
             .child(
@@ -462,8 +538,8 @@ impl ArvineView {
                             count: prs.len(),
                             highlight: false,
                             shortcut: None,
-                            target: OverviewPage::Diff,
-                            tab: Some(DiffTab::PullRequests),
+                            click: HeaderClick::Diff(DiffTab::PullRequests),
+                            expanded: false,
                         },
                         cx,
                     ))
@@ -476,64 +552,49 @@ impl ArvineView {
                                 .child("No open pull requests"),
                         )
                     })
-                    .children(prs.iter().take(3).enumerate().map(|(i, pr)| {
-                        let url = pr.url.clone();
-                        div()
-                            .id(("ov-pr-item", i))
-                            .px(Space::xs())
-                            .py(px(3.))
-                            .rounded(Radius::sm())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(Space::xs())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |_, _, _, cx| {
-                                    if let Some(valid) = crate::opener::validate_http_url(&url) {
-                                        cx.open_url(valid);
-                                    }
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(t.text_primary())
-                                    .child(format!("#{} {}", pr.number, pr.title)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(t.text_muted())
-                                    .child("↗"),
-                            )
-                    }))
-                    .when(!prs.is_empty(), |el| {
-                        el.child(
+                    .children(prs.iter().take(rows_shown(3, prs_open)).enumerate().map(
+                        |(i, pr)| {
+                            let url = pr.url.clone();
                             div()
-                                .id("ov-see-prs")
+                                .id(("ov-pr-item", i))
                                 .px(Space::xs())
-                                .py(px(2.))
-                                .text_xs()
-                                .text_color(t.text_muted())
+                                .py(px(3.))
+                                .rounded(Radius::sm())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(Space::xs())
                                 .cursor_pointer()
-                                .hover(|s| s.text_color(t.text_primary()))
+                                .hover(|s| s.bg(t.bg_card_active()))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.diff_tab = DiffTab::PullRequests;
-                                        this.overview_page = OverviewPage::Diff;
-                                        cx.notify();
+                                    cx.listener(move |_, _, _, cx| {
+                                        if let Some(valid) = crate::opener::validate_http_url(&url)
+                                        {
+                                            cx.open_url(valid);
+                                        }
                                     }),
                                 )
-                                .child("See all"),
-                        )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(t.text_primary())
+                                        .child(format!("#{} {}", pr.number, pr.title)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(t.text_muted())
+                                        .child("↗"),
+                                )
+                        },
+                    ))
+                    .when(prs.len() > 3, |el| {
+                        el.child(see_all_link(t, "ov-see-prs", Section::Prs, prs_open, cx))
                     }),
             )
             .child(div().h(px(1.)).w_full().bg(t.border()))
@@ -551,12 +612,12 @@ impl ArvineView {
                             count: barn_total,
                             highlight: false,
                             shortcut: long_label(AppShortcut::ToggleBarn),
-                            target: OverviewPage::Barn,
-                            tab: None,
+                            click: HeaderClick::Toggle(Section::Barn),
+                            expanded: barn_open,
                         },
                         cx,
                     ))
-                    .when(barn_total == 0, |el| {
+                    .when(!barn_open && barn_total == 0, |el| {
                         el.child(
                             div()
                                 .px(Space::xs())
@@ -565,51 +626,59 @@ impl ArvineView {
                                 .child("No hook feed"),
                         )
                     })
-                    .children(feed_rows.iter().rev().take(3).enumerate().map(|(i, r)| {
-                        div()
-                            .id(("ov-feed-item", i))
-                            .px(Space::xs())
-                            .py(px(3.))
-                            .rounded(Radius::sm())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(Space::xs())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.overview_page = OverviewPage::Barn;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
+                    .children(
+                        feed_rows
+                            .iter()
+                            .rev()
+                            .take(if barn_open { 0 } else { 3 })
+                            .enumerate()
+                            .map(|(i, r)| {
                                 div()
-                                    .flex_shrink_0()
-                                    .text_color(r.outcome.color(t))
-                                    .child(r.outcome.glyph()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family("Consolas")
-                                    .text_color(warm_orange(0xff))
-                                    .child(r.tool.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(t.text_muted())
-                                    .child(r.summary.clone()),
-                            )
-                    }))
-                    .when(barn_total > 0, |el| {
-                        el.child(see_all_link(t, "ov-see-barn", OverviewPage::Barn, cx))
-                    }),
+                                    .id(("ov-feed-item", i))
+                                    .px(Space::xs())
+                                    .py(px(3.))
+                                    .rounded(Radius::sm())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(Space::xs())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_card_active()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_section(Section::Barn);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(r.outcome.color(t))
+                                            .child(r.outcome.glyph()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family("Consolas")
+                                            .text_color(warm_orange(0xff))
+                                            .child(r.tool.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_color(t.text_muted())
+                                            .child(r.summary.clone()),
+                                    )
+                            }),
+                    )
+                    .when(barn_open, |el| {
+                        el.child(self.render_barn_drawer(active_ws, cx))
+                    })
+                    .child(see_all_link(t, "ov-see-barn", Section::Barn, barn_open, cx)),
             )
             .child(div().h(px(1.)).w_full().bg(t.border()))
             .child(
@@ -729,20 +798,16 @@ impl ArvineView {
         let body = match page {
             OverviewPage::Home => self.render_overview_home(active_ws, cx),
             OverviewPage::Diff => self.render_diff_drawer(active_ws, cx),
-            OverviewPage::Worktrees => self.render_worktrees_drawer(active_ws, cx),
-            OverviewPage::Barn => self.render_barn_drawer(active_ws, cx),
-            OverviewPage::Sessions | OverviewPage::Context | OverviewPage::Review => {
-                self.render_wiring_page(page, cx)
-            }
+            OverviewPage::Review => self.render_review_page(cx),
         };
 
         div()
             .id("floating-overview")
             .occlude()
             .absolute()
-            .top(px(MENUBAR_PX + 10.0))
+            .top(px(PANEL_TOP_PX))
             .right(px(12.0))
-            .bottom(px(STATUS_BAR_PX + 10.0))
+            .bottom(px(PANEL_BOTTOM_PX))
             .w(px(width))
             .rounded(Radius::lg())
             .bg(t.bg_floating())
@@ -876,12 +941,25 @@ mod tests {
     }
 
     #[test]
-    fn overview_panel_width_expands_for_diff_view() {
-        assert!(
-            overview_panel_width(OverviewPage::Diff) > overview_panel_width(OverviewPage::Barn)
+    fn overview_panel_width_expands_for_diff_and_review() {
+        let w = overview_panel_width;
+        assert!(w(OverviewPage::Review) > w(OverviewPage::Diff));
+        assert!(w(OverviewPage::Diff) > w(OverviewPage::Home));
+    }
+
+    #[test]
+    fn panel_clears_pane_headers_with_the_same_gap_as_the_status_bar() {
+        let header_bottom = MENUBAR_PX + 1.0 + HEADER_PX;
+        assert_eq!(
+            PANEL_TOP_PX - header_bottom,
+            PANEL_BOTTOM_PX - STATUS_BAR_PX
         );
-        assert!(
-            overview_panel_width(OverviewPage::Barn) > overview_panel_width(OverviewPage::Home)
-        );
+        assert!(PANEL_TOP_PX > header_bottom);
+    }
+
+    #[test]
+    fn expanded_sections_list_every_row() {
+        assert_eq!((0..9).take(rows_shown(3, false)).count(), 3);
+        assert_eq!((0..9).take(rows_shown(3, true)).count(), 9);
     }
 }

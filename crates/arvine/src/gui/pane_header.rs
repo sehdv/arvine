@@ -7,6 +7,8 @@ use super::ArvineView;
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space};
 
+pub(super) const HEADER_PX: f32 = 30.0;
+
 pub(super) struct HeaderInfo {
     pub title: String,
     pub agent_label: String,
@@ -32,7 +34,7 @@ impl ArvineView {
             is_zoomed,
         } = info;
         div()
-            .h(px(30.))
+            .h(px(HEADER_PX))
             .px(Space::sm())
             .bg(t.bg_header())
             .border_b_1()
