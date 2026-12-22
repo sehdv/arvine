@@ -10,8 +10,6 @@ Account switching, credential handling and API failover are not part of this app
 
 ## Status
 
-arvine was previously named zmux. The binary, the `ARVINE_*` variables and the state folder now use the new name.
-
 Early and in active development. CI builds and tests on Windows and Ubuntu; macOS is expected to work but is not covered by CI. The app has been exercised by hand on Windows only.
 
 ## What it does

@@ -8,6 +8,7 @@ use std::process::Command;
 use arvine::{opener, theme};
 use arvine_mux::git::inspect_git;
 
+#[path = "."]
 mod gui {
     pub mod tooltips {
         use gpui::{AnyView, App, AppContext, Empty, Window};
@@ -23,7 +24,7 @@ mod gui {
         pub diff_tab: diff_view::DiffTab,
     }
 
-    #[path = "../../src/gui/diff_view.rs"]
+    #[path = "../src/gui/diff_view.rs"]
     pub mod diff_view;
 }
 
