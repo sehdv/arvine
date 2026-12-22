@@ -52,7 +52,7 @@ fn names(parts: &[&[&str]]) -> BTreeSet<String> {
 #[tokio::test]
 async fn tier_tool_lists_are_exact() {
     let base = names(&[&TOOLS]);
-    assert_eq!(base.len(), 8);
+    assert_eq!(base, names(&[&["pane_tail"]]));
     assert_eq!(listed(Tier::default()).await, base);
     assert_eq!(listed(Tier::Base).await, base);
     assert_eq!(

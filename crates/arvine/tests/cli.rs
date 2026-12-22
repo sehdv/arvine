@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 
 use arvine::cli::{parse_args, run_ipc_command, Command};
 use arvine_mux::ipc::{IpcClient, IpcCommand, IpcServer};
-use arvine_mux::mailbox::MailRecipient;
 use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 use tempfile::tempdir;
 
@@ -171,88 +170,11 @@ async fn diff_does_not_require_ipc_server() {
     assert!(out.contains("0 files"));
 
     let skill_out = run_ipc_command(home.path(), &Command::Skill).await.unwrap();
-    assert!(skill_out.contains("arvine barn ls"));
-    assert!(skill_out.contains("arvine mail send"));
-}
-
-#[test]
-fn cli_parses_mail_send_inbox_and_ack_commands() {
-    assert_eq!(
-        parse_args(&args(&[
-            "mail",
-            "send",
-            "--workspace",
-            "1",
-            "--from",
-            "1",
-            "--to",
-            "2",
-            "--subject",
-            "review",
-            "please",
-            "check",
-            "diff"
-        ])),
-        Ok(Command::MailSend {
-            workspace_id: Some(1),
-            from_pane: Some(1),
-            to: MailRecipient::Pane(2),
-            subject: Some("review".into()),
-            body: "please check diff".into(),
-        })
-    );
-    assert_eq!(
-        parse_args(&args(&["mail", "send", "--to", "all", "tests", "green"])),
-        Ok(Command::MailSend {
-            workspace_id: None,
-            from_pane: None,
-            to: MailRecipient::All,
-            subject: None,
-            body: "tests green".into(),
-        })
-    );
-    assert_eq!(
-        parse_args(&args(&[
-            "mail",
-            "inbox",
-            "--workspace",
-            "1",
-            "--pane",
-            "2",
-            "--unread",
-            "--json"
-        ])),
-        Ok(Command::MailInbox {
-            workspace_id: Some(1),
-            pane_id: Some(2),
-            unread_only: true,
-            json: true,
-        })
-    );
-    assert_eq!(
-        parse_args(&args(&[
-            "mail",
-            "ack",
-            "--workspace",
-            "1",
-            "--pane",
-            "2",
-            "7"
-        ])),
-        Ok(Command::MailAck {
-            workspace_id: Some(1),
-            pane_id: Some(2),
-            message_id: 7,
-        })
-    );
-    // Missing --to or empty body must fail cleanly.
-    assert!(parse_args(&args(&["mail", "send", "hello"])).is_err());
-    assert!(parse_args(&args(&["mail", "send", "--to", "2"])).is_err());
-    assert!(parse_args(&args(&["mail", "ack"])).is_err());
+    assert!(skill_out.contains("arvine split"));
 }
 
 #[tokio::test]
-async fn cli_mail_commands_roundtrip_over_live_ipc() {
+async fn cli_new_split_feed_and_ls_roundtrip_over_live_ipc() {
     let dir = tempdir().unwrap();
     let mgr = Arc::new(Mutex::new(WorkspaceManager::new()));
     let server = IpcServer::start(dir.path(), mgr.clone()).await.unwrap();
@@ -276,61 +198,6 @@ async fn cli_mail_commands_roundtrip_over_live_ipc() {
     .await
     .unwrap();
 
-    let sent = run_ipc_command(
-        dir.path(),
-        &Command::MailSend {
-            workspace_id: Some(1),
-            from_pane: Some(1),
-            to: MailRecipient::Pane(2),
-            subject: Some("handoff".into()),
-            body: "ready for tests".into(),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(sent.contains("#1"));
-
-    let inbox_json = run_ipc_command(
-        dir.path(),
-        &Command::MailInbox {
-            workspace_id: Some(1),
-            pane_id: Some(2),
-            unread_only: true,
-            json: true,
-        },
-    )
-    .await
-    .unwrap();
-    let msgs: serde_json::Value = serde_json::from_str(&inbox_json).unwrap();
-    assert_eq!(msgs.as_array().unwrap().len(), 1);
-    assert_eq!(msgs[0]["body"], "ready for tests");
-
-    run_ipc_command(
-        dir.path(),
-        &Command::MailAck {
-            workspace_id: Some(1),
-            pane_id: Some(2),
-            message_id: 1,
-        },
-    )
-    .await
-    .unwrap();
-
-    let after_ack = run_ipc_command(
-        dir.path(),
-        &Command::MailInbox {
-            workspace_id: Some(1),
-            pane_id: Some(2),
-            unread_only: true,
-            json: true,
-        },
-    )
-    .await
-    .unwrap();
-    let msgs_after: serde_json::Value = serde_json::from_str(&after_ack).unwrap();
-    assert!(msgs_after.as_array().unwrap().is_empty());
-
-    // Barn CLI roundtrip over live IPC
     IpcClient::from_home(dir.path())
         .unwrap()
         .send(&IpcCommand::FeedPost {
@@ -340,75 +207,21 @@ async fn cli_mail_commands_roundtrip_over_live_ipc() {
         })
         .await
         .unwrap();
-
-    let barn_json = run_ipc_command(
-        dir.path(),
-        &Command::BarnLs {
-            workspace_id: Some(1),
-            json: true,
-        },
-    )
-    .await
-    .unwrap();
-    let entries: serde_json::Value = serde_json::from_str(&barn_json).unwrap();
-    assert_eq!(entries.as_array().unwrap().len(), 1);
-    assert_eq!(entries[0]["key"], "feed/1/0000000001");
-    assert!(entries[0].get("pinned").is_none());
-
-    run_ipc_command(
-        dir.path(),
-        &Command::BarnRm {
-            workspace_id: Some(1),
-            key: "feed/1/0000000001".into(),
-        },
-    )
-    .await
-    .unwrap();
-
-    let cleared = run_ipc_command(
-        dir.path(),
-        &Command::BarnClear {
-            workspace_id: Some(1),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(cleared.contains("cleared 0"));
+    let ls = run_ipc_command(dir.path(), &Command::Ls { json: true })
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&ls).unwrap();
+    assert_eq!(v[0]["panes"].as_object().map(|p| p.len()), Some(2));
+    assert_eq!(v[0]["barn"]["feed/1/0000000001"]["author_pane"], 1);
 
     server.shutdown();
 }
 
 #[test]
-fn cli_parses_barn_ls_rm_and_clear_commands() {
-    assert_eq!(
-        parse_args(&args(&["barn", "ls", "--workspace", "1", "--json"])),
-        Ok(Command::BarnLs {
-            workspace_id: Some(1),
-            json: true,
-        })
-    );
-    assert_eq!(
-        parse_args(&args(&["barn", "rm", "--workspace", "1", "plan"])),
-        Ok(Command::BarnRm {
-            workspace_id: Some(1),
-            key: "plan".into(),
-        })
-    );
-    assert_eq!(
-        parse_args(&args(&["barn", "clear", "--workspace", "1"])),
-        Ok(Command::BarnClear {
-            workspace_id: Some(1),
-        })
-    );
-    assert!(parse_args(&args(&["barn", "rm"])).is_err());
-}
-
-#[test]
-fn skill_text_says_state_is_in_memory_and_mentions_no_proxy() {
+fn skill_text_mentions_no_db_or_proxy_and_lists_current_commands() {
     use arvine::cli::AGENT_SKILL_MARKDOWN as s;
-    assert!(s.contains("in-memory"));
     assert!(!s.contains("arvine.db") && !s.to_lowercase().contains("proxy"));
-    for cmd in ["arvine barn ls", "arvine mail send", "arvine mail inbox"] {
+    for cmd in ["arvine ls", "arvine split", "arvine diff"] {
         assert!(s.contains(cmd), "{cmd}");
     }
 }
@@ -460,34 +273,6 @@ fn cli_parses_bare_ls_split_and_new_defaults() {
         })
     );
     assert!(parse_args(&args(&["new", "--bogus"])).is_err());
-}
-
-#[test]
-fn cli_parses_mail_ack_and_pane_alias_for_from() {
-    assert_eq!(
-        parse_args(&args(&[
-            "mail",
-            "ack",
-            "--workspace",
-            "1",
-            "--pane",
-            "2",
-            "9"
-        ])),
-        Ok(Command::MailAck {
-            workspace_id: Some(1),
-            pane_id: Some(2),
-            message_id: 9,
-        })
-    );
-    let via_pane = parse_args(&args(&["mail", "send", "--pane", "3", "--to", "4", "hi"]));
-    let via_from = parse_args(&args(&["mail", "send", "--from", "3", "--to", "4", "hi"]));
-    assert!(via_pane.is_ok());
-    assert_eq!(via_pane, via_from);
-    assert!(parse_args(&args(&[
-        "mail", "send", "--from", "3", "--pane", "3", "--to", "4", "hi"
-    ]))
-    .is_err());
 }
 
 #[test]

@@ -41,16 +41,7 @@ async fn hung_ipc_peer_yields_bounded_tool_errors_for_every_tool() {
     let mut stdin = child.stdin.take().unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
 
-    let calls = [
-        ("mail_send", json!({"to": "all", "body": "b"})),
-        ("mail_inbox", json!({})),
-        ("mail_ack", json!({"message_id": 1})),
-        ("board_set", json!({"topic": "k", "text": "t"})),
-        ("board_reply", json!({"topic": "k", "text": "t"})),
-        ("board_list", json!({})),
-        ("board_digest", json!({})),
-        ("pane_tail", json!({"pane": 1})),
-    ];
+    let calls = [("pane_tail", json!({"pane": 1}))];
     for (i, (name, args)) in calls.iter().enumerate() {
         let req = json!({"jsonrpc":"2.0","id":i,"method":"tools/call",
             "params":{"name":name,"arguments":args}});

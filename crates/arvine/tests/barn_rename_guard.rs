@@ -3,10 +3,9 @@
 use std::path::{Path, PathBuf};
 
 /// Path suffixes exempt from the scan (add entries here when a retired name is legitimately reused).
-const ALLOWED: [&str; 3] = [
+const ALLOWED: [&str; 2] = [
     "mux/tests/barn_hook_only.rs",
     "arvine/tests/barn_hook_only_cli.rs",
-    "arvine/tests/board_cli.rs",
 ];
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -231,7 +231,6 @@ fn revamped_drawers_and_settings_menus_wire_all_controls() {
     for token in [
         "app-menu-dropdown",
         "MenuItem::Overview",
-        "MenuItem::Whiteboard",
         "MenuItem::ViewSettings",
         "tb-overview",
         "Toggle Zen",
@@ -248,10 +247,8 @@ fn revamped_drawers_and_settings_menus_wire_all_controls() {
         "overview-back",
         "overview-close",
         "ov-open-diff",
-        "ov-open-wb",
         "ov-open-barn",
         "render_diff_drawer",
-        "render_whiteboard_drawer",
         "render_barn_drawer",
         ".occlude()",
     ] {

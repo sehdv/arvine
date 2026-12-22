@@ -159,7 +159,7 @@ async fn agy_pre_then_post_collapse_into_one_ok_row() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn good_input_is_visible_via_barn_ls_from_another_pane() {
+async fn good_input_is_posted_to_the_barn() {
     let f = fixture().await;
     let (out, _) = run_arvine(
         f.home.path(),
@@ -170,9 +170,8 @@ async fn good_input_is_visible_via_barn_ls_from_another_pane() {
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "hook must not write stdout");
     assert!(out.stderr.is_empty());
-    let (ls, _) = run_arvine(f.home.path(), &ids(f.ws, f.pane + 7), &["barn", "ls"], b"");
-    let text = String::from_utf8_lossy(&ls.stdout).to_string();
-    assert!(text.contains("feed/") && text.contains("ls -la"), "{text}");
+    let text = barn(&f).join("\n");
+    assert!(text.contains("ls -la"), "{text}");
     assert!(text.contains("\"outcome\":\"ok\""), "{text}");
 }
 
@@ -286,17 +285,8 @@ async fn secrets_never_reach_the_barn_or_stderr() {
         good.as_bytes(),
     );
     assert_eq!(out.status.code(), Some(0));
-    let (ls, _) = run_arvine(
-        f.home.path(),
-        &ids(f.ws, f.pane),
-        &["barn", "ls", "--json"],
-        b"",
-    );
-    let text = String::from_utf8_lossy(&ls.stdout).to_string();
-    assert!(
-        text.contains("feed/") && text.contains("[redacted]"),
-        "{text}"
-    );
+    let text = barn(&f).join("\n");
+    assert!(text.contains("[redacted]"), "{text}");
     assert!(!text.contains(&secret));
     let bad = format!("password={secret} not json");
     let (out, _) = run_arvine(f.home.path(), &ids(f.ws, f.pane), &["hook"], bad.as_bytes());

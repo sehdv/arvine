@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use arvine_mux::mailbox::{MailRecipient, MAX_BODY_BYTES, MAX_MESSAGES_PER_WORKSPACE};
 use arvine_mux::osc::{OscEvent, OscParser};
 use arvine_mux::workspace::{PaneId, SplitAxis, SplitNode, WorkspaceId, WorkspaceManager};
 
@@ -168,24 +167,6 @@ fn check_workspace_invariants(
             "closed workspace {} still retrievable",
             closed_ws
         );
-        assert_named!(
-            mgr.unread_mail_count(closed_ws, 1) == 0,
-            "closed-workspace-unread-zero",
-            seed,
-            step,
-            trace,
-            "closed workspace {} reported nonzero unread mail",
-            closed_ws
-        );
-        assert_named!(
-            mgr.inbox(closed_ws, 1, false).is_err(),
-            "closed-workspace-inbox-err",
-            seed,
-            step,
-            trace,
-            "closed workspace {} inbox unexpectedly succeeded",
-            closed_ws
-        );
     }
 
     let mut any_notification = false;
@@ -251,151 +232,9 @@ fn check_workspace_invariants(
             );
         }
 
-        assert_named!(
-            ws.mailbox.len() <= MAX_MESSAGES_PER_WORKSPACE,
-            "mailbox-ring-buffer-cap",
-            seed,
-            step,
-            trace,
-            "workspace {} mailbox len {} exceeds cap {}",
-            ws.id,
-            ws.mailbox.len(),
-            MAX_MESSAGES_PER_WORKSPACE
-        );
-
-        let mut prev_msg_id = 0;
-        for msg in &ws.mailbox {
-            assert_named!(
-                msg.workspace_id == ws.id,
-                "mailbox-workspace-isolation",
-                seed,
-                step,
-                trace,
-                "message {} has workspace_id {} inside workspace {}",
-                msg.id,
-                msg.workspace_id,
-                ws.id
-            );
-            assert_named!(
-                msg.id > prev_msg_id,
-                "mailbox-monotonic-ids",
-                seed,
-                step,
-                trace,
-                "message ids not strictly increasing: {} after {}",
-                msg.id,
-                prev_msg_id
-            );
-            prev_msg_id = msg.id;
-            assert_named!(
-                msg.body.len() <= MAX_BODY_BYTES,
-                "mailbox-body-byte-cap",
-                seed,
-                step,
-                trace,
-                "message {} body len {} exceeds {}",
-                msg.id,
-                msg.body.len(),
-                MAX_BODY_BYTES
-            );
-            if let Some(subj) = &msg.subject {
-                assert_named!(
-                    subj.len() <= 256,
-                    "mailbox-subject-byte-cap",
-                    seed,
-                    step,
-                    trace,
-                    "message {} subject len {} exceeds 256",
-                    msg.id,
-                    subj.len()
-                );
-            }
-            if let MailRecipient::Pane(target) = msg.to {
-                assert_named!(
-                    ws.panes.contains_key(&target),
-                    "closed-pane-direct-mail-reclaimed",
-                    seed,
-                    step,
-                    trace,
-                    "direct mail {} remains for closed pane {} in workspace {}",
-                    msg.id,
-                    target,
-                    ws.id
-                );
-            }
-            for &reader in &msg.read_by {
-                assert_named!(
-                    ws.panes.contains_key(&reader),
-                    "closed-pane-read-receipts-reclaimed",
-                    seed,
-                    step,
-                    trace,
-                    "read receipt for closed pane {} remains on message {}",
-                    reader,
-                    msg.id
-                );
-            }
-        }
-
-        for (&pane_id, pane) in &ws.panes {
+        for pane in ws.panes.values() {
             if pane.notification.is_some() {
                 any_notification = true;
-            }
-            let unread = mgr
-                .inbox(ws.id, pane_id, true)
-                .expect("live pane inbox(unread_only=true) must succeed");
-            let all_mail = mgr
-                .inbox(ws.id, pane_id, false)
-                .expect("live pane inbox(unread_only=false) must succeed");
-            let count = mgr.unread_mail_count(ws.id, pane_id);
-            assert_named!(
-                count == unread.len(),
-                "unread-count-matches-inbox",
-                seed,
-                step,
-                trace,
-                "ws {} pane {} unread_mail_count={} != inbox.len={}",
-                ws.id,
-                pane_id,
-                count,
-                unread.len()
-            );
-            assert_named!(
-                unread.len() <= all_mail.len(),
-                "unread-subset-of-all-inbox",
-                seed,
-                step,
-                trace,
-                "ws {} pane {} unread {} > all {}",
-                ws.id,
-                pane_id,
-                unread.len(),
-                all_mail.len()
-            );
-            for msg in &all_mail {
-                assert_named!(
-                    msg.workspace_id == ws.id,
-                    "inbox-workspace-isolation",
-                    seed,
-                    step,
-                    trace,
-                    "inbox for ws {} pane {} leaked message from ws {}",
-                    ws.id,
-                    pane_id,
-                    msg.workspace_id
-                );
-                if msg.to == MailRecipient::All {
-                    assert_named!(
-                        msg.from_pane != pane_id,
-                        "broadcast-excludes-sender",
-                        seed,
-                        step,
-                        trace,
-                        "broadcast message {} addressed back to sender pane {}",
-                        msg.id,
-                        pane_id
-                    );
-                }
             }
         }
     }
@@ -428,17 +267,6 @@ fn check_workspace_invariants(
     }
 }
 
-fn gen_mail_body(rng: &mut Rng) -> String {
-    match rng.gen_range(6) {
-        0 => String::new(),
-        1 => "   \t\n ".to_string(),
-        2 => format!("ping-{}", rng.next_u64() % 1000),
-        3 => "日本語テスト🚀🎉".repeat(1 + rng.gen_range(4)),
-        4 => "é".repeat(MAX_BODY_BYTES / 2 + 17), // > MAX_BODY_BYTES multi-byte UTF-8
-        _ => format!("payload-{}", rng.next_u64() % 50),
-    }
-}
-
 fn gen_ratio(rng: &mut Rng) -> f32 {
     match rng.gen_range(10) {
         0 => f32::NAN,
@@ -461,7 +289,6 @@ fn workspace_manager_model_simulation() {
         let mut mgr = WorkspaceManager::new();
         let mut closed_workspaces = BTreeSet::new();
         let mut known_panes: Vec<PaneId> = Vec::new();
-        let mut known_messages: Vec<u64> = Vec::new();
         let mut trace: Vec<String> = Vec::new();
 
         for step in 0..120 {
@@ -473,7 +300,7 @@ fn workspace_manager_model_simulation() {
             };
 
             match op {
-                // CreateWorkspace (keep workspace count modest so splits/mail/closures collide)
+                // CreateWorkspace (keep workspace count modest so splits/closures collide)
                 0 if live_ws.len() < 5 => {
                     let (ws_id, pane_id) = mgr.create_workspace(
                         format!("ws-{step}"),
@@ -619,98 +446,6 @@ fn workspace_manager_model_simulation() {
                     }
                     trace.push(format!("resize_root({ws_id}, {ratio}) -> {res:?}"));
                 }
-                // SendMail
-                7 | 8 => {
-                    let ws_id = *rng.choose(&live_ws).expect("nonempty live_ws");
-                    let panes: Vec<PaneId> = mgr
-                        .workspace(ws_id)
-                        .expect("live ws")
-                        .panes
-                        .keys()
-                        .copied()
-                        .collect();
-                    let from_pane = if rng.gen_range(6) == 0 && !known_panes.is_empty() {
-                        *rng.choose(&known_panes).expect("known_panes")
-                    } else {
-                        *rng.choose(&panes).expect("nonempty panes")
-                    };
-                    let to = match rng.gen_range(3) {
-                        0 => MailRecipient::All,
-                        1 => MailRecipient::Pane(*rng.choose(&panes).expect("nonempty panes")),
-                        _ => {
-                            let candidate = rng
-                                .choose(&known_panes)
-                                .copied()
-                                .unwrap_or(from_pane.wrapping_add(100));
-                            MailRecipient::Pane(candidate)
-                        }
-                    };
-                    let subject = match rng.gen_range(3) {
-                        0 => None,
-                        1 => Some(format!("subj-{step}")),
-                        _ => Some("🚀".repeat(80)), // > 256 UTF-8 bytes
-                    };
-                    let body = gen_mail_body(&mut rng);
-                    let body_empty = body.trim().is_empty();
-                    let res = mgr.send_mail(ws_id, from_pane, to, subject, body);
-                    if body_empty {
-                        assert_named!(
-                            res.is_err(),
-                            "send-mail-rejects-empty-body",
-                            seed,
-                            step,
-                            trace,
-                            "send_mail accepted empty/whitespace body"
-                        );
-                    }
-                    if let Ok(msg) = &res {
-                        known_messages.push(msg.id);
-                    }
-                    trace.push(format!(
-                        "send_mail({ws_id}, {from_pane}, {to:?}) -> {:?}",
-                        res.as_ref().map(|m| m.id)
-                    ));
-                }
-                // AckMail
-                9 => {
-                    let ws_id = *rng.choose(&live_ws).expect("nonempty live_ws");
-                    let panes: Vec<PaneId> = mgr
-                        .workspace(ws_id)
-                        .expect("live ws")
-                        .panes
-                        .keys()
-                        .copied()
-                        .collect();
-                    let pane_id = *rng.choose(&panes).expect("nonempty panes");
-                    let msg_id = if rng.gen_bool() {
-                        mgr.inbox(ws_id, pane_id, true)
-                            .ok()
-                            .and_then(|v| v.first().map(|m| m.id))
-                            .or_else(|| rng.choose(&known_messages).copied())
-                            .unwrap_or(1)
-                    } else {
-                        rng.choose(&known_messages).copied().unwrap_or(1)
-                    };
-                    let before_unread = mgr.unread_mail_count(ws_id, pane_id);
-                    let res = mgr.ack_mail(ws_id, pane_id, msg_id);
-                    let after_unread = mgr.unread_mail_count(ws_id, pane_id);
-                    if res.is_ok() {
-                        assert_named!(
-                            after_unread <= before_unread,
-                            "ack-mail-never-increases-unread",
-                            seed,
-                            step,
-                            trace,
-                            "ack_mail({}, {}, {}) increased unread {} -> {}",
-                            ws_id,
-                            pane_id,
-                            msg_id,
-                            before_unread,
-                            after_unread
-                        );
-                    }
-                    trace.push(format!("ack_mail({ws_id}, {pane_id}, {msg_id}) -> {res:?}"));
-                }
                 // NotifyPane
                 10 => {
                     let ws_id = *rng.choose(&live_ws).expect("nonempty live_ws");
@@ -765,88 +500,6 @@ fn workspace_manager_model_simulation() {
             trace,
             "serde roundtrip diverged"
         );
-    }
-}
-
-#[test]
-fn workspace_mailbox_ring_buffer_eviction_and_reclamation_stress() {
-    for seed in seeds_for(40, 0xB200_0001) {
-        let mut rng = Rng::new(seed);
-        let mut mgr = WorkspaceManager::new();
-        let (ws1, p1) = mgr.create_workspace("alpha", PathBuf::from("/alpha"));
-        let p2 = mgr
-            .split_pane(ws1, p1, SplitAxis::Horizontal)
-            .expect("split p1");
-        let p3 = mgr
-            .split_pane(ws1, p2, SplitAxis::Vertical)
-            .expect("split p2");
-        let (ws2, q1) = mgr.create_workspace("beta", PathBuf::from("/beta"));
-        let panes_ws1 = [p1, p2, p3];
-        let mut trace = Vec::new();
-
-        // Push > 256 messages into ws1 to guarantee ring-buffer eviction.
-        for step in 0..320 {
-            let from = panes_ws1[rng.gen_range(panes_ws1.len())];
-            let to = match rng.gen_range(3) {
-                0 => MailRecipient::All,
-                1 => MailRecipient::Pane(panes_ws1[rng.gen_range(panes_ws1.len())]),
-                _ => MailRecipient::Pane(p2),
-            };
-            mgr.send_mail(
-                ws1,
-                from,
-                to,
-                Some(format!("m-{step}")),
-                format!("body-{step}"),
-            )
-            .expect("send_mail");
-
-            // Cross-workspace mail must always be rejected.
-            let cross = mgr.send_mail(
-                ws1,
-                p1,
-                MailRecipient::Pane(q1),
-                None,
-                "should-not-cross".into(),
-            );
-            assert_named!(
-                cross.is_err(),
-                "cross-workspace-mail-rejected",
-                seed,
-                step,
-                trace,
-                "cross-workspace mail to ws2 pane {} unexpectedly succeeded",
-                q1
-            );
-
-            assert_named!(
-                mgr.workspace(ws1).expect("ws1").mailbox.len() <= MAX_MESSAGES_PER_WORKSPACE,
-                "mailbox-eviction-cap",
-                seed,
-                step,
-                trace,
-                "mailbox exceeded cap"
-            );
-            assert_named!(
-                mgr.workspace(ws2).expect("ws2").mailbox.is_empty(),
-                "other-workspace-mailbox-untouched",
-                seed,
-                step,
-                trace,
-                "ws2 mailbox was polluted by ws1 traffic"
-            );
-        }
-
-        trace.push("burst-320-done".to_string());
-        // Closing p2 must reclaim every direct message to p2 and all of p2's read receipts.
-        mgr.close_pane(ws1, p2).expect("close p2");
-        let closed_ws = BTreeSet::new();
-        check_workspace_invariants(&mgr, &closed_ws, seed, 321, &trace);
-
-        // Closing ws1 must reclaim ws1 completely without affecting ws2.
-        mgr.close_workspace(ws1).expect("close ws1");
-        let closed_ws = BTreeSet::from([ws1]);
-        check_workspace_invariants(&mgr, &closed_ws, seed, 322, &trace);
     }
 }
 

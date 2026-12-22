@@ -2,9 +2,9 @@
 
 # arvine
 
-Terminal multiplexer for running Claude, Codex and agy side by side, with a hook-fed workspace barn, mailbox and live tool-use feed.
+Terminal multiplexer for running Claude, Codex and agy side by side, with a hook-fed workspace barn and live tool-use feed.
 
-Each workspace holds split panes that run any CLI (Claude Code, Codex, agy or a plain shell), and the panes talk to each other through a shared mailbox; the barn logs their tool use. It is written in Rust on [GPUI](https://crates.io/crates/gpui), with no embedded browser.
+Each workspace holds split panes that run any CLI (Claude Code, Codex, agy or a plain shell), and the barn logs their tool use. It is written in Rust on [GPUI](https://crates.io/crates/gpui), with no embedded browser.
 
 Account switching, credential handling and API failover are not part of this app; they live in the separate tool `zen` (a Windows command-line tool that pools Claude Code logins and shows usage with `zen status`; see its README for setup).
 
@@ -16,9 +16,9 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 
 - **Workspaces and panes**: vertical workspaces in a sidebar, each with split panes. Split right adds a full-height column; split down stacks panes inside a column, at most 3 per column. Drag the dividers to resize (double-click a divider to reset it), zoom one pane to the full canvas, or hide everything else in zen mode.
 - **Git-aware**: one-click isolated git worktree workspaces, live branch and `+insertions / -deletions` counters in the sidebar, and a Git Diff drawer for staged and unstaged changes. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the workspace and its git status in step with where the shell actually is.
-- **Agents that talk to each other**: an in-memory mailbox (`arvine mail`) and a per-workspace barn, the hook-fed log of tool use (inspect with `arvine barn ls`, prune with `barn rm` and `barn clear`). Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for using both.
+- **Agent activity**: a per-workspace barn, the hook-fed log of tool use, shown in the barn drawer. Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for the CLI.
 - **Tool-use feed**: an opt-in hook posts every tool call an agent makes to the barn, with credentials redacted (see below).
-- **Scriptable**: a loopback IPC server and the CLI below let any shell or agent create workspaces, split and close panes, rename workspaces, send and read mail, and read and prune the barn.
+- **Scriptable**: a loopback IPC server and the CLI below let any shell or agent create workspaces, split and close panes, rename workspaces and read pane output.
 - **Terminal comfort**: mouse selection with word and line clicks, wheel scrolling of pane history, a right-click menu, clickable links, bracketed paste, and broadcast input to every pane in a workspace.
 - **Look**: black and neutral grey, with an optional frosted-glass window (`Ctrl+Shift+T`, remembered in `$ARVINE_HOME/ui.json`), window controls in the title bar and hover tooltips.
 
@@ -81,7 +81,7 @@ cargo run -p arvine --release          # launch the GUI
 cargo install --path crates/arvine     # or install the `arvine` binary
 ```
 
-State lives under `$ARVINE_HOME` (default `~/.arvine`). Workspaces, mailbox, barn and feed are in memory and are gone when arvine exits and are never written to disk. Settings such as the glass toggle are saved in `ui.json`.
+State lives under `$ARVINE_HOME` (default `~/.arvine`). Workspaces, barn and feed are in memory and are gone when arvine exits and are never written to disk. Settings such as the glass toggle are saved in `ui.json`.
 
 ## CLI Commands
 
@@ -92,7 +92,6 @@ arvine split [--right|--down]                                       # Split the 
 arvine ls [--json]                                                  # List workspaces & panes
 arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V] -- <program> [args]   # Split a pane and run a program in it
 arvine pane send [--workspace <ws>] [--enter] <pane> <text>        # Type text into a pane
-arvine pane wake [--workspace <ws>] 2 on                            # Opt pane 2 in to mail wake (also: off)
 arvine pane tail [--workspace <ws>] [--lines N] [--json] <pane>      # Last lines of a pane's output (redacted)
 arvine focus <ws> <pane>                                            # Focus a workspace and pane
 arvine close <ws> <pane>                                            # Close a pane
@@ -100,39 +99,23 @@ arvine move <ws> <pane> --to <ws>                                   # Move a pan
 arvine detach <ws> <pane> [--name <n>]                              # Move a pane into its own new workspace
 arvine rename <ws> <name>                                           # Rename a workspace (trimmed, at most 48 characters)
 arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body>
-arvine mail send [--workspace <ws>] [--from <pane>] --to <pane> [--subject <t>] <body>   # --pane works like --from; --to also takes all
-arvine mail inbox [--workspace <ws>] [--pane <pane>] [--unread] [--json]
-arvine mail ack [--workspace <ws>] [--pane <pane>] ID
-arvine barn ls [--workspace <ws>] [--json]
-arvine barn rm [--workspace <ws>] <key>
-arvine barn clear [--workspace <ws>]
-arvine board set [--workspace <ws>] [--pane <pane>] [--pin] <key> <text> # Whiteboard: shared notes and discussion that agents write and read; not the tool-use log
-arvine board reply [--workspace <ws>] [--pane <pane>] <key> <text>   # Reply on a whiteboard note
-arvine board show [--workspace <ws>] [--json] <key>                  # Show a note and its replies
-arvine board ls [--workspace <ws>] [--json]                          # List notes
-arvine board rm [--workspace <ws>] <key>                             # Remove a note
-arvine board clear [--workspace <ws>]                                # Remove all notes
-arvine board digest [--workspace <ws>]                               # Print the whiteboard digest
 arvine hook --gate --check <command> [--wait N] [--json]          # Let a command allow or deny a tool call: it gets the hook JSON on stdin, exit 0 allows, any other exit denies with its output as the reason; a timeout or error allows
-arvine hook --mail                                                   # Agent hook: hand this pane's unread mail to the agent (prompt-submit, session-start and stop hooks)
-arvine hook --digest                                                 # Agent session-start hook: inject the whiteboard digest
-arvine mcp [--tools base|read|layout] [--max-panes N] [--max-depth N] # Run a stdio MCP server exposing mail, whiteboard and pane tools; --tools picks the tool tier; --allow lists a program an agent may launch (repeatable); --max-panes (default 8) and --max-depth (default 3) bound the panes an agent may spawn
+arvine mcp [--tools base|read|layout] [--max-panes N] [--max-depth N] # Run a stdio MCP server exposing pane tools; --tools picks the tool tier; --allow lists a program an agent may launch (repeatable); --max-panes (default 8) and --max-depth (default 3) bound the panes an agent may spawn
 arvine mcp --tools launch --allow <cmd> # Launch tier (also --tools all): --allow is repeatable and lists each program an agent may start; the GUI asks you before the first launch of each
 arvine diff [path]                                                  # Inspect git diff without requiring GUI
 arvine hook [--json]                                                # Agent hook: post a tool use from stdin to the barn (always exits 0; --json prints {})
-arvine skill                                                        # Print agent-ready SKILL.md for mail & barn tools
+arvine skill                                                        # Print agent-ready SKILL.md for the arvine CLI
 arvine shell-init zsh                                               # Print a prompt snippet that reports the directory (also: bash, fish, powershell)
 ```
 
-Two stores, both in memory only: the barn is the hook-fed log of tool use; the whiteboard (`arvine board`) holds notes and discussion that agents write on purpose, and its digest is injected at session start by the Claude Code and Codex templates.
 
 ### MCP server
 
-`arvine mcp` runs a stdio MCP server with eight tools: `mail_send`, `mail_inbox`, `mail_ack`, `board_set`, `board_reply`, `board_list`, `board_digest` and `pane_tail`. The sender and the inbox owner come from `ARVINE_WORKSPACE` and `ARVINE_PANE`. It opens no network port. At the default `base` tier it has no tool that types into or launches a pane; the `layout` tier adds `pane_split` and `pane_close`, which act only on the caller's own workspace and (for close) only on panes the caller spawned. The `launch` and `all` tiers add `pane_run` and `pane_send`, described below.
+`arvine mcp` runs a stdio MCP server with one tool at the default tier: `pane_tail`. The calling workspace comes from `ARVINE_WORKSPACE` and `ARVINE_PANE`. It opens no network port. At the default `base` tier it has no tool that types into or launches a pane; the `layout` tier adds `pane_split` and `pane_close`, which act only on the caller's own workspace and (for close) only on panes the caller spawned. The `launch` and `all` tiers add `pane_run` and `pane_send`, described below.
 
 Tiers (`--tools`, fixed by the registration):
 
-- `base` (default): the 8 tools above.
+- `base` (default): `pane_tail`.
 - `read`: base plus `ws_list`, `pane_list`.
 - `layout`: read plus `ws_new` (with optional worktree), `pane_split`, `pane_close` (only panes the caller itself spawned), `pane_focus`, `ws_rename`.
 - `launch`: layout plus `pane_run` and `pane_send`.
@@ -201,9 +184,7 @@ The same hook works for other agents through template files in `plugins/arvine-f
 
 - Codex: copy `codex/hooks.json` to `$CODEX_HOME/hooks.json` (or `~/.codex/hooks.json`), merging it if one exists, then trust the hooks with `/hooks` inside Codex. The Codex PostToolUse payload is documented but has not been captured from a real session yet; only PreToolUse is verified.
 
-The arvine-feed plugin templates for Claude Code and Codex also register `arvine hook --mail` on UserPromptSubmit and Stop, so unread pane mail reaches the agent on its next prompt or when it tries to stop. agy is not wired, because its hook format is not verified.
 
-Mail wake is opt-in per pane (`arvine pane wake <pane> on`): once per unread batch it types a fixed one-line nudge plus Enter into that pane when the pane is idle. The nudge carries no mail content.
 - agy: put `agy/hooks.json` at `.agents/hooks.json`. It runs `arvine hook --json`, which prints `{}` on stdout because agy requires a JSON object from hook commands.
 
 `arvine setup` will automate these steps later.
@@ -225,7 +206,7 @@ A pane started without `--keep-open` is replaced by a plain shell when its progr
 - **`arvine setup`**: automatic install of the Codex and agy hooks.
 - **Releases**: prebuilt binaries and package-manager installs.
 
-Non-goals: an embedded browser, multiplayer or remote collaboration, and saving workspaces, mail or the barn to disk.
+Non-goals: an embedded browser, multiplayer or remote collaboration, and saving workspaces or the barn to disk.
 
 ## Documentation
 

@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use arvine::metrics::{format_mib, process_rss_bytes};
-use arvine_mux::mailbox::MailRecipient;
 use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 use arvine_pty::{PtyConfig, PtySession, DEFAULT_SCROLLBACK_LINES};
 use tempfile::tempdir;
@@ -18,7 +17,7 @@ fn measure_per_pane_ram_efficiency_beats_jcode_ten_mb_per_session_budget() {
     let (ws1, p1) = mgr.create_workspace("bench-ws", dir.path().to_path_buf());
     let mut sessions = Vec::new();
 
-    // Spawn 8 real PTY sessions + workspace panes + barn + mailbox entries.
+    // Spawn 8 real PTY sessions + workspace panes + barn entries.
     let mut pane_ids = vec![p1];
     for _ in 0..7 {
         let last = *pane_ids.last().unwrap();
@@ -33,16 +32,6 @@ fn measure_per_pane_ram_efficiency_beats_jcode_ten_mb_per_session_budget() {
             format!(r#"{{"tool":"Bash","note":"compact workspace context {pid}"}}"#),
         )
         .unwrap();
-        if pid != p1 {
-            mgr.send_mail(
-                ws1,
-                p1,
-                MailRecipient::Pane(pid),
-                None,
-                "ping from bench".into(),
-            )
-            .unwrap();
-        }
         let session = PtySession::spawn(PtyConfig {
             program: None,
             args: Vec::new(),

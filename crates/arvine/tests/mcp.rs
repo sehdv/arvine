@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use arvine::mcp::{handle_line, TOOLS};
 use arvine_mux::ipc::IpcServer;
-use arvine_mux::mailbox::MailRecipient;
 use arvine_mux::pane_io::{PaneIo, PaneTail};
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceManager};
 use serde_json::{json, Value};
@@ -100,7 +99,7 @@ async fn ping_returns_empty_result() {
 async fn tools_list_is_the_fixed_safe_set() {
     let v = rpc(empty_home().path(), "tools/list", json!({})).await;
     let tools = v["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), TOOLS.len());
     let names: BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     let want: BTreeSet<&str> = TOOLS.iter().copied().collect();
     assert_eq!(names, want);
@@ -112,21 +111,6 @@ async fn tools_list_is_the_fixed_safe_set() {
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(t["description"].is_string());
-        let name = t["name"].as_str().unwrap();
-        if [
-            "mail_send",
-            "mail_inbox",
-            "mail_ack",
-            "board_set",
-            "board_reply",
-        ]
-        .contains(&name)
-        {
-            let props = t["inputSchema"]["properties"].as_object().unwrap();
-            for id in ["workspace", "pane", "from", "workspace_id"] {
-                assert!(!props.contains_key(id), "{name} accepts {id}");
-            }
-        }
     }
 }
 
@@ -152,28 +136,16 @@ async fn bad_tool_calls_are_invalid_params_and_server_survives() {
     .await;
     assert_eq!(v["error"]["code"], -32602);
     let v = rpc(h.path(), "tools/list", json!({})).await;
-    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), TOOLS.len());
     for params in [
-        json!({"name":"mail_send","arguments":{"to":"all"}}),
-        json!({"name":"mail_send","arguments":"text"}),
-        json!({"name":"mail_ack","arguments":[1]}),
+        json!({"name":"mail_send","arguments":{"to":"all","body":"x"}}),
+        json!({"name":"board_set","arguments":{"topic":"k","text":"t"}}),
+        json!({"name":"pane_tail","arguments":"text"}),
         json!({"name":"pane_tail","arguments":{}}),
     ] {
         let v = rpc(h.path(), "tools/call", params.clone()).await;
         assert_eq!(v["error"]["code"], -32602, "{params}");
     }
-}
-
-#[tokio::test]
-async fn board_tools_reject_the_old_key_argument() {
-    let h = empty_home();
-    let v = rpc(
-        h.path(),
-        "tools/call",
-        json!({"name":"board_set","arguments":{"key":"k","text":"t"}}),
-    )
-    .await;
-    assert_eq!(v["error"]["code"], -32602);
 }
 
 #[tokio::test]
@@ -183,7 +155,7 @@ async fn arvine_not_running_is_a_quick_one_line_tool_error() {
     let v = rpc(
         h.path(),
         "tools/call",
-        json!({"name":"board_digest","arguments":{}}),
+        json!({"name":"pane_tail","arguments":{"pane":1}}),
     )
     .await;
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
@@ -211,7 +183,7 @@ impl PaneIo for FakeIo {
 
 struct Fx {
     home: TempDir,
-    mgr: Arc<Mutex<WorkspaceManager>>,
+    _mgr: Arc<Mutex<WorkspaceManager>>,
     ws: u64,
     p1: u64,
     p2: u64,
@@ -230,7 +202,7 @@ async fn fx() -> Fx {
         .unwrap();
     Fx {
         home,
-        mgr,
+        _mgr: mgr,
         ws,
         p1,
         p2,
@@ -320,64 +292,10 @@ impl Mcp {
     }
 }
 
-fn inbox(f: &Fx, pane: u64, unread: bool) -> Vec<arvine_mux::mailbox::MailMessage> {
-    f.mgr.lock().unwrap().inbox(f.ws, pane, unread).unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_board_and_tail_end_to_end() {
+async fn pane_tail_end_to_end() {
     let f = fx().await;
     let mut a = Mcp::start(&f, Some(f.p1)).await;
-    let mut b = Mcp::start(&f, Some(f.p2)).await;
-
-    // mail: p1 -> p2, p2 sees it unread, acks it
-    let (err, t) = a
-        .tool(
-            "mail_send",
-            json!({"to": f.p2.to_string(), "body": "ship it", "subject": "deploy"}),
-        )
-        .await;
-    assert!(!err, "{t}");
-    let (err, t) = b.tool("mail_inbox", json!({"unread_only": true})).await;
-    assert!(!err && t.contains("ship it"), "{t}");
-    let m = inbox(&f, f.p2, true);
-    assert_eq!(m.len(), 1);
-    assert_eq!(m[0].from_pane, f.p1);
-    let (err, t) = b.tool("mail_ack", json!({"message_id": m[0].id})).await;
-    assert!(!err, "{t}");
-    assert!(inbox(&f, f.p2, true).is_empty());
-
-    // board: set, list, digest
-    let (err, t) = a
-        .tool(
-            "board_set",
-            json!({"topic":"plan","text":"use mcp","pin":true}),
-        )
-        .await;
-    assert!(!err, "{t}");
-    let (_, t) = b.tool("board_list", json!({})).await;
-    assert!(t.contains("plan"), "{t}");
-    let (err, t) = b
-        .tool("board_reply", json!({"topic":"plan","text":"agreed"}))
-        .await;
-    assert!(!err, "{t}");
-    let (_, t) = b.tool("board_list", json!({"topic":"plan"})).await;
-    assert!(t.contains("agreed"), "{t}");
-    let (err, t) = b.tool("board_digest", json!({})).await;
-    assert!(!err && t.contains("plan"), "{t}");
-
-    // secrets are stored redacted
-    let (err, t) = a
-        .tool(
-            "board_set",
-            json!({"topic":"leak","text":format!("token {SECRET}")}),
-        )
-        .await;
-    assert!(!err, "{t}");
-    let (_, t) = a.tool("board_list", json!({"topic":"leak"})).await;
-    assert!(!t.contains(SECRET) && t.contains("[redacted]"), "{t}");
-    let stored = f.mgr.lock().unwrap().inbox(f.ws, f.p1, false).is_ok();
-    assert!(stored);
 
     // pane_tail output is redacted
     let (err, t) = a.tool("pane_tail", json!({"pane": f.p2, "lines": 5})).await;
@@ -385,57 +303,6 @@ async fn mail_board_and_tail_end_to_end() {
     assert!(t.contains("plain line"), "{t}");
     assert!(!t.contains(SECRET) && t.contains("[redacted]"), "{t}");
 
-    a.finish().await;
-    b.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn identity_comes_from_env_only() {
-    let f = fx().await;
-    let mut anon = Mcp::start(&f, None).await;
-    let (err, t) = anon.tool("mail_send", json!({"to":"all","body":"x"})).await;
-    assert!(err && t.contains("ARVINE_PANE") && !t.contains('\n'), "{t}");
-    anon.finish().await;
-
-    let mut a = Mcp::start(&f, Some(f.p1)).await;
-    let (err, t) = a
-        .tool(
-            "mail_send",
-            json!({"to": f.p2.to_string(), "body": "hi", "from": 99, "workspace_id": 99}),
-        )
-        .await;
-    assert!(!err, "{t}");
-    let m = inbox(&f, f.p2, false);
-    assert_eq!(m.len(), 1);
-    assert_eq!(m[0].from_pane, f.p1);
-    assert_eq!(m[0].workspace_id, f.ws);
-    a.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn option_looking_text_is_stored_literally() {
-    let f = fx().await;
-    let mut a = Mcp::start(&f, Some(f.p1)).await;
-    let (err, t) = a
-        .tool(
-            "mail_send",
-            json!({"to": f.p2.to_string(), "body": "--to all"}),
-        )
-        .await;
-    assert!(!err, "{t}");
-    let m = inbox(&f, f.p2, false);
-    assert_eq!(m[0].body, "--to all");
-    assert_eq!(m[0].to, MailRecipient::Pane(f.p2));
-
-    let (err, t) = a
-        .tool("board_set", json!({"topic":"--pin","text":"--workspace 9"}))
-        .await;
-    assert!(!err, "{t}");
-    let (err, t) = a.tool("board_list", json!({"topic":"--pin"})).await;
-    assert!(
-        !err && t.contains("--pin") && t.contains("--workspace 9"),
-        "{t}"
-    );
     a.finish().await;
 }
 

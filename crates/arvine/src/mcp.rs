@@ -1,4 +1,4 @@
-//! `arvine mcp`: a stdio MCP server exposing the mailbox, whiteboard and pane tail as tools.
+//! `arvine mcp`: a stdio MCP server exposing pane tail, layout and launch controls as tools.
 //! Identity comes from ARVINE_WORKSPACE/ARVINE_PANE (the existing CLI resolution); stdout carries
 //! only JSON-RPC lines.
 
@@ -6,24 +6,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use arvine_mux::ipc::{AgentRun, AgentSend, IpcClient, IpcCommand, IpcResponse};
-use arvine_mux::mailbox::MailRecipient;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
 
-use crate::board_cli::BoardCommand;
 use crate::cli::{resolve_ws, run_ipc_command, Command};
 use arvine_mux::workspace::{AgentLimits, SplitAxis};
 
-pub const TOOLS: [&str; 8] = [
-    "mail_send",
-    "mail_inbox",
-    "mail_ack",
-    "board_set",
-    "board_reply",
-    "board_list",
-    "board_digest",
-    "pane_tail",
-];
+pub const TOOLS: [&str; 1] = ["pane_tail"];
 
 pub const READ_TOOLS: [&str; 2] = ["ws_list", "pane_list"];
 pub const LAYOUT_TOOLS: [&str; 5] = [
@@ -289,72 +278,6 @@ fn tool_table() -> Vec<(&'static str, &'static str, Value)> {
         |props: Value, req: Value| json!({"type": "object", "properties": props, "required": req});
     vec![
         (
-            "mail_send",
-            "Send a mail to a pane of this workspace, or to all.",
-            obj(
-                json!({
-                    "to": s("pane number or \"all\""), "body": s("message body"), "subject": s("optional subject")
-                }),
-                json!(["to", "body"]),
-            ),
-        ),
-        (
-            "mail_inbox",
-            "List this pane's mail.",
-            obj(
-                json!({
-                    "unread_only": {"type": "boolean", "description": "only unread messages"}
-                }),
-                json!([]),
-            ),
-        ),
-        (
-            "mail_ack",
-            "Acknowledge a mail message.",
-            obj(
-                json!({
-                    "message_id": {"type": "integer", "description": "message id"}
-                }),
-                json!(["message_id"]),
-            ),
-        ),
-        (
-            "board_set",
-            "Write a note on the workspace whiteboard.",
-            obj(
-                json!({
-                    "topic": s("topic (the note key)"), "text": s("note text"),
-                    "pin": {"type": "boolean", "description": "keep the note pinned"}
-                }),
-                json!(["topic", "text"]),
-            ),
-        ),
-        (
-            "board_reply",
-            "Reply to a whiteboard note.",
-            obj(
-                json!({
-                    "topic": s("topic (the note key)"), "text": s("reply text")
-                }),
-                json!(["topic", "text"]),
-            ),
-        ),
-        (
-            "board_list",
-            "List whiteboard notes, or show one note with its thread.",
-            obj(
-                json!({
-                    "topic": s("topic (the note key) to show")
-                }),
-                json!([]),
-            ),
-        ),
-        (
-            "board_digest",
-            "Summarize the whiteboard.",
-            obj(json!({}), json!([])),
-        ),
-        (
             "pane_tail",
             "Read the last lines of a pane's output.",
             obj(
@@ -505,60 +428,6 @@ fn abs_dir(c: &str) -> Result<std::path::PathBuf, String> {
 
 fn build(name: &str, a: &Map<String, Value>) -> Result<Command, String> {
     Ok(match name {
-        "mail_send" => {
-            let to = req_str(a, "to")?;
-            let to = if to == "all" {
-                MailRecipient::All
-            } else {
-                MailRecipient::Pane(
-                    to.parse()
-                        .map_err(|_| "to must be a pane number or \"all\"".to_string())?,
-                )
-            };
-            Command::MailSend {
-                workspace_id: None,
-                from_pane: None,
-                to,
-                subject: opt_str(a, "subject")?,
-                body: req_str(a, "body")?,
-            }
-        }
-        "mail_inbox" => Command::MailInbox {
-            workspace_id: None,
-            pane_id: None,
-            unread_only: opt_bool(a, "unread_only")?,
-            json: false,
-        },
-        "mail_ack" => Command::MailAck {
-            workspace_id: None,
-            pane_id: None,
-            message_id: req_u64(a, "message_id")?,
-        },
-        "board_set" => Command::Board(BoardCommand::Set {
-            workspace_id: None,
-            author_pane: None,
-            pinned: opt_bool(a, "pin")?,
-            key: req_str(a, "topic")?,
-            text: req_str(a, "text")?,
-        }),
-        "board_reply" => Command::Board(BoardCommand::Reply {
-            workspace_id: None,
-            author_pane: None,
-            key: req_str(a, "topic")?,
-            text: req_str(a, "text")?,
-        }),
-        "board_list" => Command::Board(match opt_str(a, "topic")? {
-            Some(key) => BoardCommand::Show {
-                workspace_id: None,
-                json: false,
-                key,
-            },
-            None => BoardCommand::Ls {
-                workspace_id: None,
-                json: false,
-            },
-        }),
-        "board_digest" => Command::Board(BoardCommand::Digest { workspace_id: None }),
         "pane_tail" => Command::PaneTail {
             workspace_id: None,
             pane_id: req_u64(a, "pane")?,
@@ -1025,16 +894,6 @@ mod tests {
     }
 
     #[test]
-    fn board_args_use_topic() {
-        let m = |v: Value| v.as_object().cloned().unwrap_or_default();
-        assert!(build("board_set", &m(json!({"topic": "t", "text": "x"}))).is_ok());
-        assert!(build("board_reply", &m(json!({"topic": "t", "text": "x"}))).is_ok());
-        assert!(build("board_list", &m(json!({"topic": "t"}))).is_ok());
-        assert!(build("board_set", &m(json!({"key": "t", "text": "x"}))).is_err());
-        assert!(build("board_reply", &m(json!({"key": "t", "text": "x"}))).is_err());
-    }
-
-    #[test]
     fn tier_parse() {
         assert_eq!(Tier::parse("base"), Ok(Tier::Base));
         assert_eq!(Tier::parse("read"), Ok(Tier::Read));
@@ -1107,9 +966,9 @@ mod tests {
     async fn tool_lists_per_tier() {
         assert_eq!(listed(Tier::Base).await, TOOLS);
         let read = listed(Tier::Read).await;
-        assert_eq!(read.len(), 10);
+        assert_eq!(read.len(), 3);
         assert!(read.contains(&"pane_list".to_string()) && !read.contains(&"ws_new".to_string()));
-        assert_eq!(listed(Tier::Layout).await.len(), 15);
+        assert_eq!(listed(Tier::Layout).await.len(), 8);
     }
 
     #[tokio::test]
@@ -1224,7 +1083,7 @@ mod tests {
         .await
         .unwrap();
         assert!(r.contains("-32602"));
-        let r = handle_line(h, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mail_ack","arguments":{}}}"#).await.unwrap();
+        let r = handle_line(h, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pane_tail","arguments":{}}}"#).await.unwrap();
         assert!(r.contains("-32602"));
         let r = handle_line(h, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pane_focus","arguments":{}}}"#).await.unwrap();
         assert!(r.contains("-32602"));

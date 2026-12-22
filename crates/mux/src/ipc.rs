@@ -12,9 +12,7 @@ use tokio::task::JoinHandle;
 use crate::approval::{Approvals, Decision};
 use crate::barn::BarnEntry;
 use crate::git::allocate_worktree;
-use crate::mailbox::{MailMessage, MailRecipient, MessageId};
 use crate::pane_io::PaneIo;
-use crate::whiteboard::WhiteboardNote;
 use crate::workspace::{
     AgentLimits, LaunchSpec, MoveTarget, PaneId, SplitAxis, Workspace, WorkspaceId,
     WorkspaceManager,
@@ -79,11 +77,6 @@ pub enum IpcCommand {
         #[serde(default)]
         agent: Option<AgentSend>,
     },
-    PaneWake {
-        workspace_id: Option<WorkspaceId>,
-        pane_id: PaneId,
-        on: bool,
-    },
     PaneTail {
         workspace_id: Option<WorkspaceId>,
         pane_id: PaneId,
@@ -110,76 +103,10 @@ pub enum IpcCommand {
         title: Option<String>,
         body: String,
     },
-    SendMail {
-        workspace_id: WorkspaceId,
-        from_pane: PaneId,
-        to: MailRecipient,
-        subject: Option<String>,
-        body: String,
-    },
-    ReadInbox {
-        workspace_id: WorkspaceId,
-        pane_id: PaneId,
-        unread_only: bool,
-    },
-    TakeMail {
-        workspace_id: WorkspaceId,
-        pane_id: PaneId,
-        #[serde(default)]
-        max_bytes: Option<usize>,
-    },
-    AckMail {
-        workspace_id: WorkspaceId,
-        pane_id: PaneId,
-        message_id: MessageId,
-    },
-    BarnList {
-        workspace_id: WorkspaceId,
-    },
-    BarnDelete {
-        workspace_id: WorkspaceId,
-        key: String,
-    },
-    BarnClear {
-        workspace_id: WorkspaceId,
-    },
     FeedPost {
         workspace_id: WorkspaceId,
         pane_id: PaneId,
         value: String,
-    },
-    WhiteboardSet {
-        workspace_id: WorkspaceId,
-        key: String,
-        text: String,
-        #[serde(default)]
-        author_pane: Option<PaneId>,
-        #[serde(default)]
-        pinned: bool,
-    },
-    WhiteboardReply {
-        workspace_id: WorkspaceId,
-        key: String,
-        text: String,
-        #[serde(default)]
-        author_pane: Option<PaneId>,
-    },
-    WhiteboardGet {
-        workspace_id: WorkspaceId,
-        key: String,
-    },
-    WhiteboardList {
-        workspace_id: WorkspaceId,
-    },
-    WhiteboardDelete {
-        workspace_id: WorkspaceId,
-        key: String,
-    },
-    WhiteboardClear {
-        workspace_id: WorkspaceId,
-    },
-    WhiteboardDigest {
-        workspace_id: WorkspaceId,
     },
     /// `to_workspace` None detaches the pane into a new workspace named `name`.
     MovePane {
@@ -204,32 +131,8 @@ pub enum IpcResponse {
     Workspaces {
         workspaces: Vec<Workspace>,
     },
-    MailSent {
-        message: MailMessage,
-    },
-    MailInbox {
-        messages: Vec<MailMessage>,
-    },
     BarnEntry {
         entry: BarnEntry,
-    },
-    BarnEntries {
-        entries: Vec<BarnEntry>,
-    },
-    BarnCleared {
-        removed: usize,
-    },
-    WhiteboardNote {
-        note: WhiteboardNote,
-    },
-    WhiteboardNotes {
-        notes: Vec<WhiteboardNote>,
-    },
-    WhiteboardCleared {
-        removed: usize,
-    },
-    WhiteboardDigest {
-        text: String,
     },
     PaneTail {
         lines: Vec<String>,
@@ -469,11 +372,6 @@ fn fix_workspace(manager: &Arc<Mutex<WorkspaceManager>>, mut cmd: IpcCommand) ->
             pane_id: p,
             ..
         }
-        | IpcCommand::PaneWake {
-            workspace_id: Some(w),
-            pane_id: p,
-            ..
-        }
         | IpcCommand::PaneTail {
             workspace_id: Some(w),
             pane_id: p,
@@ -493,39 +391,9 @@ fn fix_workspace(manager: &Arc<Mutex<WorkspaceManager>>, mut cmd: IpcCommand) ->
             pane_id: p,
             ..
         }
-        | IpcCommand::SendMail {
-            workspace_id: w,
-            from_pane: p,
-            ..
-        }
-        | IpcCommand::ReadInbox {
-            workspace_id: w,
-            pane_id: p,
-            ..
-        }
-        | IpcCommand::TakeMail {
-            workspace_id: w,
-            pane_id: p,
-            ..
-        }
-        | IpcCommand::AckMail {
-            workspace_id: w,
-            pane_id: p,
-            ..
-        }
         | IpcCommand::FeedPost {
             workspace_id: w,
             pane_id: p,
-            ..
-        }
-        | IpcCommand::WhiteboardSet {
-            workspace_id: w,
-            author_pane: Some(p),
-            ..
-        }
-        | IpcCommand::WhiteboardReply {
-            workspace_id: w,
-            author_pane: Some(p),
             ..
         }
         | IpcCommand::MovePane {
@@ -864,19 +732,6 @@ fn dispatch_locked(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> I
                 Err(message) => IpcResponse::Error { message },
             }
         }
-        IpcCommand::PaneWake {
-            workspace_id,
-            pane_id,
-            on,
-        } => {
-            let Some(ws) = workspace_id.or_else(|| mgr.active_workspace_id()) else {
-                return err("no active workspace");
-            };
-            match mgr.set_pane_wake(ws, pane_id, on) {
-                Ok(()) => IpcResponse::Ok,
-                Err(message) => IpcResponse::Error { message },
-            }
-        }
         IpcCommand::ListWorkspaces => {
             let list = mgr.workspaces().into_iter().cloned().collect();
             IpcResponse::Workspaces { workspaces: list }
@@ -925,107 +780,6 @@ fn dispatch_locked(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> I
             Ok(()) => IpcResponse::Ok,
             Err(message) => IpcResponse::Error { message },
         },
-        IpcCommand::SendMail {
-            workspace_id,
-            from_pane,
-            to,
-            subject,
-            body,
-        } => match mgr.send_mail(workspace_id, from_pane, to, subject, body) {
-            Ok(message) => IpcResponse::MailSent { message },
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::ReadInbox {
-            workspace_id,
-            pane_id,
-            unread_only,
-        } => match mgr.inbox(workspace_id, pane_id, unread_only) {
-            Ok(messages) => IpcResponse::MailInbox { messages },
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::TakeMail {
-            workspace_id,
-            pane_id,
-            max_bytes,
-        } => match mgr.take_unread(workspace_id, pane_id, max_bytes) {
-            Ok(messages) => IpcResponse::MailInbox { messages },
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::AckMail {
-            workspace_id,
-            pane_id,
-            message_id,
-        } => match mgr.ack_mail(workspace_id, pane_id, message_id) {
-            Ok(()) => IpcResponse::Ok,
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::BarnList { workspace_id } => match mgr.barn_list(workspace_id) {
-            Ok(entries) => IpcResponse::BarnEntries { entries },
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::BarnDelete { workspace_id, key } => match mgr.barn_delete(workspace_id, &key) {
-            Ok(_) => IpcResponse::Ok,
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::BarnClear { workspace_id } => match mgr.barn_clear(workspace_id) {
-            Ok(removed) => IpcResponse::BarnCleared { removed },
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::WhiteboardSet {
-            workspace_id,
-            key,
-            text,
-            author_pane,
-            pinned,
-        } => match mgr.whiteboard_set(workspace_id, key, text, author_pane, pinned) {
-            Ok(note) => IpcResponse::WhiteboardNote { note },
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::WhiteboardReply {
-            workspace_id,
-            key,
-            text,
-            author_pane,
-        } => match mgr.whiteboard_reply(workspace_id, &key, text, author_pane) {
-            Ok(note) => IpcResponse::WhiteboardNote { note },
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::WhiteboardGet { workspace_id, key } => {
-            match mgr.whiteboard_get(workspace_id, &key) {
-                Ok(Some(note)) => IpcResponse::WhiteboardNote { note },
-                Ok(None) => IpcResponse::Error {
-                    message: format!("note '{key}' not found"),
-                },
-                Err(message) => IpcResponse::Error { message },
-            }
-        }
-        IpcCommand::WhiteboardList { workspace_id } => match mgr.whiteboard_list(workspace_id) {
-            Ok(notes) => IpcResponse::WhiteboardNotes { notes },
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::WhiteboardDelete { workspace_id, key } => {
-            match mgr.whiteboard_delete(workspace_id, &key) {
-                Ok(true) => IpcResponse::Ok,
-                Ok(false) => IpcResponse::Error {
-                    message: format!("note '{key}' not found"),
-                },
-                Err(message) => IpcResponse::Error { message },
-            }
-        }
-        IpcCommand::WhiteboardClear { workspace_id } => match mgr.whiteboard_clear(workspace_id) {
-            Ok(removed) => IpcResponse::WhiteboardCleared { removed },
-            Err(message) => IpcResponse::Error { message },
-        },
-        IpcCommand::WhiteboardDigest { workspace_id } => {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            match mgr.whiteboard_digest(workspace_id, now_ms) {
-                Ok(text) => IpcResponse::WhiteboardDigest { text },
-                Err(message) => IpcResponse::Error { message },
-            }
-        }
         IpcCommand::FeedPost {
             workspace_id,
             pane_id,

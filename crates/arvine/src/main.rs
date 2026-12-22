@@ -24,43 +24,11 @@ fn main() {
             // The agent must never be blocked: leave now, even if the reader thread is stuck.
             std::process::exit(0)
         }
-        Command::HookMail => {
-            let env = |k: &str| std::env::var(k).ok();
-            let out = arvine::hook::run_mail(
-                &home(),
-                env("ARVINE_WORKSPACE"),
-                env("ARVINE_PANE"),
-                std::io::stdin(),
-            );
-            if let Some(line) = out.stderr {
-                eprintln!("{line}");
-            }
-            if let Some(line) = out.stdout {
-                println!("{line}");
-            }
-            std::process::exit(0)
-        }
         Command::Mcp(opts) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?
             .block_on(arvine::mcp::serve(&home(), opts)),
-        Command::HookDigest => {
-            let env = |k: &str| std::env::var(k).ok();
-            let out = arvine::hook::run_digest(
-                &home(),
-                env("ARVINE_WORKSPACE"),
-                env("ARVINE_PANE"),
-                std::io::stdin(),
-            );
-            if let Some(line) = out.stderr {
-                eprintln!("{line}");
-            }
-            if let Some(line) = out.stdout {
-                println!("{line}");
-            }
-            std::process::exit(0)
-        }
         Command::HookGate {
             json,
             wait_ms,

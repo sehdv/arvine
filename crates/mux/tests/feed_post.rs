@@ -156,17 +156,9 @@ async fn ipc_feed_post_is_listed_and_errors_on_bad_pane() {
         .await
         .unwrap();
     assert!(matches!(resp, IpcResponse::BarnEntry { .. }), "{resp:?}");
-    let listed = client
-        .send(&IpcCommand::BarnList { workspace_id: ws })
-        .await
-        .unwrap();
-    match listed {
-        IpcResponse::BarnEntries { entries } => {
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].author_pane, Some(p1));
-        }
-        other => panic!("{other:?}"),
-    }
+    let entries = manager.lock().unwrap().barn_list(ws).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].author_pane, Some(p1));
     assert!(client
         .send(&IpcCommand::FeedPost {
             workspace_id: ws,
@@ -283,16 +275,8 @@ async fn ipc_pre_then_post_yields_one_row() {
             .await
             .unwrap();
     }
-    match client
-        .send(&IpcCommand::BarnList { workspace_id: ws })
-        .await
-        .unwrap()
-    {
-        IpcResponse::BarnEntries { entries } => {
-            assert_eq!(entries.len(), 1);
-            assert!(entries[0].value.contains(r#""outcome":"ok""#));
-            assert_eq!(entries[0].revision, 2);
-        }
-        other => panic!("{other:?}"),
-    }
+    let entries = manager.lock().unwrap().barn_list(ws).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].value.contains(r#""outcome":"ok""#));
+    assert_eq!(entries[0].revision, 2);
 }

@@ -281,8 +281,8 @@ async fn layout_tier_lists_exactly_the_five_layout_tools_beyond_read() {
     ] {
         assert!(got.contains(n), "{n} missing: {got:?}");
     }
-    // 8 base tools + ws_list + pane_list + 5 layout names
-    assert_eq!(got.len(), 15, "{got:?}");
+    // 1 base tool + ws_list + pane_list + 5 layout names
+    assert_eq!(got.len(), 8, "{got:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

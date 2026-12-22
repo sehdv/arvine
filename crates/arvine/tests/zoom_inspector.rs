@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use arvine_mux::mailbox::MailRecipient;
 use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 
 #[test]
@@ -30,18 +29,6 @@ fn workspace_split_and_focus_change_active_pane_while_previous_pane_remains_pres
     mgr.focus_pane(ws_id, p2).unwrap();
     let ws = mgr.workspace(ws_id).unwrap();
     assert_eq!(ws.active_pane, p2);
-    assert!(ws.panes.contains_key(&p1));
-
-    // 4. Jumping to next unread pane in the same workspace also changes active_pane
-    //    while the previously zoomed pane remains in ws.panes.
-    mgr.focus_pane(ws_id, p1).unwrap();
-    mgr.send_mail(ws_id, p1, MailRecipient::Pane(p3), None, "ping".into())
-        .unwrap();
-    let (unread_ws, unread_pane) = mgr.next_unread_pane().expect("unread pane expected");
-    assert_eq!((unread_ws, unread_pane), (ws_id, p3));
-    mgr.focus_pane(unread_ws, unread_pane).unwrap();
-    let ws = mgr.workspace(ws_id).unwrap();
-    assert_eq!(ws.active_pane, p3);
     assert!(ws.panes.contains_key(&p1));
 }
 

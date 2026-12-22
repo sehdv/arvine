@@ -13,7 +13,6 @@ pub(super) struct HeaderInfo {
     pub agent_label: String,
     pub dot_color: Rgba,
     pub scrollback: usize,
-    pub unread_mail: usize,
     pub is_zoomed: bool,
 }
 
@@ -31,7 +30,6 @@ impl ArvineView {
             agent_label,
             dot_color,
             scrollback,
-            unread_mail,
             is_zoomed,
         } = info;
         div()
@@ -92,25 +90,6 @@ impl ArvineView {
                                     }),
                                 )
                                 .child(format!("↑{scrollback} · live")),
-                        )
-                    })
-                    .when(unread_mail > 0, |el| {
-                        el.child(
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(Radius::pill())
-                                .bg(crate::theme::warm_orange(0xff))
-                                .text_color(t.bg_base())
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.ack_all_pane_mail(ws_id, pid, cx);
-                                    }),
-                                )
-                                .child(format!("mail:{unread_mail} · ack")),
                         )
                     }),
             )

@@ -97,7 +97,7 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             title: "Jump to Next Unread Pane".into(),
-            subtitle: "Focus next pane with unread notification or mail".into(),
+            subtitle: "Focus next pane with unread notification".into(),
             shortcut: Some("Ctrl+Space I"),
             action: PaletteAction::NextUnread,
         },

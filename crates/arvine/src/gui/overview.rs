@@ -5,12 +5,9 @@ use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 
 use super::diff_view::DiffTab;
 use super::feed_view::{self, parse_feed_entries};
-use super::panels::non_feed_barn_notes;
 use super::tooltips::tip_shortcut;
-use super::whiteboard_view::sorted_whiteboard_notes;
 use super::ArvineView;
 use crate::gui::{MENUBAR_PX, STATUS_BAR_PX};
-use crate::mail_view::{rows as mail_rows, unread_count};
 use crate::shortcuts::long_label;
 use crate::terminal_input::AppShortcut;
 use crate::theme::{warm_orange, warm_yellow, Radius, Space, Theme};
@@ -28,7 +25,6 @@ pub enum OverviewPage {
     Home,
     Diff,
     Worktrees,
-    Whiteboard,
     Barn,
 }
 
@@ -38,8 +34,7 @@ impl OverviewPage {
             Self::Home => "Overview",
             Self::Diff => "Git Diff",
             Self::Worktrees => "Worktrees",
-            Self::Whiteboard => "Whiteboard",
-            Self::Barn => "Barn & Mail",
+            Self::Barn => "Barn",
         }
     }
 }
@@ -50,7 +45,7 @@ pub fn overview_panel_width(page: OverviewPage) -> f32 {
         OverviewPage::Home => 316.0,
         OverviewPage::Diff => 460.0,
         OverviewPage::Worktrees => 400.0,
-        OverviewPage::Whiteboard | OverviewPage::Barn => 372.0,
+        OverviewPage::Barn => 372.0,
     }
 }
 
@@ -223,28 +218,11 @@ impl ArvineView {
         let worktrees = active_ws.map(|w| w.worktrees.clone()).unwrap_or_default();
         let prs = active_ws.map(|w| w.prs.clone()).unwrap_or_default();
 
-        let wb_notes: Vec<_> = active_ws
-            .map(|w| {
-                sorted_whiteboard_notes(&w.whiteboard.notes, false)
-                    .into_iter()
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let barn_entries: Vec<_> = active_ws
             .map(|w| w.barn.values().cloned().collect())
             .unwrap_or_default();
         let feed_rows = parse_feed_entries(&barn_entries);
-        let kv_notes_count = non_feed_barn_notes(&barn_entries).len();
-        let mail_list = active_ws
-            .map(|w| {
-                let all: Vec<_> = w.mailbox.iter().cloned().collect();
-                mail_rows(&all, w.active_pane)
-            })
-            .unwrap_or_default();
-        let unread_mail = unread_count(&mail_list);
-        let barn_total = barn_entries.len() + mail_list.len();
+        let barn_total = barn_entries.len();
 
         let panes_list: Vec<_> = active_ws
             .map(|w| {
@@ -531,90 +509,10 @@ impl ArvineView {
                     .child(clickable_section_header(
                         t,
                         SectionHeaderSpec {
-                            id: "ov-open-wb",
-                            title: "Whiteboard",
-                            count: wb_notes.len(),
-                            highlight: false,
-                            shortcut: None,
-                            target: OverviewPage::Whiteboard,
-                        },
-                        cx,
-                    ))
-                    .when(wb_notes.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px(Space::xs())
-                                .py(px(3.))
-                                .text_color(t.text_muted())
-                                .child("No shared notes yet"),
-                        )
-                    })
-                    .children(wb_notes.iter().take(4).enumerate().map(|(i, note)| {
-                        let key = note.key.clone();
-                        div()
-                            .id(("ov-wb-item", i))
-                            .px(Space::xs())
-                            .py(px(4.))
-                            .rounded(Radius::sm())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(Space::xs())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.selected_wb_note = Some(key.clone());
-                                    this.overview_page = OverviewPage::Whiteboard;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(if note.pinned {
-                                        warm_orange(0xff)
-                                    } else {
-                                        t.text_muted()
-                                    })
-                                    .child(if note.pinned { "★" } else { "·" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family("Consolas")
-                                    .text_color(t.text_primary())
-                                    .child(note.key.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(t.text_muted())
-                                    .child(note.text.clone()),
-                            )
-                    }))
-                    .when(!wb_notes.is_empty(), |el| {
-                        el.child(see_all_link(t, "ov-see-wb", OverviewPage::Whiteboard, cx))
-                    }),
-            )
-            .child(div().h(px(1.)).w_full().bg(t.border()))
-            .child(
-                div()
-                    .p(Space::md())
-                    .flex()
-                    .flex_col()
-                    .gap(Space::xs())
-                    .child(clickable_section_header(
-                        t,
-                        SectionHeaderSpec {
                             id: "ov-open-barn",
-                            title: "Barn & Mail",
+                            title: "Barn",
                             count: barn_total,
-                            highlight: unread_mail > 0,
+                            highlight: false,
                             shortcut: long_label(AppShortcut::ToggleBarn),
                             target: OverviewPage::Barn,
                         },
@@ -626,60 +524,9 @@ impl ArvineView {
                                 .px(Space::xs())
                                 .py(px(3.))
                                 .text_color(t.text_muted())
-                                .child("No hook feed, mail, or notes"),
+                                .child("No hook feed"),
                         )
                     })
-                    .children(mail_list.iter().take(2).enumerate().map(|(i, m)| {
-                        let msg_id = m.id;
-                        div()
-                            .id(("ov-mail-item", i))
-                            .px(Space::xs())
-                            .py(px(4.))
-                            .rounded(Radius::sm())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(Space::xs())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.selected_mail = Some(msg_id);
-                                    this.overview_page = OverviewPage::Barn;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .flex_shrink_0()
-                                    .rounded(Radius::pill())
-                                    .bg(if m.unread {
-                                        warm_orange(0xff)
-                                    } else {
-                                        t.border_focus()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(t.text_primary())
-                                    .child(format!(
-                                        "p{} {}",
-                                        m.from,
-                                        if m.subject.is_empty() {
-                                            "(no subject)"
-                                        } else {
-                                            &m.subject
-                                        }
-                                    )),
-                            )
-                    }))
                     .children(feed_rows.iter().rev().take(3).enumerate().map(|(i, r)| {
                         div()
                             .id(("ov-feed-item", i))
@@ -722,18 +569,6 @@ impl ArvineView {
                                     .child(r.summary.clone()),
                             )
                     }))
-                    .when(
-                        kv_notes_count > 0 && feed_rows.is_empty() && mail_list.is_empty(),
-                        |el| {
-                            el.child(
-                                div()
-                                    .px(Space::xs())
-                                    .py(px(3.))
-                                    .text_color(t.text_secondary())
-                                    .child(format!("{kv_notes_count} barn note(s)")),
-                            )
-                        },
-                    )
                     .when(barn_total > 0, |el| {
                         el.child(see_all_link(t, "ov-see-barn", OverviewPage::Barn, cx))
                     }),
@@ -856,7 +691,6 @@ impl ArvineView {
             OverviewPage::Home => self.render_overview_home(active_ws, cx),
             OverviewPage::Diff => self.render_diff_drawer(active_ws, cx),
             OverviewPage::Worktrees => self.render_worktrees_drawer(active_ws, cx),
-            OverviewPage::Whiteboard => self.render_whiteboard_drawer(active_ws, cx),
             OverviewPage::Barn => self.render_barn_drawer(active_ws, cx),
         };
 
@@ -988,12 +822,10 @@ mod tests {
     #[test]
     fn overview_panel_width_expands_for_diff_view() {
         assert!(
-            overview_panel_width(OverviewPage::Diff)
-                > overview_panel_width(OverviewPage::Whiteboard)
+            overview_panel_width(OverviewPage::Diff) > overview_panel_width(OverviewPage::Barn)
         );
         assert!(
-            overview_panel_width(OverviewPage::Whiteboard)
-                > overview_panel_width(OverviewPage::Home)
+            overview_panel_width(OverviewPage::Barn) > overview_panel_width(OverviewPage::Home)
         );
     }
 }

@@ -2,8 +2,6 @@ mod approval;
 pub mod cwd;
 mod diff_view;
 pub mod feed_view;
-mod mail_view;
-mod mail_wake;
 mod menu;
 mod mouse;
 use mouse::wire_pane_mouse;
@@ -15,7 +13,6 @@ mod rename;
 mod resize;
 mod tooltips;
 mod view_settings;
-mod whiteboard_view;
 mod worktrees_view;
 
 use std::collections::BTreeMap;
@@ -67,10 +64,7 @@ pub(super) struct ArvineView {
     pub(super) overview_mode: overview::OverviewMode,
     pub(super) overview_hover: bool,
     pub(super) overview_page: overview::OverviewPage,
-    pub(super) barn_tab: panels::BarnTab,
     pub(super) feed_filter: Option<u64>,
-    pub(super) wb_pinned_only: bool,
-    pub(super) selected_wb_note: Option<String>,
     pub(super) selected_diff_file: Option<String>,
     pub(super) diff_tab: diff_view::DiffTab,
     pub(super) worktree_input: Option<worktrees_view::WorktreeInput>,
@@ -96,7 +90,6 @@ pub(super) struct ArvineView {
     mouse: mouse::MouseState,
     resize: resize::ResizeState,
     rename_edit: Option<crate::rename::NameEdit>,
-    selected_mail: Option<arvine_mux::mailbox::MessageId>,
     pub(super) focus_handle: FocusHandle,
     last_mux_revision: u64,
     wake: Wake,
@@ -218,10 +211,7 @@ impl ArvineView {
             overview_mode: overview::OverviewMode::Hidden,
             overview_hover: false,
             overview_page: overview::OverviewPage::Home,
-            barn_tab: panels::BarnTab::default(),
             feed_filter: None,
-            wb_pinned_only: false,
-            selected_wb_note: None,
             selected_diff_file: None,
             diff_tab: diff_view::DiffTab::default(),
             worktree_input: None,
@@ -246,7 +236,6 @@ impl ArvineView {
             mouse: mouse::MouseState::default(),
             resize: Default::default(),
             rename_edit: None,
-            selected_mail: None,
             palette_query: String::new(),
             palette_selected: 0,
             theme,
@@ -413,7 +402,6 @@ impl ArvineView {
         if !cwd_reports.is_empty() {
             cwd::apply_reports(&mut mgr, cwd_reports);
         }
-        mail_wake::fire(&mut mgr, &ptys, &self.last_activity, Instant::now());
         if self.last_rss_refresh.elapsed() >= Duration::from_secs(2) {
             self.last_rss_refresh = Instant::now();
             if let Some(bytes) = process_rss_bytes() {
@@ -623,27 +611,6 @@ impl ArvineView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
         }
-    }
-
-    pub(super) fn ack_all_pane_mail(
-        &mut self,
-        ws_id: WorkspaceId,
-        pid: PaneId,
-        cx: &mut Context<Self>,
-    ) {
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(unread) = mgr.inbox(ws_id, pid, true) {
-            for msg in unread {
-                let _ = mgr.ack_mail(ws_id, pid, msg.id);
-            }
-        }
-        if let Some(ws) = mgr.workspace_mut(ws_id) {
-            if let Some(pane) = ws.panes.get_mut(&pid) {
-                pane.notification = None;
-            }
-        }
-        drop(mgr);
-        cx.notify();
     }
 
     pub(super) fn close_workspace_by_id(
@@ -1047,9 +1014,8 @@ impl ArvineView {
         match node {
             SplitNode::Leaf(pane_id) => {
                 let pid = *pane_id;
-                let (title, agent_label, has_notif, unread_mail, alive) = {
+                let (title, agent_label, has_notif, alive) = {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                    let mail_count = mgr.unread_mail_count(ws_id, pid);
                     mgr.workspace(ws_id)
                         .and_then(|w| w.panes.get(&pid))
                         .map(|p| {
@@ -1063,18 +1029,11 @@ impl ArvineView {
                                 p.title.clone(),
                                 agent.to_string(),
                                 p.notification.is_some(),
-                                mail_count,
                                 p.alive,
                             )
                         })
                         .unwrap_or_else(|| {
-                            (
-                                format!("pane-{pid}"),
-                                "shell".to_string(),
-                                false,
-                                mail_count,
-                                false,
-                            )
+                            (format!("pane-{pid}"), "shell".to_string(), false, false)
                         })
                 };
 
@@ -1138,7 +1097,6 @@ impl ArvineView {
                             agent_label,
                             dot_color,
                             scrollback,
-                            unread_mail,
                             is_zoomed,
                         },
                         cx,

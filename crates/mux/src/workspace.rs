@@ -1,20 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::barn::{BarnEntry, MAX_BARN_ENTRIES, MAX_BARN_KEY_BYTES, MAX_BARN_VALUE_BYTES};
-use crate::git::{GitSummary, PullRequestInfo, WorktreeInfo};
-use crate::mailbox::{
-    cap_utf8, flatten_line, MailMessage, MailRecipient, MessageId, MAX_BODY_BYTES,
-    MAX_MESSAGES_PER_WORKSPACE,
+use crate::barn::{
+    cap_utf8, BarnEntry, MAX_BARN_ENTRIES, MAX_BARN_KEY_BYTES, MAX_BARN_VALUE_BYTES,
 };
+use crate::git::{GitSummary, PullRequestInfo, WorktreeInfo};
 use crate::wake::Wake;
-use crate::whiteboard::Whiteboard;
 
 mod lineage;
-mod mail_wake;
-mod whiteboard_ops;
 
 pub use lineage::AgentLimits;
 
@@ -75,12 +70,6 @@ pub struct PaneState {
     pub alive: bool,
     #[serde(default)]
     pub launch: Option<LaunchSpec>,
-    /// Opt in to a typed nudge when unread mail waits and the pane is idle.
-    #[serde(default)]
-    pub wake_on_mail: bool,
-    /// Newest unread mail id already nudged; not persisted.
-    #[serde(skip)]
-    pub wake_sent_for: Option<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -273,24 +262,11 @@ pub struct Workspace {
     #[serde(default)]
     pub prs: Vec<PullRequestInfo>,
     #[serde(default)]
-    pub mailbox: VecDeque<MailMessage>,
-    #[serde(default)]
     pub barn: BTreeMap<String, BarnEntry>,
-    #[serde(default)]
-    pub whiteboard: Whiteboard,
 }
 
 impl Workspace {
     /// Workspace directory (crumb, git summary, diff) tracks the active pane's live cwd.
-    /// Reclaim in-memory direct mail for a pane that left and drop its read receipts.
-    fn purge_pane_mail(&mut self, pane_id: PaneId) {
-        self.mailbox
-            .retain(|m| m.to != MailRecipient::Pane(pane_id));
-        for msg in &mut self.mailbox {
-            msg.read_by.remove(&pane_id);
-        }
-    }
-
     fn follow_active_cwd(&mut self) {
         if let Some(p) = self.panes.get(&self.active_pane) {
             self.cwd = p.cwd.clone();
@@ -302,7 +278,6 @@ impl Workspace {
 pub struct WorkspaceManager {
     next_workspace_id: WorkspaceId,
     next_pane_id: PaneId,
-    next_message_id: MessageId,
     next_barn_seq: u64,
     #[serde(skip)]
     feed_seq: BTreeMap<(WorkspaceId, PaneId), u64>,
@@ -435,8 +410,6 @@ impl WorkspaceManager {
             listening_ports: Vec::new(),
             alive: true,
             launch: None,
-            wake_on_mail: false,
-            wake_sent_for: None,
         };
         let mut panes = BTreeMap::new();
         panes.insert(pane_id, pane);
@@ -452,9 +425,7 @@ impl WorkspaceManager {
             git: None,
             worktrees: Vec::new(),
             prs: Vec::new(),
-            mailbox: VecDeque::new(),
             barn: BTreeMap::new(),
-            whiteboard: Whiteboard::default(),
         };
         self.order.push(ws_id);
         self.workspaces.insert(ws_id, ws);
@@ -527,8 +498,6 @@ impl WorkspaceManager {
                 listening_ports: Vec::new(),
                 alive: true,
                 launch: None,
-                wake_on_mail: false,
-                wake_sent_for: None,
             },
         );
         ws.active_pane = new_id;
@@ -596,7 +565,6 @@ impl WorkspaceManager {
             return Err(format!("workspace {ws_id} not found"));
         };
         ws.panes.remove(&pane_id);
-        ws.purge_pane_mail(pane_id);
         if ws.active_pane == pane_id {
             ws.active_pane = ws.layout.first_leaf();
             ws.follow_active_cwd();
@@ -661,7 +629,6 @@ impl WorkspaceManager {
         let Some(state) = src.panes.remove(&pane) else {
             return Err(format!("pane {pane} not found in workspace {ws}"));
         };
-        src.purge_pane_mail(pane);
         if src.active_pane == pane {
             src.active_pane = src.layout.first_leaf();
             src.follow_active_cwd();
@@ -698,9 +665,7 @@ impl WorkspaceManager {
                     git: None,
                     worktrees: Vec::new(),
                     prs: Vec::new(),
-                    mailbox: VecDeque::new(),
                     barn: BTreeMap::new(),
-                    whiteboard: Whiteboard::default(),
                 };
                 self.order.push(id);
                 self.workspaces.insert(id, new_ws);
@@ -811,176 +776,6 @@ impl WorkspaceManager {
             }
         }
         None
-    }
-
-    pub fn send_mail(
-        &mut self,
-        ws_id: WorkspaceId,
-        from_pane: PaneId,
-        to: MailRecipient,
-        subject: Option<String>,
-        body: String,
-    ) -> Result<MailMessage, String> {
-        if body.trim().is_empty() {
-            return Err("mail body must not be empty".to_string());
-        }
-        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
-            return Err(format!("workspace {ws_id} not found"));
-        };
-        if !ws.panes.contains_key(&from_pane) {
-            return Err(format!(
-                "sender pane {from_pane} not found in workspace {ws_id}"
-            ));
-        }
-        if let MailRecipient::Pane(target) = to {
-            if !ws.panes.contains_key(&target) {
-                return Err(format!(
-                    "recipient pane {target} not found in workspace {ws_id}"
-                ));
-            }
-        }
-
-        self.next_message_id += 1;
-        let msg = MailMessage {
-            id: self.next_message_id,
-            workspace_id: ws_id,
-            from_pane,
-            to,
-            subject: subject.map(|s| cap_utf8(flatten_line(&s), 256)),
-            body: cap_utf8(body, MAX_BODY_BYTES),
-            read_by: BTreeSet::new(),
-        };
-
-        ws.mailbox.push_back(msg.clone());
-        while ws.mailbox.len() > MAX_MESSAGES_PER_WORKSPACE {
-            ws.mailbox.pop_front();
-        }
-
-        // Surface unread ring on recipient pane(s) inside the same workspace.
-        let notif_title = msg
-            .subject
-            .clone()
-            .unwrap_or_else(|| format!("mail from pane {from_pane}"));
-        let notif_body = cap_utf8(msg.body.clone(), 160);
-        match to {
-            MailRecipient::Pane(target) => {
-                if let Some(pane) = ws.panes.get_mut(&target) {
-                    pane.notification = Some(Notification {
-                        title: Some(notif_title),
-                        body: notif_body,
-                    });
-                }
-            }
-            MailRecipient::All => {
-                for (&pid, pane) in &mut ws.panes {
-                    if pid != from_pane {
-                        pane.notification = Some(Notification {
-                            title: Some(notif_title.clone()),
-                            body: notif_body.clone(),
-                        });
-                    }
-                }
-            }
-        }
-
-        self.bump();
-        Ok(msg)
-    }
-
-    pub fn inbox(
-        &self,
-        ws_id: WorkspaceId,
-        pane_id: PaneId,
-        unread_only: bool,
-    ) -> Result<Vec<MailMessage>, String> {
-        let Some(ws) = self.workspaces.get(&ws_id) else {
-            return Err(format!("workspace {ws_id} not found"));
-        };
-        if !ws.panes.contains_key(&pane_id) {
-            return Err(format!("pane {pane_id} not found in workspace {ws_id}"));
-        }
-        let messages = ws
-            .mailbox
-            .iter()
-            .filter(|m| {
-                if unread_only {
-                    m.is_unread_for(pane_id)
-                } else {
-                    m.is_addressed_to(pane_id)
-                }
-            })
-            .cloned()
-            .collect();
-        Ok(messages)
-    }
-
-    pub fn take_unread(
-        &mut self,
-        ws_id: WorkspaceId,
-        pane_id: PaneId,
-        max_bytes: Option<usize>,
-    ) -> Result<Vec<MailMessage>, String> {
-        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
-            return Err(format!("workspace {ws_id} not found"));
-        };
-        if !ws.panes.contains_key(&pane_id) {
-            return Err(format!("pane {pane_id} not found in workspace {ws_id}"));
-        }
-        let mut taken = Vec::new();
-        let mut total = 0usize;
-        for m in ws.mailbox.iter_mut().filter(|m| m.is_unread_for(pane_id)) {
-            total =
-                total.saturating_add(m.subject.as_deref().map_or(0, str::len) + m.body.len() + 160);
-            // the first message is always taken so one mail is always delivered
-            if max_bytes.is_some_and(|max| total > max) && !taken.is_empty() {
-                break;
-            }
-            taken.push(m.clone());
-            m.read_by.insert(pane_id);
-        }
-        if !taken.is_empty() {
-            self.bump();
-        }
-        Ok(taken)
-    }
-
-    pub fn ack_mail(
-        &mut self,
-        ws_id: WorkspaceId,
-        pane_id: PaneId,
-        message_id: MessageId,
-    ) -> Result<(), String> {
-        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
-            return Err(format!("workspace {ws_id} not found"));
-        };
-        if !ws.panes.contains_key(&pane_id) {
-            return Err(format!("pane {pane_id} not found in workspace {ws_id}"));
-        }
-        let Some(msg) = ws.mailbox.iter_mut().find(|m| m.id == message_id) else {
-            return Err(format!(
-                "message {message_id} not found in workspace {ws_id}"
-            ));
-        };
-        if !msg.is_addressed_to(pane_id) {
-            return Err(format!(
-                "message {message_id} is not addressed to pane {pane_id}"
-            ));
-        }
-        msg.read_by.insert(pane_id);
-        self.bump();
-        Ok(())
-    }
-
-    pub fn unread_mail_count(&self, ws_id: WorkspaceId, pane_id: PaneId) -> usize {
-        self.workspaces
-            .get(&ws_id)
-            .map(|ws| {
-                ws.mailbox
-                    .iter()
-                    .filter(|m| m.is_unread_for(pane_id))
-                    .count()
-            })
-            .unwrap_or(0)
     }
 
     fn barn_put(
@@ -1374,11 +1169,6 @@ mod tests {
         assert_eq!(t.stack_height_if_split_down(1), 4);
     }
 
-    fn mail_to(m: &mut WorkspaceManager, ws: WorkspaceId, from: PaneId, to: PaneId) {
-        m.send_mail(ws, from, MailRecipient::Pane(to), None, "hi".into())
-            .unwrap();
-    }
-
     #[test]
     fn move_to_existing_workspace() {
         let mut m = WorkspaceManager::new();
@@ -1444,20 +1234,13 @@ mod tests {
     }
 
     #[test]
-    fn move_purges_mail_and_rekeys_feed() {
+    fn move_rekeys_feed() {
         let mut m = WorkspaceManager::new();
         let (a, p1) = m.create_workspace("a", PathBuf::from("."));
         let p2 = m.split_pane(a, p1, SplitAxis::Horizontal).unwrap();
-        let p3 = m.split_pane(a, p1, SplitAxis::Horizontal).unwrap();
-        mail_to(&mut m, a, p1, p2);
-        mail_to(&mut m, a, p2, p3);
         m.feed_seq.insert((a, p2), 7);
         let (b, _) = m.create_workspace("b", PathBuf::from("."));
         m.move_pane(a, p2, MoveTarget::Workspace(b)).unwrap();
-        let mb = &m.workspace(a).unwrap().mailbox;
-        assert_eq!(mb.len(), 1);
-        assert_eq!(mb[0].to, MailRecipient::Pane(p3));
-        assert!(!mb[0].read_by.contains(&p2));
         assert_eq!(m.feed_seq.get(&(b, p2)), Some(&7));
         assert!(!m.feed_seq.contains_key(&(a, p2)));
     }

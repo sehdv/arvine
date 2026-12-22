@@ -1,4 +1,3 @@
-pub mod board_cli;
 pub mod cli;
 pub mod context_menu;
 pub mod gui;
@@ -8,7 +7,6 @@ pub mod hover;
 pub mod layout;
 pub mod links;
 pub mod logo;
-pub mod mail_view;
 pub mod mcp;
 pub mod menu_state;
 pub mod metrics;

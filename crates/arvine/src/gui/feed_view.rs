@@ -1,4 +1,4 @@
-//! Drawer "Feed" section: tool-use entries (`feed/<pane>/<seq>`) shown apart from barn notes.
+//! Drawer "Feed" section: tool-use entries (`feed/<pane>/<seq>`) shown in the Barn drawer.
 
 use std::collections::BTreeMap;
 

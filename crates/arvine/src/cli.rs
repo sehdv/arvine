@@ -3,36 +3,18 @@ use std::path::{Path, PathBuf};
 
 use arvine_mux::git::inspect_git;
 use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse};
-use arvine_mux::mailbox::{MailRecipient, MessageId};
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
 
-const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body> | arvine mail send [--workspace <ws>] [--from|--pane <pane>] --to <pane|all> [--subject <t>] <body> | arvine mail inbox [--workspace <ws>] [--pane <pane>] [--unread] [--json] | arvine mail ack [--workspace <ws>] [--pane <pane>] <id> | arvine barn ls [--workspace <ws>] [--json] | arvine barn rm [--workspace <ws>] <key> | arvine barn clear [--workspace <ws>] | arvine board set [--workspace <ws>] [--pane <pane>] [--pin] <key> <text> | arvine board reply [--workspace <ws>] [--pane <pane>] <key> <text> | arvine board show [--workspace <ws>] [--json] <key> | arvine board ls [--workspace <ws>] [--json] | arvine board rm [--workspace <ws>] <key> | arvine board clear [--workspace <ws>] | arvine board digest [--workspace <ws>] | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane wake [--workspace <ws>] <pane> <on|off> | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine hook --mail | arvine hook --digest | arvine mcp [--tools base|read|layout] [--max-panes N] [--max-depth N] | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
+const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout] [--max-panes N] [--max-depth N] | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
 
 pub const AGENT_SKILL_MARKDOWN: &str = r#"---
 name: arvine-tools
-description: Coordinate multi-pane agent work inside arvine using the workspace barn, whiteboard, pane mailbox, split controls, and git diff tools.
+description: Coordinate multi-pane agent work inside arvine using split controls, notifications, pane tail and git diff tools.
 ---
 
 # arvine Agent Tools
 
-Every pane spawned by `arvine` receives `ARVINE_HOME`, `ARVINE_WORKSPACE`, and `ARVINE_PANE`. Use the `arvine` CLI directly from your shell to coordinate with sibling panes in the same workspace (the barn and mailbox are in-memory and are lost when arvine exits).
-
-## Workspace Barn (tool-use log, written by the agent hooks)
-- Read what the agents in this workspace have done: `arvine barn ls --json`
-- Remove a stale entry: `arvine barn rm <key>`
-- Clear the barn: `arvine barn clear`
-
-## Workspace Whiteboard (shared notes and discussion)
-- Read the shared notes: `arvine board ls` (add `--json` for scripts), one note with its thread: `arvine board show <key>`
-- Write a decision, path or handoff note (use `--pin` for decisions that must stay): `arvine board set --pin plan "1. parser 2. tests"`
-- Discuss: reply to an existing topic instead of starting a duplicate: `arvine board reply plan "use the queue"`
-- Remove or clear: `arvine board rm <key>`, `arvine board clear`
-
-## Pane Mailbox (directed handoffs & broadcasts)
-- Send to a specific sibling pane: `arvine mail send --to <pane_id> --subject review "ready for checks"`
-- Broadcast to all sibling panes in this workspace: `arvine mail send --to all "build is green"`
-- Check unread messages: `arvine mail inbox --unread --json`
-- Acknowledge a message: `arvine mail ack <msg_id>`
+Every pane spawned by `arvine` receives `ARVINE_HOME`, `ARVINE_WORKSPACE`, and `ARVINE_PANE`. Use the `arvine` CLI directly from your shell to coordinate with sibling panes in the same workspace.
 
 ## Workspace & Git Overview
 - List workspaces and panes: `arvine ls --json`
@@ -84,35 +66,6 @@ pub enum Command {
         title: Option<String>,
         body: String,
     },
-    MailSend {
-        workspace_id: Option<WorkspaceId>,
-        from_pane: Option<PaneId>,
-        to: MailRecipient,
-        subject: Option<String>,
-        body: String,
-    },
-    MailInbox {
-        workspace_id: Option<WorkspaceId>,
-        pane_id: Option<PaneId>,
-        unread_only: bool,
-        json: bool,
-    },
-    MailAck {
-        workspace_id: Option<WorkspaceId>,
-        pane_id: Option<PaneId>,
-        message_id: MessageId,
-    },
-    BarnLs {
-        workspace_id: Option<WorkspaceId>,
-        json: bool,
-    },
-    BarnRm {
-        workspace_id: Option<WorkspaceId>,
-        key: String,
-    },
-    BarnClear {
-        workspace_id: Option<WorkspaceId>,
-    },
     PaneRun {
         workspace_id: Option<WorkspaceId>,
         pane_id: Option<PaneId>,
@@ -128,11 +81,6 @@ pub enum Command {
         enter: bool,
         text: String,
     },
-    PaneWake {
-        workspace_id: Option<WorkspaceId>,
-        pane_id: PaneId,
-        on: bool,
-    },
     PaneTail {
         workspace_id: Option<WorkspaceId>,
         pane_id: PaneId,
@@ -145,10 +93,7 @@ pub enum Command {
     Hook {
         json: bool,
     },
-    HookMail,
-    HookDigest,
     Mcp(crate::mcp::McpOptions),
-    Board(crate::board_cli::BoardCommand),
     HookGate {
         json: bool,
         wait_ms: Option<u64>,
@@ -242,24 +187,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             name: name.join(" "),
         }),
         ["notify", rest @ ..] => parse_notify(rest),
-        ["mail", "send", rest @ ..] => parse_mail_send(rest),
-        ["mail", "inbox", rest @ ..] => parse_mail_inbox(rest),
-        ["mail", "ack", rest @ ..] => parse_mail_ack(rest),
-        ["barn", "ls", rest @ ..] => parse_barn_ls(rest),
-        ["barn", "rm", rest @ ..] => parse_barn_rm(rest),
-        ["barn", "clear", rest @ ..] => parse_barn_clear(rest),
-        ["board", rest @ ..] => crate::board_cli::parse(rest).map(Command::Board),
         ["pane", "run", rest @ ..] => parse_pane_run(rest),
         ["pane", "send", rest @ ..] => parse_pane_send(rest),
-        ["pane", "wake", rest @ ..] => parse_pane_wake(rest),
         ["pane", "tail", rest @ ..] => parse_pane_tail(rest),
         ["diff"] => Ok(Command::Diff { path: None }),
         ["diff", p] if !p.starts_with("--") => Ok(Command::Diff {
             path: Some(PathBuf::from(p)),
         }),
         ["hook", rest @ ..] if rest.contains(&"--gate") => parse_hook_gate(rest),
-        ["hook", rest @ ..] if rest.contains(&"--mail") => Ok(Command::HookMail),
-        ["hook", rest @ ..] if rest.contains(&"--digest") => Ok(Command::HookDigest),
         // Lenient on purpose: a hook must never fail an agent over extra arguments.
         ["hook", rest @ ..] => Ok(Command::Hook {
             json: rest.contains(&"--json"),
@@ -351,153 +286,6 @@ fn parse_notify(rest: &[&str]) -> Result<Command, String> {
     })
 }
 
-fn parse_mail_send(rest: &[&str]) -> Result<Command, String> {
-    let mut workspace_id = None;
-    let mut from_pane = None;
-    let mut to = None;
-    let mut subject = None;
-    let mut body_parts = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i] {
-            "--workspace" => {
-                i += 1;
-                workspace_id = Some(
-                    rest.get(i)
-                        .ok_or_else(|| USAGE.to_string())?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                );
-            }
-            "--from" | "--pane" => {
-                if from_pane.is_some() {
-                    return Err(USAGE.to_string());
-                }
-                i += 1;
-                from_pane = Some(
-                    rest.get(i)
-                        .ok_or_else(|| USAGE.to_string())?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                );
-            }
-            "--to" => {
-                i += 1;
-                let raw = *rest.get(i).ok_or_else(|| USAGE.to_string())?;
-                to = Some(if raw.eq_ignore_ascii_case("all") {
-                    MailRecipient::All
-                } else {
-                    MailRecipient::Pane(raw.parse().map_err(|_| USAGE.to_string())?)
-                });
-            }
-            "--subject" => {
-                i += 1;
-                subject = Some(rest.get(i).ok_or_else(|| USAGE.to_string())?.to_string());
-            }
-            other if other.starts_with('-') => return Err(USAGE.to_string()),
-            word => body_parts.push(word),
-        }
-        i += 1;
-    }
-    let Some(to) = to else {
-        return Err(USAGE.to_string());
-    };
-    let body = body_parts.join(" ");
-    if body.trim().is_empty() {
-        return Err(USAGE.to_string());
-    }
-    Ok(Command::MailSend {
-        workspace_id,
-        from_pane,
-        to,
-        subject,
-        body,
-    })
-}
-
-fn parse_mail_inbox(rest: &[&str]) -> Result<Command, String> {
-    let mut workspace_id = None;
-    let mut pane_id = None;
-    let mut unread_only = false;
-    let mut json = false;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i] {
-            "--workspace" => {
-                i += 1;
-                workspace_id = Some(
-                    rest.get(i)
-                        .ok_or_else(|| USAGE.to_string())?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                );
-            }
-            "--pane" => {
-                i += 1;
-                pane_id = Some(
-                    rest.get(i)
-                        .ok_or_else(|| USAGE.to_string())?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                );
-            }
-            "--unread" => unread_only = true,
-            "--json" => json = true,
-            _ => return Err(USAGE.to_string()),
-        }
-        i += 1;
-    }
-    Ok(Command::MailInbox {
-        workspace_id,
-        pane_id,
-        unread_only,
-        json,
-    })
-}
-
-fn parse_mail_ack(rest: &[&str]) -> Result<Command, String> {
-    let mut workspace_id = None;
-    let mut pane_id = None;
-    let mut message_id = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i] {
-            "--workspace" => {
-                i += 1;
-                workspace_id = Some(
-                    rest.get(i)
-                        .ok_or_else(|| USAGE.to_string())?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                );
-            }
-            "--pane" => {
-                i += 1;
-                pane_id = Some(
-                    rest.get(i)
-                        .ok_or_else(|| USAGE.to_string())?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                );
-            }
-            other if other.starts_with('-') => return Err(USAGE.to_string()),
-            word if message_id.is_none() => {
-                message_id = Some(word.parse().map_err(|_| USAGE.to_string())?);
-            }
-            _ => return Err(USAGE.to_string()),
-        }
-        i += 1;
-    }
-    let Some(message_id) = message_id else {
-        return Err(USAGE.to_string());
-    };
-    Ok(Command::MailAck {
-        workspace_id,
-        pane_id,
-        message_id,
-    })
-}
-
 pub(crate) fn resolve_ws(workspace_id: Option<WorkspaceId>) -> Result<WorkspaceId, String> {
     workspace_id
         .or_else(|| {
@@ -506,77 +294,6 @@ pub(crate) fn resolve_ws(workspace_id: Option<WorkspaceId>) -> Result<WorkspaceI
                 .and_then(|s| s.parse().ok())
         })
         .ok_or_else(|| "specify --workspace or set ARVINE_WORKSPACE".to_string())
-}
-
-fn parse_barn_ls(rest: &[&str]) -> Result<Command, String> {
-    let mut workspace_id = None;
-    let mut json = false;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i] {
-            "--workspace" => {
-                i += 1;
-                workspace_id = Some(
-                    rest.get(i)
-                        .ok_or_else(|| USAGE.to_string())?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                );
-            }
-            "--json" => json = true,
-            _ => return Err(USAGE.to_string()),
-        }
-        i += 1;
-    }
-    Ok(Command::BarnLs { workspace_id, json })
-}
-
-fn parse_barn_rm(rest: &[&str]) -> Result<Command, String> {
-    let mut workspace_id = None;
-    let mut key = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i] {
-            "--workspace" => {
-                i += 1;
-                workspace_id = Some(
-                    rest.get(i)
-                        .ok_or_else(|| USAGE.to_string())?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                );
-            }
-            other if other.starts_with('-') => return Err(USAGE.to_string()),
-            word if key.is_none() => key = Some(word.to_string()),
-            _ => return Err(USAGE.to_string()),
-        }
-        i += 1;
-    }
-    let Some(key) = key else {
-        return Err(USAGE.to_string());
-    };
-    Ok(Command::BarnRm { workspace_id, key })
-}
-
-fn parse_barn_clear(rest: &[&str]) -> Result<Command, String> {
-    let mut workspace_id = None;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i] {
-            "--workspace" => {
-                i += 1;
-                workspace_id = Some(
-                    rest.get(i)
-                        .ok_or_else(|| USAGE.to_string())?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                );
-            }
-            _ => return Err(USAGE.to_string()),
-        }
-        i += 1;
-    }
-    Ok(Command::BarnClear { workspace_id })
 }
 
 fn flag_value<'a>(rest: &[&'a str], i: &mut usize) -> Result<&'a str, String> {
@@ -634,36 +351,6 @@ fn parse_pane_run(rest: &[&str]) -> Result<Command, String> {
         env,
         program: (*program).to_string(),
         args: args.iter().map(|a| a.to_string()).collect(),
-    })
-}
-
-fn parse_pane_wake(rest: &[&str]) -> Result<Command, String> {
-    let (mut workspace_id, mut words, mut i) = (None, Vec::new(), 0);
-    while i < rest.len() {
-        match rest[i] {
-            "--workspace" => {
-                workspace_id = Some(
-                    flag_value(rest, &mut i)?
-                        .parse()
-                        .map_err(|_| USAGE.to_string())?,
-                )
-            }
-            word => words.push(word),
-        }
-        i += 1;
-    }
-    let [pane, state] = words[..] else {
-        return Err(USAGE.to_string());
-    };
-    let on = match state {
-        "on" => true,
-        "off" => false,
-        _ => return Err(USAGE.to_string()),
-    };
-    Ok(Command::PaneWake {
-        workspace_id,
-        pane_id: pane.parse().map_err(|_| USAGE.to_string())?,
-        on,
     })
 }
 
@@ -952,125 +639,6 @@ pub async fn run_ipc_command(home: &Path, cmd: &Command) -> Result<String, Strin
                 .await?;
             Ok(format!("notified workspace {ws_id} pane {p_id}"))
         }
-        Command::MailSend {
-            workspace_id,
-            from_pane,
-            to,
-            subject,
-            body,
-        } => {
-            let (ws_id, from_id) = resolve_ws_pane(*workspace_id, *from_pane)?;
-            match client
-                .send(&IpcCommand::SendMail {
-                    workspace_id: ws_id,
-                    from_pane: from_id,
-                    to: *to,
-                    subject: subject.clone(),
-                    body: body.clone(),
-                })
-                .await?
-            {
-                IpcResponse::MailSent { message } => {
-                    Ok(format!("sent mail #{} in workspace {ws_id}", message.id))
-                }
-                other => Err(format!("unexpected response: {other:?}")),
-            }
-        }
-        Command::MailInbox {
-            workspace_id,
-            pane_id,
-            unread_only,
-            json,
-        } => {
-            let (ws_id, p_id) = resolve_ws_pane(*workspace_id, *pane_id)?;
-            match client
-                .send(&IpcCommand::ReadInbox {
-                    workspace_id: ws_id,
-                    pane_id: p_id,
-                    unread_only: *unread_only,
-                })
-                .await?
-            {
-                IpcResponse::MailInbox { messages } => {
-                    if *json {
-                        serde_json::to_string_pretty(&messages).map_err(|e| e.to_string())
-                    } else {
-                        let mut out = String::new();
-                        for msg in messages {
-                            let subj = msg.subject.as_deref().unwrap_or("-");
-                            out.push_str(&format!(
-                                "#{} from:{} [{}] {}\n",
-                                msg.id, msg.from_pane, subj, msg.body
-                            ));
-                        }
-                        Ok(out)
-                    }
-                }
-                other => Err(format!("unexpected response: {other:?}")),
-            }
-        }
-        Command::MailAck {
-            workspace_id,
-            pane_id,
-            message_id,
-        } => {
-            let (ws_id, p_id) = resolve_ws_pane(*workspace_id, *pane_id)?;
-            client
-                .send(&IpcCommand::AckMail {
-                    workspace_id: ws_id,
-                    pane_id: p_id,
-                    message_id: *message_id,
-                })
-                .await?;
-            Ok(format!("acked mail #{message_id} for pane {p_id}"))
-        }
-        Command::BarnLs { workspace_id, json } => {
-            let ws_id = resolve_ws(*workspace_id)?;
-            match client
-                .send(&IpcCommand::BarnList {
-                    workspace_id: ws_id,
-                })
-                .await?
-            {
-                IpcResponse::BarnEntries { entries } => {
-                    if *json {
-                        serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
-                    } else {
-                        let mut out = String::new();
-                        for e in entries {
-                            out.push_str(&format!("{} (r{}): {}\n", e.key, e.revision, e.value));
-                        }
-                        Ok(out)
-                    }
-                }
-                other => Err(format!("unexpected response: {other:?}")),
-            }
-        }
-        Command::BarnRm { workspace_id, key } => {
-            let ws_id = resolve_ws(*workspace_id)?;
-            client
-                .send(&IpcCommand::BarnDelete {
-                    workspace_id: ws_id,
-                    key: key.clone(),
-                })
-                .await?;
-            Ok(format!("removed barn '{key}' in workspace {ws_id}"))
-        }
-        Command::BarnClear { workspace_id } => {
-            let ws_id = resolve_ws(*workspace_id)?;
-            match client
-                .send(&IpcCommand::BarnClear {
-                    workspace_id: ws_id,
-                })
-                .await?
-            {
-                IpcResponse::BarnCleared { removed } => Ok(format!(
-                    "cleared {removed} barn entries in workspace {ws_id}"
-                )),
-                other => Err(format!("unexpected response: {other:?}")),
-            }
-        }
-        Command::Board(b) => crate::board_cli::run(&client, b).await,
         Command::PaneRun {
             workspace_id,
             pane_id,
@@ -1114,24 +682,6 @@ pub async fn run_ipc_command(home: &Path, cmd: &Command) -> Result<String, Strin
             .await?
         {
             IpcResponse::Ok => Ok(format!("sent to pane {pane_id}")),
-            other => Err(format!("unexpected response: {other:?}")),
-        },
-        Command::PaneWake {
-            workspace_id,
-            pane_id,
-            on,
-        } => match client
-            .send(&IpcCommand::PaneWake {
-                workspace_id: *workspace_id,
-                pane_id: *pane_id,
-                on: *on,
-            })
-            .await?
-        {
-            IpcResponse::Ok => Ok(format!(
-                "wake {} for pane {pane_id}",
-                if *on { "on" } else { "off" }
-            )),
             other => Err(format!("unexpected response: {other:?}")),
         },
         Command::PaneTail {
@@ -1280,17 +830,19 @@ mod consistency_tests {
     }
 
     #[test]
-    fn board_and_digest_routing() {
-        assert!(matches!(p(&["board", "ls"]), Ok(Command::Board(_))));
-        assert_eq!(p(&["hook", "--digest"]), Ok(Command::HookDigest));
-        assert!(p(&["barn", "set", "k", "v"]).is_err());
-    }
-
-    #[test]
-    fn hook_mail_routing() {
-        assert_eq!(p(&["hook", "--mail"]), Ok(Command::HookMail));
-        assert_eq!(p(&["hook", "--mail", "--json"]), Ok(Command::HookMail));
-        assert_eq!(p(&["hook"]), Ok(Command::Hook { json: false }));
+    fn removed_commands_are_rejected_or_lenient() {
+        for gone in [
+            &["board", "ls"][..],
+            &["mail", "inbox"],
+            &["barn", "ls"],
+            &["pane", "wake", "3", "on"],
+        ] {
+            assert_eq!(p(gone), Err(USAGE.to_string()), "{gone:?}");
+        }
+        // hook stays lenient: the retired --mail and --digest flags are plain hook calls.
+        for flags in [&["hook", "--mail"][..], &["hook", "--digest"]] {
+            assert_eq!(p(flags), Ok(Command::Hook { json: false }), "{flags:?}");
+        }
     }
 
     #[test]
@@ -1321,12 +873,6 @@ mod consistency_tests {
         ] {
             assert!(parse_wait_ms(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn mail_send_pane_alias_and_dup() {
-        assert!(p(&["mail", "send", "--pane", "2", "--to", "3", "hi"]).is_ok());
-        assert!(p(&["mail", "send", "--from", "2", "--pane", "2", "--to", "3", "hi"]).is_err());
     }
 
     fn pane_id(s: &str) -> PaneId {
@@ -1416,30 +962,6 @@ mod consistency_tests {
         assert_eq!(text, "ls");
         assert!(p(&["pane", "send"]).is_err());
         assert!(p(&["pane", "send", "x", "hi"]).is_err());
-    }
-
-    #[test]
-    fn pane_wake_parses() {
-        let Ok(Command::PaneWake {
-            workspace_id,
-            pane_id: pid,
-            on,
-        }) = p(&["pane", "wake", "--workspace", "2", "3", "on"])
-        else {
-            panic!("parse failed");
-        };
-        assert_eq!(
-            (workspace_id.is_some(), pid, on),
-            (true, pane_id("3"), true)
-        );
-        let Ok(Command::PaneWake { on, .. }) = p(&["pane", "wake", "3", "off"]) else {
-            panic!("parse failed");
-        };
-        assert!(!on);
-        assert!(p(&["pane", "wake", "3"]).is_err());
-        assert!(p(&["pane", "wake", "3", "maybe"]).is_err());
-        assert!(p(&["pane", "wake", "x", "on"]).is_err());
-        assert!(p(&["pane", "wake", "3", "on", "extra"]).is_err());
     }
 
     #[test]

@@ -5,15 +5,6 @@
     ],
     "PostToolUse": [
       { "matcher": "*", "hooks": [{ "type": "command", "command": "arvine hook" }] }
-    ],
-    "UserPromptSubmit": [
-      { "hooks": [{ "type": "command", "command": "arvine hook --mail" }] }
-    ],
-    "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "arvine hook --digest" }] }
-    ],
-    "Stop": [
-      { "hooks": [{ "type": "command", "command": "arvine hook --mail" }] }
     ]
   }
 }

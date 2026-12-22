@@ -5,7 +5,6 @@ use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage};
 use crate::gui::panels::render_arvine_mark;
 use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
 use crate::gui::ArvineView;
-use crate::mail_view::{rows as mail_rows, unread_count};
 use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
 use crate::shortcuts::{label as chord_label, long_label};
 use crate::terminal_input::AppShortcut;
@@ -25,7 +24,6 @@ enum MenuItem {
     ViewSettings,
     Zen,
     Barn,
-    Whiteboard,
     Diff,
     Quit,
 }
@@ -97,7 +95,6 @@ const SECTIONS: [(&str, &[Row]); 4] = [
                 "Workspace Barn",
                 Some(AppShortcut::ToggleBarn),
             ),
-            (MenuItem::Whiteboard, "✎", "Whiteboard", None),
             (
                 MenuItem::Diff,
                 "±",
@@ -126,7 +123,6 @@ impl ArvineView {
             MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
             MenuItem::Zen => self.toggle_zen_mode(),
             MenuItem::Barn => self.open_overview_page(OverviewPage::Barn, cx),
-            MenuItem::Whiteboard => self.open_overview_page(OverviewPage::Whiteboard, cx),
             MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),
             MenuItem::Quit => cx.quit(),
         }
@@ -145,9 +141,6 @@ impl ArvineView {
             MenuItem::Zen => self.zen_mode,
             MenuItem::Barn => {
                 ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Barn
-            }
-            MenuItem::Whiteboard => {
-                ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Whiteboard
             }
             MenuItem::Diff => {
                 ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Diff
@@ -193,10 +186,6 @@ impl ArvineView {
                 .tooltip(tip_shortcut(t, label, shortcut))
                 .child(glyph)
         };
-        let overview_unread = active_ws.map_or(0, |w| {
-            let all: Vec<_> = w.mailbox.iter().cloned().collect();
-            unread_count(&mail_rows(&all, w.active_pane))
-        });
         let (crumb, agent) = match active_ws {
             Some(w) => {
                 let branch = w
@@ -391,38 +380,24 @@ impl ArvineView {
                         ),
                     )
                     .child(
-                        div()
-                            .relative()
-                            .child(
-                                icon(
-                                    "◫",
-                                    self.overview_mode == OverviewMode::Hidden,
-                                    "tb-overview",
-                                    "Toggle Overview Panel",
-                                    None,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.overview_mode =
-                                            toggle_overview_mode(this.overview_mode, this.zen_mode);
-                                        this.overview_hover = false;
-                                        cx.notify();
-                                    }),
-                                ),
+                        div().relative().child(
+                            icon(
+                                "◫",
+                                self.overview_mode == OverviewMode::Hidden,
+                                "tb-overview",
+                                "Toggle Overview Panel",
+                                None,
                             )
-                            .when(overview_unread > 0, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(2.))
-                                        .right(px(2.))
-                                        .w(px(6.))
-                                        .h(px(6.))
-                                        .rounded(Radius::pill())
-                                        .bg(warm_orange(0xff)),
-                                )
-                            }),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.overview_mode =
+                                        toggle_overview_mode(this.overview_mode, this.zen_mode);
+                                    this.overview_hover = false;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
                     )
                     .when(os == Os::MacOs, |el| el.pr(Space::md()))
                     .children(controls_for(os).into_iter().map(|c| {
