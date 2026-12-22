@@ -1,4 +1,4 @@
-//! Canvas chrome: image paste, agent breakdown, workspace status rings, column pagination.
+//! Canvas chrome: image paste, agent breakdown, column pagination.
 
 use std::time::Duration;
 
@@ -31,24 +31,6 @@ fn breakdown(agents: &[AgentKind]) -> Option<String> {
     })
     .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
-}
-
-/// What a workspace's ring says, most urgent first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WsStatus {
-    Unread,
-    Review,
-    Streaming,
-    Idle,
-}
-
-pub(super) fn ws_status(unread: bool, review: bool, streaming: bool) -> WsStatus {
-    match (unread, review, streaming) {
-        (true, _, _) => WsStatus::Unread,
-        (_, true, _) => WsStatus::Review,
-        (_, _, true) => WsStatus::Streaming,
-        _ => WsStatus::Idle,
-    }
 }
 
 /// `(pages, current page)` for a viewport `view` px wide scrolled `scrolled` of `max` px;
@@ -171,14 +153,6 @@ mod tests {
             Some("3 claude · 1 codex")
         );
         assert_eq!(breakdown(&[Agy]).as_deref(), Some("1 agy"));
-    }
-
-    #[test]
-    fn status_picks_the_most_urgent() {
-        assert_eq!(ws_status(true, true, true), WsStatus::Unread);
-        assert_eq!(ws_status(false, true, true), WsStatus::Review);
-        assert_eq!(ws_status(false, false, true), WsStatus::Streaming);
-        assert_eq!(ws_status(false, false, false), WsStatus::Idle);
     }
 
     #[test]

@@ -168,6 +168,7 @@ async fn stale_workspace_id_still_reaches_a_moved_pane() {
         pane_id: r.p2,
         title: None,
         body: "x".into(),
+        kind: None,
     };
     assert!(matches!(
         r.client.send(&notify).await.unwrap(),
@@ -179,6 +180,7 @@ async fn stale_workspace_id_still_reaches_a_moved_pane() {
         pane_id: 999,
         title: None,
         body: "x".into(),
+        kind: None,
     };
     assert!(r.client.send(&missing).await.is_err());
     let missing_tail = IpcCommand::PaneTail {

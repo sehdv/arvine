@@ -386,6 +386,22 @@ impl Theme {
         with_alpha(self.pick(WARM_YELLOW_HEX, LIGHT_YELLOW_HEX), alpha)
     }
 
+    pub fn ring_needs_input(&self) -> Rgba {
+        with_alpha(self.pick(0xfbbf24, 0xb45309), 0xff)
+    }
+
+    pub fn ring_review(&self) -> Rgba {
+        with_alpha(self.pick(0xc084fc, 0x7e22ce), 0xff)
+    }
+
+    pub fn ring_finished(&self) -> Rgba {
+        with_alpha(self.pick(0x4ade80, 0x15803d), 0xff)
+    }
+
+    pub fn ring_working(&self) -> Rgba {
+        with_alpha(self.pick(0x60a5fa, 0x1d4ed8), 0xff)
+    }
+
     pub fn diff_add_bg(&self) -> Rgba {
         with_alpha(self.pick(DIFF_ADD_HEX, LIGHT_DIFF_ADD_HEX), 0x1a)
     }
@@ -658,6 +674,22 @@ mod tests {
         }
         let (bg, fg) = t.selection();
         assert!(contrast(fg, bg) >= 3.0);
+    }
+
+    #[test]
+    fn ring_colors_stand_out_on_both_sidebars() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let t = themed(appearance);
+            let rings = [
+                t.ring_needs_input(),
+                t.ring_review(),
+                t.ring_finished(),
+                t.ring_working(),
+            ];
+            for color in rings {
+                assert!(contrast(color, t.bg_sidebar()) >= 3.0, "{color:?}");
+            }
+        }
     }
 
     #[test]

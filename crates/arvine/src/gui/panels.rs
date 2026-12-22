@@ -1,7 +1,7 @@
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{canvas, div, point, prelude::*, px, Context, MouseButton, MouseDownEvent, PathBuilder};
 
-use crate::gui::canvas::{agent_breakdown, ws_status, WsStatus};
+use crate::gui::canvas::agent_breakdown;
 use crate::gui::tooltips::tip;
 use crate::gui::{feed_view, icons, ArvineView};
 use crate::palette::{build_palette_entries, filter_palette, MAX_VISIBLE_PALETTE_ITEMS};
@@ -446,6 +446,7 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
+        let in_review = self.workspaces_in_review();
         div()
             .w(px(236.))
             .flex_shrink_0()
@@ -504,7 +505,11 @@ impl ArvineView {
                         let ws_id = ws.id;
                         let ws_name = ws.name.clone();
                         let is_active = Some(ws_id) == active_ws_id;
-                        let has_unread = ws.panes.values().any(|p| p.notification.is_some());
+                        let status = self.status_of(ws, &in_review);
+                        let logo_tip = match status.label() {
+                            Some(state) => format!("{} · {state}", ws.name),
+                            None => ws.name.clone(),
+                        };
                         let branch = ws
                             .git
                             .as_ref()
@@ -514,14 +519,6 @@ impl ArvineView {
                             (g.insertions > 0 || g.deletions > 0)
                                 .then(|| format!("+{} -{}", g.insertions, g.deletions))
                         });
-                        let dot_color = if has_unread {
-                            t.warm_orange(0xff)
-                        } else if is_active {
-                            t.text_primary()
-                        } else {
-                            t.text_muted()
-                        };
-
                         div()
                             .px(Space::sm())
                             .py(px(6.))
@@ -532,9 +529,7 @@ impl ArvineView {
                                 t.bg_card()
                             })
                             .border_1()
-                            .border_color(if has_unread {
-                                t.notify()
-                            } else if is_active {
+                            .border_color(if is_active {
                                 t.border_focus()
                             } else {
                                 t.border()
@@ -572,12 +567,23 @@ impl ArvineView {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(
-                                        div()
-                                            .w(px(6.))
-                                            .h(px(6.))
-                                            .flex_shrink_0()
-                                            .rounded(Radius::pill())
-                                            .bg(dot_color),
+                                        self.ring(
+                                            status,
+                                            div()
+                                                .w(px(22.))
+                                                .h(px(22.))
+                                                .rounded(Radius::sm())
+                                                .bg(t.bg_base())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .font_family("Consolas")
+                                                .text_size(px(10.))
+                                                .text_color(t.text_secondary())
+                                                .child(workspace_initials(&ws.name)),
+                                        )
+                                        .id(("ws-logo", ws_id))
+                                        .tooltip(tip(t, logo_tip)),
                                     )
                                     .child(
                                         div()
@@ -684,14 +690,9 @@ impl ArvineView {
                     .children(workspaces.iter().map(|ws| {
                         let ws_id = ws.id;
                         let is_active = Some(ws_id) == active_ws_id;
-                        let has_unread = ws.panes.values().any(|p| p.notification.is_some());
                         let has_agent = ws.panes.values().any(|p| p.agent.is_some());
                         let is_worktree = ws.worktree_branch.is_some();
-                        let status = ws_status(
-                            has_unread,
-                            in_review.contains(&ws_id),
-                            self.is_streaming(ws),
-                        );
+                        let status = self.status_of(ws, &in_review);
                         let initials = workspace_initials(&ws.name);
                         let micro_badge = has_agent.then_some(icons::SPARKLES);
                         let branch = ws
@@ -712,13 +713,11 @@ impl ArvineView {
                         if let Some(agents) = agent_breakdown(ws) {
                             tip_text.push_str(&format!(" · {agents}"));
                         }
-                        match status {
-                            WsStatus::Review => tip_text.push_str(" · review pending"),
-                            WsStatus::Streaming => tip_text.push_str(" · streaming"),
-                            WsStatus::Unread | WsStatus::Idle => {}
+                        if let Some(state) = status.label() {
+                            tip_text.push_str(&format!(" · {state}"));
                         }
 
-                        div()
+                        let tile = div()
                             .id(("ws-compact", ws_id))
                             .relative()
                             .w(px(32.))
@@ -730,12 +729,10 @@ impl ArvineView {
                                 t.bg_card()
                             })
                             .border_1()
-                            .border_color(match status {
-                                WsStatus::Unread => t.notify(),
-                                WsStatus::Review => t.warm_orange(0xff),
-                                WsStatus::Streaming => t.warm_yellow(0xff),
-                                WsStatus::Idle if is_active => t.border_focus(),
-                                WsStatus::Idle => t.border(),
+                            .border_color(if is_active {
+                                t.border_focus()
+                            } else {
+                                t.border()
                             })
                             .flex()
                             .items_center()
@@ -784,19 +781,8 @@ impl ArvineView {
                                         .rounded(Radius::pill())
                                         .bg(t.diff_add()),
                                 )
-                            })
-                            .when(has_unread, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(-2.))
-                                        .right(px(-2.))
-                                        .w(px(7.))
-                                        .h(px(7.))
-                                        .rounded(Radius::pill())
-                                        .bg(t.warm_orange(0xff)),
-                                )
-                            })
+                            });
+                        self.ring(status, tile)
                     }))
                     .children(self.render_peek_entry(true, cx)),
             )

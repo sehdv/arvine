@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use arvine::cli::{parse_args, run_ipc_command, Command};
 use arvine_mux::ipc::{IpcClient, IpcCommand, IpcServer};
-use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
+use arvine_mux::workspace::{NoticeKind, SplitAxis, WorkspaceManager};
 use tempfile::tempdir;
 
 fn args(items: &[&str]) -> Vec<String> {
@@ -67,8 +67,30 @@ fn cli_parses_gui_and_mux_commands() {
             pane_id: Some(2),
             title: Some("Claude".into()),
             body: "Build finished".into(),
+            kind: None,
         })
     );
+    for (word, kind) in [
+        ("needs-input", NoticeKind::NeedsInput),
+        ("finished", NoticeKind::Finished),
+    ] {
+        assert_eq!(
+            parse_args(&args(&["notify", "--kind", word, "hi"])),
+            Ok(Command::Notify {
+                workspace_id: None,
+                pane_id: None,
+                title: None,
+                body: "hi".into(),
+                kind: Some(kind),
+            })
+        );
+    }
+    for bad in [
+        &["notify", "--kind", "loud", "hi"][..],
+        &["notify", "hi", "--kind"],
+    ] {
+        assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
     assert_eq!(
         parse_args(&args(&["diff", "/repo"])),
         Ok(Command::Diff {
@@ -118,6 +140,7 @@ async fn cli_commands_drive_live_ipc_server_end_to_end() {
             pane_id: Some(1),
             title: Some("Agy".into()),
             body: "Tests green".into(),
+            kind: Some(NoticeKind::NeedsInput),
         },
     )
     .await
@@ -131,6 +154,10 @@ async fn cli_commands_drive_live_ipc_server_end_to_end() {
     assert_eq!(
         parsed[0]["panes"]["1"]["notification"]["body"],
         "Tests green"
+    );
+    assert_eq!(
+        parsed[0]["panes"]["1"]["notification"]["kind"],
+        "needs-input"
     );
 
     let _ = run_ipc_command(

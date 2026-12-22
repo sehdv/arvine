@@ -236,6 +236,7 @@ async fn ipc_server_authenticates_and_drives_workspace_commands_end_to_end() {
             pane_id,
             title: Some("Claude".into()),
             body: "Waiting for input".into(),
+            kind: None,
         })
         .await
         .unwrap();

@@ -20,7 +20,7 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 - **Pull requests**: the open pull requests of the active workspace's repository, each with its check state (passing, failing, pending or none) and draft flag; click one to open it in the browser. This needs GitHub's command-line tool installed and signed in.
 - **Git diff**: live branch and `+insertions / -deletions` counters in the sidebar, and a diff view of changed files with a button that shows a file in your file explorer. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the workspace and its git status in step with where the shell actually is.
 - **Agent activity**: a per-workspace barn, the hook-fed log of tool use. Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for the CLI.
-- **Sidebar status**: each workspace's ring shows, most urgent first, an unread notification, a pending review or streaming output, and the sidebar counts the agents running in it (claude, codex, agy).
+- **Sidebar status**: a pulsing ring around each workspace logo shows, most urgent first, that a pane needs input (amber), a review is waiting (purple), a pane finished (green) or a pane is working (blue); no ring means idle. The tooltip says the state in words, and the sidebar counts the agents running (claude, codex, agy).
 - **Pane pages**: when pane columns overflow the window, dots at the bottom of the canvas jump between pages.
 - **View and review**: the View button at the bottom left picks the appearance (Dark by default, Light, or Auto to follow the system), surface material and opacity; the app menu's Review entry picks the [Code Peek](#code-peek-review-gate) mode.
 - **Image paste**: pasting when the clipboard holds an image and no text saves it as a PNG in the system temp directory and types its path into the pane.
@@ -127,7 +127,7 @@ arvine close <ws> <pane>                                            # Close a pa
 arvine move <ws> <pane> --to <ws>                                   # Move a pane to another workspace (its program keeps running)
 arvine detach <ws> <pane> [--name <n>]                              # Move a pane into its own new workspace
 arvine rename <ws> <name>                                           # Rename a workspace (trimmed, at most 48 characters)
-arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body>
+arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] [--kind needs-input|finished] <body>
 arvine hook --gate --check <command> [--wait N] [--json]          # Let a command allow or deny a tool call: it gets the hook JSON on stdin, exit 0 allows, any other exit denies with its output as the reason; a timeout or error allows
 arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] # Run a stdio MCP server exposing pane tools; --tools picks the tool tier; --allow lists a program an agent may launch (repeatable); --max-panes (default 8) and --max-depth (default 3) bound the panes an agent may spawn
 arvine mcp --tools launch --allow <cmd> # Launch tier (also --tools all, which adds run and run_batch): --allow is repeatable and lists each program an agent may start; the GUI asks you before the first launch of each
@@ -137,6 +137,19 @@ arvine skill                                                        # Print agen
 arvine shell-init zsh                                               # Print a prompt snippet that reports the directory (also: bash, fish, powershell)
 ```
 
+
+### Agent notifications
+
+`arvine notify` marks the calling pane (`ARVINE_WORKSPACE` and `ARVINE_PANE` are already set). Without `--kind`, and for terminal notification sequences, wording such as "permission", "approve" or "waiting for your input" counts as `needs-input`; anything else is `finished`. To wire an agent's notification and stop hooks, add to its settings (Claude Code shown):
+
+```json
+{
+  "hooks": {
+    "Notification": [{ "hooks": [{ "type": "command", "command": "arvine notify --kind needs-input \"Claude needs input\"" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "arvine notify --kind finished \"Claude finished\"" }] }]
+  }
+}
+```
 
 ### MCP server
 
