@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use arvine_mux::barn::BarnEntry;
-use gpui::{div, prelude::*, px, Context, MouseButton};
+use gpui::{div, prelude::*, px, Context, Div, MouseButton};
 
 use crate::gui::{icons, ArvineView};
 use crate::theme::{Radius, Space, Theme};
@@ -160,6 +160,18 @@ pub fn toggle_filter(current: Option<u64>, clicked: Option<u64>) -> Option<u64> 
 }
 
 /// The drawer's "Feed" section; `None` when there is nothing to show.
+/// A long (MCP) tool name ellipsizes here so the row's summary keeps its width.
+fn tool_chip(t: Theme, tool: String) -> Div {
+    div()
+        .max_w(px(110.))
+        .truncate()
+        .px(px(4.))
+        .rounded(Radius::sm())
+        .bg(t.bg_base())
+        .text_color(t.warm_orange(0xff))
+        .child(tool)
+}
+
 pub(super) fn render_feed_section(
     t: Theme,
     rows: &[FeedRow],
@@ -249,19 +261,12 @@ pub(super) fn render_feed_section(
                     .gap(Space::xs())
                     .font_family("Consolas")
                     .child(icons::icon(r.outcome.icon(), 12., r.outcome.color(t)))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(4.))
-                            .rounded(Radius::sm())
-                            .bg(t.bg_base())
-                            .text_color(t.warm_orange(0xff))
-                            .child(r.tool),
-                    )
+                    .child(tool_chip(t, r.tool))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
+                            .overflow_hidden()
                             .text_color(t.text_secondary())
                             .child(r.summary),
                     )
@@ -315,6 +320,15 @@ mod tests {
     fn ev(key: &str, tool: &str, outcome: &str) -> BarnEntry {
         let v = format!(r#"{{"tool":"{tool}","summary":"s","outcome":"{outcome}","at_ms":1}}"#);
         entry(key, &v)
+    }
+
+    #[test]
+    fn long_tool_names_are_capped_and_ellipsized() {
+        let t = Theme::from_frosted(false);
+        let mut chip = tool_chip(t, "mcp__server__a_very_long_tool_name".into());
+        let style = chip.style();
+        assert_eq!(style.max_size.width, Some(px(110.).into()));
+        assert!(style.text.text_overflow.is_some());
     }
 
     #[test]
