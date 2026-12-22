@@ -155,11 +155,13 @@ dependencies = [
  "embed-resource",
  "gpui",
  "gpui_platform",
+ "image",
  "png",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "unicode-width",
 ]
 
 [[package]]

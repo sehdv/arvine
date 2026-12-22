@@ -40,11 +40,7 @@ fn pane_card_is_not_rounded() {
 #[test]
 fn pane_body_has_no_scrollbar() {
     let src = read("src/gui/mod.rs");
-    let body = between(
-        &src,
-        "div().id((\"pane-scroll\", pid))",
-        ".children(rendered_rows)",
-    );
+    let body = between(&src, "div().id((\"pane-scroll\", pid))", ".child(terminal)");
     assert!(
         body.contains(".scrollbar_width(px(0.))"),
         "pane body must hide scrollbar"

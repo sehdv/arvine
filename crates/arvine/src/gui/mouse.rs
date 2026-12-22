@@ -1,16 +1,12 @@
 //! Mouse input glue for terminal panes. Pure logic lives in the sibling modules.
 
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::rc::Rc;
-
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
 use gpui::{
-    div, font, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context, Div, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful,
-    Window,
+    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful, Window,
 };
 
+use super::terminal_element::{highlight_segments, Grids, Segment};
 use super::ArvineView;
 use crate::context_menu::{menu_entries, MenuAction};
 use crate::links::link_at;
@@ -18,103 +14,51 @@ use crate::selection::{char_at_col, select_all, word_range, Pos, Selection};
 use crate::theme::{Radius, Space, Theme};
 use crate::wheel::{wheel_to_lines, WheelDelta};
 
-/// Row height of the pane text (`text_xs` line height).
-const ROW_PX: f32 = 16.0;
-const FALLBACK_CELL_PX: f32 = 7.2;
-
 #[derive(Default)]
 pub(super) struct MouseState {
     pub selection: Option<(PaneId, Selection)>,
     /// Open right-click menu: workspace, pane and window position.
     context_menu: Option<(WorkspaceId, PaneId, Point<Pixels>)>,
     dragging: bool,
-    /// Text-area bounds per pane, written during prepaint by the pane's canvas.
-    pub bounds: Rc<RefCell<BTreeMap<PaneId, Bounds<Pixels>>>>,
-    cell_px: Cell<f32>,
+    /// Painted cell grid per pane, written by the terminal element.
+    pub bounds: Grids,
     /// Link under the pointer: pane, row and char index.
     hover: Option<(PaneId, usize, usize)>,
 }
 
 impl MouseState {
-    /// Highlighted row: plain text split into before / selected / after.
-    pub fn row_override(
+    /// Highlighted row when it holds the selection or the hovered link.
+    pub fn row_highlight(
         &self,
         pid: PaneId,
         row: usize,
         line: &str,
         t: &Theme,
-    ) -> Option<AnyElement> {
-        let chars: Vec<char> = line.chars().collect();
-        let in_range =
-            |r: Option<(usize, usize)>, i: usize| r.is_some_and(|(a, b)| (a..b).contains(&i));
+    ) -> Option<Vec<Segment>> {
         let sel = self
             .selection
             .as_ref()
             .filter(|(p, _)| *p == pid)
-            .and_then(|(_, s)| s.row_span(row, chars.len()));
+            .and_then(|(_, s)| s.row_span(row, line.chars().count()));
         let link = self
             .hover
             .filter(|(p, r, _)| *p == pid && *r == row)
             .and_then(|(_, _, i)| link_at(line, i))
             .map(|l| (l.start, l.end));
-        if sel.is_none() && link.is_none() {
-            return None;
-        }
-        // Group consecutive chars with the same (selected, underlined) look into one run.
-        let mut runs: Vec<(bool, bool, String)> = Vec::new();
-        for (i, ch) in chars.iter().enumerate() {
-            let look = (in_range(sel, i), in_range(link, i));
-            match runs.last_mut() {
-                Some((s, u, text)) if (*s, *u) == look => text.push(*ch),
-                _ => runs.push((look.0, look.1, ch.to_string())),
-            }
-        }
-        let mut row_el = div()
-            .flex()
-            .flex_row()
-            .whitespace_nowrap()
-            .text_color(t.text_primary());
-        for (selected, underlined, text) in runs {
-            let mut run = div().child(text);
-            if selected {
-                run = run.bg(t.border_focus()).text_color(t.bg_base());
-            }
-            if underlined {
-                run = run.underline();
-            }
-            row_el = row_el.child(run);
-        }
-        Some(row_el.into_any_element())
+        (sel.is_some() || link.is_some()).then(|| highlight_segments(line, sel, link, t))
     }
-}
-
-/// Invisible child that records the pane text area so pixels map to cells.
-fn mouse_bounds_probe(
-    store: &Rc<RefCell<BTreeMap<PaneId, Bounds<Pixels>>>>,
-    pid: PaneId,
-) -> impl IntoElement {
-    let store = Rc::clone(store);
-    gpui::canvas(
-        move |b, _, _| {
-            store.borrow_mut().insert(pid, b);
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .size_full()
 }
 
 /// Attach every mouse handler a terminal pane needs to its scroll area.
 pub(super) fn wire_pane_mouse(
     el: Stateful<Div>,
     pid: PaneId,
-    bounds: &Rc<RefCell<BTreeMap<PaneId, Bounds<Pixels>>>>,
     cx: &mut Context<ArvineView>,
 ) -> Stateful<Div> {
     el.on_scroll(cx.listener(move |this, ev, _, cx| this.wheel_pane(pid, ev, cx)))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, ev, w, cx| this.mouse_down_left(pid, ev, w, cx)),
+            cx.listener(move |this, ev, _, cx| this.mouse_down_left(pid, ev, cx)),
         )
         .on_mouse_down(
             MouseButton::Right,
@@ -129,7 +73,7 @@ pub(super) fn wire_pane_mouse(
                 this.paste_clipboard(cx);
             }),
         )
-        .on_mouse_move(cx.listener(move |this, ev, w, cx| this.mouse_move(pid, ev, w, cx)))
+        .on_mouse_move(cx.listener(move |this, ev, _, cx| this.mouse_move(pid, ev, cx)))
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.mouse_up_left(cx)),
@@ -138,8 +82,6 @@ pub(super) fn wire_pane_mouse(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.mouse_up_left(cx)),
         )
-        .relative()
-        .child(mouse_bounds_probe(bounds, pid))
 }
 
 impl ArvineView {
@@ -170,28 +112,11 @@ impl ArvineView {
         cx.notify();
     }
 
-    fn cell_px(&self, window: &Window) -> f32 {
-        let cached = self.mouse.cell_px.get();
-        if cached > 0.0 {
-            return cached;
-        }
-        let ts = window.text_system();
-        let w = ts
-            .advance(ts.resolve_font(&font("Consolas")), px(12.), 'm')
-            .map_or(FALLBACK_CELL_PX, |s| f32::from(s.width));
-        let w = if w > 1.0 { w } else { FALLBACK_CELL_PX };
-        self.mouse.cell_px.set(w);
-        w
-    }
-
     /// Snapshot row and char index under a window point, clamped into the pane.
-    fn pos_at(&self, pid: PaneId, at: Point<Pixels>, window: &Window) -> Option<Pos> {
+    fn pos_at(&self, pid: PaneId, at: Point<Pixels>) -> Option<Pos> {
         let snap = self.cached_snapshots.get(&pid).map(|(_, s)| s.clone())?;
-        let b = *self.mouse.bounds.borrow().get(&pid)?;
-        let x = f32::from(at.x - b.origin.x) - Space::SM;
-        let y = f32::from(at.y - b.origin.y) - Space::SM;
-        let row = ((y / ROW_PX).floor().max(0.0) as usize).min(snap.lines.len().saturating_sub(1));
-        let col = (x / self.cell_px(window)).floor().max(0.0) as usize;
+        let (row, col) = self.mouse.bounds.borrow().get(&pid)?.cell_at(at);
+        let row = row.min(snap.lines.len().saturating_sub(1));
         let line = snap.lines.get(row).map_or("", String::as_str);
         Some(Pos {
             row,
@@ -203,10 +128,9 @@ impl ArvineView {
         &mut self,
         pid: PaneId,
         ev: &MouseDownEvent,
-        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pos) = self.pos_at(pid, ev.position, window) else {
+        let Some(pos) = self.pos_at(pid, ev.position) else {
             return;
         };
         if ev.modifiers.control {
@@ -253,13 +177,7 @@ impl ArvineView {
     }
 
     /// Focus follows the mouse; never during a divider drag or a selection.
-    pub(super) fn mouse_move(
-        &mut self,
-        pid: PaneId,
-        ev: &MouseMoveEvent,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn mouse_move(&mut self, pid: PaneId, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let selecting = self.mouse.dragging || ev.pressed_button.is_some();
         let active = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -273,7 +191,7 @@ impl ArvineView {
             self.focus_pane_by_id(pid);
             cx.notify();
         }
-        let Some(pos) = self.pos_at(pid, ev.position, window) else {
+        let Some(pos) = self.pos_at(pid, ev.position) else {
             return;
         };
         if !self.mouse.dragging || ev.pressed_button != Some(MouseButton::Left) {
@@ -313,9 +231,18 @@ impl ArvineView {
     }
 
     pub(super) fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+        let item = cx.read_from_clipboard();
+        if let Some(text) = item.as_ref().and_then(|i| i.text()) {
             self.mouse.selection = None;
             self.write_active_pty_each(|s| crate::paste::paste_bytes(&text, s.bracketed_paste()));
+        } else if let Some(image) = item.and_then(|i| {
+            i.into_entries().find_map(|e| match e {
+                gpui::ClipboardEntry::Image(image) => Some(image),
+                _ => None,
+            })
+        }) {
+            self.mouse.selection = None;
+            self.paste_image(image, cx);
         }
         cx.notify();
     }

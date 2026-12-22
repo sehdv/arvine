@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use arvine_mux::review::ReviewMode;
 use gpui::{px, rgba, Pixels, Rgba, WindowBackgroundAppearance};
 use serde::{Deserialize, Serialize};
 
@@ -51,10 +52,6 @@ impl Radius {
 
 pub const DEFAULT_OPACITY_PCT: u8 = 36;
 
-fn default_opacity_pct() -> u8 {
-    DEFAULT_OPACITY_PCT
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassStyle {
     #[default]
@@ -62,13 +59,25 @@ pub enum GlassStyle {
     Liquid,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditorChoice {
+    #[default]
+    SystemDefault,
+    VsCode,
+    Cursor,
+    Zed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiPrefs {
     pub frosted: bool,
-    #[serde(default = "default_opacity_pct")]
     pub opacity_pct: u8,
-    #[serde(default)]
     pub glass_style: GlassStyle,
+    pub review_mode: ReviewMode,
+    pub require_deny_reason: bool,
+    pub auto_execute_approved: bool,
+    pub preferred_editor: EditorChoice,
 }
 
 impl Default for UiPrefs {
@@ -77,6 +86,10 @@ impl Default for UiPrefs {
             frosted: false,
             opacity_pct: DEFAULT_OPACITY_PCT,
             glass_style: GlassStyle::FrostedLiquid,
+            review_mode: ReviewMode::No,
+            require_deny_reason: true,
+            auto_execute_approved: true,
+            preferred_editor: EditorChoice::SystemDefault,
         }
     }
 }
@@ -89,6 +102,11 @@ pub struct Theme {
     pub frosted: bool,
     pub opacity_pct: u8,
     pub glass_style: GlassStyle,
+    // Not visual: carried so that saving through `to_prefs` never resets them.
+    pub review_mode: ReviewMode,
+    pub require_deny_reason: bool,
+    pub auto_execute_approved: bool,
+    pub preferred_editor: EditorChoice,
 }
 
 // Structural pure-neutral hex colors (strictly R == G == B).
@@ -118,11 +136,10 @@ const DIFF_HUNK_HEX: u32 = 0xa3a3a3;
 
 impl Theme {
     pub fn from_frosted(frosted: bool) -> Self {
-        Self {
+        Self::from_prefs(UiPrefs {
             frosted,
-            opacity_pct: DEFAULT_OPACITY_PCT,
-            glass_style: GlassStyle::FrostedLiquid,
-        }
+            ..UiPrefs::default()
+        })
     }
 
     pub fn from_prefs(prefs: UiPrefs) -> Self {
@@ -130,6 +147,10 @@ impl Theme {
             frosted: prefs.frosted,
             opacity_pct: prefs.opacity_pct.min(100),
             glass_style: prefs.glass_style,
+            review_mode: prefs.review_mode,
+            require_deny_reason: prefs.require_deny_reason,
+            auto_execute_approved: prefs.auto_execute_approved,
+            preferred_editor: prefs.preferred_editor,
         }
     }
 
@@ -138,6 +159,10 @@ impl Theme {
             frosted: self.frosted,
             opacity_pct: self.opacity_pct.min(100),
             glass_style: self.glass_style,
+            review_mode: self.review_mode,
+            require_deny_reason: self.require_deny_reason,
+            auto_execute_approved: self.auto_execute_approved,
+            preferred_editor: self.preferred_editor,
         }
     }
 
@@ -300,7 +325,16 @@ pub fn load_ui_prefs(home: &Path) -> UiPrefs {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return UiPrefs::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let Ok(file) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+        return UiPrefs::default();
+    };
+    // Apply one field at a time so an invalid value costs only that field.
+    file.into_iter()
+        .fold(UiPrefs::default(), |prefs, (key, value)| {
+            let mut next = serde_json::json!(prefs);
+            next[key] = value;
+            serde_json::from_value(next).unwrap_or(prefs)
+        })
 }
 
 pub fn save_ui_prefs(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
@@ -309,4 +343,52 @@ pub fn save_ui_prefs(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(prefs).map_err(|e| format!("serialize ui prefs: {e}"))?;
     std::fs::write(home.join("ui.json"), json).map_err(|e| format!("write ui.json: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_prefs_file_gets_review_and_editor_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("ui.json"), r#"{"frosted":true}"#).expect("write");
+        let prefs = load_ui_prefs(dir.path());
+        assert!(prefs.frosted && prefs.require_deny_reason && prefs.auto_execute_approved);
+        assert_eq!(prefs.review_mode, ReviewMode::No);
+        assert_eq!(prefs.preferred_editor, EditorChoice::SystemDefault);
+    }
+
+    #[test]
+    fn partial_or_invalid_fields_keep_the_other_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |json: &str| {
+            std::fs::write(dir.path().join("ui.json"), json).expect("write");
+            load_ui_prefs(dir.path())
+        };
+        let heavy = UiPrefs {
+            review_mode: ReviewMode::Heavy,
+            ..UiPrefs::default()
+        };
+        let mut saved = serde_json::json!(heavy);
+        saved.as_object_mut().expect("object").remove("frosted");
+        assert_eq!(load(&saved.to_string()), heavy);
+        saved["glass_style"] = "Nope".into();
+        saved["opacity_pct"] = 900.into();
+        assert_eq!(load(&saved.to_string()), heavy);
+    }
+
+    #[test]
+    fn non_default_prefs_survive_theme_and_disk_round_trip() {
+        let prefs = UiPrefs {
+            review_mode: ReviewMode::Heavy,
+            require_deny_reason: false,
+            auto_execute_approved: false,
+            preferred_editor: EditorChoice::Zed,
+            ..UiPrefs::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        save_ui_prefs(dir.path(), &Theme::from_prefs(prefs).to_prefs()).expect("save");
+        assert_eq!(load_ui_prefs(dir.path()), prefs);
+    }
 }

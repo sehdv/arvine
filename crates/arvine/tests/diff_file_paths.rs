@@ -18,6 +18,24 @@ mod gui {
         }
     }
 
+    pub mod wiring {
+        use super::diff_view::ParsedDiffLine;
+        use gpui::{AnyView, App, Window};
+        use std::rc::Rc;
+
+        pub fn changed_lines(_: &[ParsedDiffLine]) -> Rc<Vec<ParsedDiffLine>> {
+            Rc::default()
+        }
+
+        pub fn peek_tip(
+            t: crate::theme::Theme,
+            path: String,
+            _: Rc<Vec<ParsedDiffLine>>,
+        ) -> impl Fn(&mut Window, &mut App) -> AnyView {
+            super::tooltips::tip(t, path)
+        }
+    }
+
     pub struct ArvineView {
         pub theme: crate::theme::Theme,
         pub selected_diff_file: Option<String>,
