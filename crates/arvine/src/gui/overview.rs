@@ -39,6 +39,18 @@ pub enum Section {
     Barn,
 }
 
+impl Section {
+    /// Index among the Home scroll area's direct children, dividers included.
+    pub(super) fn home_child(self) -> usize {
+        match self {
+            Self::Diff => 0,
+            Self::Worktrees => 2,
+            Self::Prs => 4,
+            Self::Barn => 6,
+        }
+    }
+}
+
 /// Every right-side panel starts below the pane headers (1px pane border + header), leaving
 /// them the same gap it leaves to the status bar.
 const PANEL_GAP_PX: f32 = 10.0;
@@ -263,6 +275,8 @@ impl ArvineView {
             self.overview_expanded.insert(section);
             self.overview_hover = false; // open, never toggle shut
             self.open_overview_page(OverviewPage::Home, cx);
+            self.overview_scroll
+                .scroll_to_top_of_item(section.home_child());
         }
         cx.notify();
     }
@@ -340,6 +354,7 @@ impl ArvineView {
             .min_h(px(0.))
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.overview_scroll)
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
@@ -403,7 +418,7 @@ impl ArvineView {
                                         div()
                                             .flex_1()
                                             .min_w(px(0.))
-                                            .overflow_hidden()
+                                            .truncate()
                                             .font_family("Consolas")
                                             .text_color(t.text_primary())
                                             .child(f.path.clone()),
@@ -581,8 +596,7 @@ impl ArvineView {
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
+                                        .truncate()
                                         .text_color(t.text_primary())
                                         .child(format!("#{} {}", pr.number, pr.title)),
                                 )
@@ -661,6 +675,8 @@ impl ArvineView {
                                     .child(
                                         div()
                                             .flex_shrink_0()
+                                            .max_w(px(120.))
+                                            .truncate()
                                             .font_family("Consolas")
                                             .text_color(warm_orange(0xff))
                                             .child(r.tool.clone()),
@@ -669,8 +685,7 @@ impl ArvineView {
                                         div()
                                             .flex_1()
                                             .min_w(px(0.))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
+                                            .truncate()
                                             .text_color(t.text_muted())
                                             .child(r.summary.clone()),
                                     )
@@ -760,8 +775,7 @@ impl ArvineView {
                                             div()
                                                 .flex_1()
                                                 .min_w(px(0.))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
+                                                .truncate()
                                                 .text_color(if active {
                                                     t.text_primary()
                                                 } else {
@@ -956,6 +970,17 @@ mod tests {
             PANEL_BOTTOM_PX - STATUS_BAR_PX
         );
         assert!(PANEL_TOP_PX > header_bottom);
+    }
+
+    #[test]
+    fn sections_map_to_every_other_home_child_in_order() {
+        let sections = [
+            Section::Diff,
+            Section::Worktrees,
+            Section::Prs,
+            Section::Barn,
+        ];
+        assert_eq!(sections.map(Section::home_child), [0, 2, 4, 6]);
     }
 
     #[test]

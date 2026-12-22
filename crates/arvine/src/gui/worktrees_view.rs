@@ -155,6 +155,8 @@ impl ArvineView {
         self.overview_expanded.insert(Section::Worktrees);
         self.worktree_input = Some(WorktreeInput::default());
         self.worktree_status = None;
+        self.overview_scroll
+            .scroll_to_top_of_item(Section::Worktrees.home_child());
         cx.notify();
     }
 
@@ -716,8 +718,11 @@ impl ArvineView {
                                     .flex_row()
                                     .items_center()
                                     .gap(Space::xs())
+                                    .overflow_hidden()
                                     .child(
                                         div()
+                                            .min_w(px(0.))
+                                            .truncate()
                                             .font_family("Consolas")
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(t.text_primary())
@@ -726,6 +731,7 @@ impl ArvineView {
                                     .when(is_main, |el| {
                                         el.child(
                                             div()
+                                                .flex_shrink_0()
                                                 .px(px(5.))
                                                 .rounded(Radius::pill())
                                                 .bg(t.bg_base())
@@ -737,6 +743,7 @@ impl ArvineView {
                                     .when(is_open, |el| {
                                         el.child(
                                             div()
+                                                .flex_shrink_0()
                                                 .px(px(5.))
                                                 .rounded(Radius::pill())
                                                 .bg(t.bg_base())
@@ -748,6 +755,7 @@ impl ArvineView {
                                     .when(wt.prunable, |el| {
                                         el.child(
                                             div()
+                                                .flex_shrink_0()
                                                 .px(px(5.))
                                                 .rounded(Radius::pill())
                                                 .bg(t.bg_base())
@@ -758,6 +766,7 @@ impl ArvineView {
                                     })
                                     .children(badges.into_iter().map(|a| {
                                         div()
+                                            .flex_shrink_0()
                                             .px(px(5.))
                                             .rounded(Radius::pill())
                                             .bg(t.bg_base())
@@ -769,6 +778,7 @@ impl ArvineView {
                             .when_some(status, |el, status| {
                                 el.child(
                                     div()
+                                        .truncate()
                                         .font_family("Consolas")
                                         .text_size(px(10.))
                                         .text_color(t.text_secondary())
