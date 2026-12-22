@@ -1,5 +1,6 @@
 //! In-process versions of the common read-only commands, reading through [`RamCache`].
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -84,16 +85,8 @@ impl Out {
         if self.full {
             return false;
         }
-        let room = MAX_OUTPUT - self.text.len();
-        if self.lines == MAX_LINES || line.len() >= room {
-            let mut end = line.len().min(room);
-            while !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            if self.lines < MAX_LINES {
-                self.text.push_str(&line[..end]);
-                self.text.push('\n');
-            }
+        // Whole lines only: a cut line can lose the text that marks its secret.
+        if self.lines == MAX_LINES || line.len() >= MAX_OUTPUT - self.text.len() {
             self.text.push_str("[output truncated]\n");
             self.full = true;
             return false;
@@ -142,7 +135,7 @@ impl Ctx<'_> {
     }
 
     fn text(&self, file: &str) -> Result<String, String> {
-        Ok(String::from_utf8_lossy(&self.read(file)?).into_owned())
+        Ok(decode(&self.read(file)?).into_owned())
     }
 
     /// Entries under `root` (itself included) in name order, symlinks not followed,
@@ -183,6 +176,48 @@ impl Ctx<'_> {
             Ok((entry, shown))
         }))
     }
+}
+
+type Unit = fn([u8; 2]) -> u16;
+
+/// The UTF-16 byte order named by a BOM.
+fn bom(bytes: &[u8]) -> Option<Unit> {
+    match bytes {
+        [0xff, 0xfe, ..] => Some(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => Some(u16::from_be_bytes),
+        _ => None,
+    }
+}
+
+fn utf16(bytes: &[u8], unit: Unit) -> String {
+    let units = bytes
+        .chunks(2)
+        .map(|c| unit([c[0], c.get(1).copied().unwrap_or(0)]));
+    char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
+
+/// Text as it must be redacted: UTF-16 with a BOM decoded, and NULs dropped so that
+/// UTF-16 without one, or after other text, cannot hide a secret between them.
+pub fn decode(bytes: &[u8]) -> Cow<'_, str> {
+    let text = match bom(bytes) {
+        Some(unit) => Cow::Owned(utf16(&bytes[2..], unit)),
+        None => String::from_utf8_lossy(bytes),
+    };
+    if text.contains('\0') {
+        text.replace('\0', "").into()
+    } else {
+        text
+    }
+}
+
+/// Whether `path` names a file that holds nothing but credentials.
+pub fn is_credentials_file(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    // Windows opens `auth.json.` as `auth.json`.
+    let name = name.trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case("auth.json") || name.eq_ignore_ascii_case(".credentials.json")
 }
 
 fn regex(pattern: &str, ignore_case: bool) -> Result<Regex, String> {
@@ -257,15 +292,12 @@ fn search(
     list: bool,
     out: &mut Out,
 ) -> io::Result<Option<&'static str>> {
-    let unit: Option<fn([u8; 2]) -> u16> = match reader.fill_buf()? {
-        [0xff, 0xfe, ..] => Some(u16::from_le_bytes),
-        [0xfe, 0xff, ..] => Some(u16::from_be_bytes),
-        _ => None,
-    };
+    let unit = bom(reader.fill_buf()?);
     if unit.is_some() {
         reader.consume(2);
     }
     let (mut raw, mut number, mut cut) = (Vec::new(), 1, None);
+    let mut continued = false;
     loop {
         raw.clear();
         let line = match unit {
@@ -281,13 +313,7 @@ fn search(
                         break;
                     }
                 }
-                let units = raw
-                    .chunks(2)
-                    .map(|c| unit([c[0], c.get(1).copied().unwrap_or(0)]));
-                char::decode_utf16(units)
-                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-                    .collect::<String>()
-                    .into()
+                utf16(&raw, unit).into()
             }
         };
         if raw.is_empty() {
@@ -306,10 +332,19 @@ fn search(
                 out.push(shown);
                 return Ok(cut);
             }
+            // The rest of a cut line may start inside a secret.
+            let text = if is_credentials_file(shown) {
+                "[redacted]"
+            } else if continued {
+                "[truncated]"
+            } else {
+                text
+            };
             if !out.push(&format!("{shown}:{number}:{text}")) {
                 return Ok(cut);
             }
         }
+        continued = !ended;
         if ended {
             number += 1;
         } else if raw.len() >= MAX_LINE {
@@ -432,13 +467,20 @@ fn diff(ctx: &Ctx, _: &str, rest: &[&str], out: &mut Out) -> Result<(), String> 
         return Ok(());
     }
     // Lossy decoding could make different bytes look equal.
-    let (Ok(old), Ok(new)) = (std::str::from_utf8(&old), std::str::from_utf8(&new)) else {
-        out.push(&format!("Binary files {a} and {b} differ"));
+    let text = |bytes| match std::str::from_utf8(bytes) {
+        Err(_) if bom(bytes).is_none() => None,
+        _ => Some(decode(bytes)),
+    };
+    let binary = format!("Binary files {a} and {b} differ");
+    let (Some(old), Some(new)) = (text(&old), text(&new)) else {
+        out.push(&binary);
         return Ok(());
     };
-    let ops = line_ops(&lines(old), &lines(new))?;
+    let ops = line_ops(&lines(&old), &lines(&new))?;
     let changed: Vec<usize> = (0..ops.len()).filter(|&i| ops[i].0 != ' ').collect();
+    // The bytes differ, so equal text must not read as identical files.
     if changed.is_empty() {
+        out.push(&binary);
         return Ok(());
     }
     out.push(&format!("--- {a}"));
@@ -639,11 +681,9 @@ mod tests {
     }
 
     #[test]
-    fn one_huge_line_is_cut_on_a_char_boundary() {
+    fn one_huge_line_is_dropped_whole() {
         let dir = tree(&[("f", &"é".repeat(MAX_OUTPUT))]);
-        let shown = ok(&dir, "cat", &["f"]);
-        assert!(shown.len() < MAX_OUTPUT + 32);
-        assert!(shown.ends_with("é\n[output truncated]\n"));
+        assert_eq!(ok(&dir, "cat", &["f"]), "[output truncated]\n");
     }
 
     #[test]

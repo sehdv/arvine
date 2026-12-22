@@ -235,9 +235,17 @@ fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
         if c[i] != '=' && c[i] != ':' {
             continue;
         }
+        // Back over quotes, whitespace and escaped whitespace: `"name" = value`.
         let mut end = i;
-        while end > 0 && (is_quote(c[end - 1]) || c[end - 1] == '\\') {
-            end -= 1;
+        while end > 0 {
+            let x = c[end - 1];
+            if is_quote(x) || x == '\\' || x.is_whitespace() {
+                end -= 1;
+            } else if matches!(x, 'n' | 'r' | 't') && end >= 2 && c[end - 2] == '\\' {
+                end -= 2;
+            } else {
+                break;
+            }
         }
         let mut start = end;
         while start > 0 && is_name(c[start - 1]) {
@@ -256,6 +264,15 @@ fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
                 out.push((v, e));
             }
             continue;
+        }
+        // The rest of `==`, `:=` or `=>` is not the value.
+        while matches!(c.get(v), Some('=' | '>')) {
+            let e = ends.bare[v];
+            if !c[v..e].iter().all(|x| matches!(x, '=' | '>')) {
+                break;
+            }
+            out.push((v, e));
+            v = skip_ws_escapes(c, e);
         }
         let mut escaped = false;
         while c.get(v) == Some(&'\\') {
@@ -574,12 +591,18 @@ fn pem_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// Replace credential values in `input` with `[redacted]`.
+/// Replace credential values in `input` with `[redacted]`. Text that mentions a credentials file
+/// is replaced whole.
 pub fn redact(input: &str) -> String {
     let lower = input.to_lowercase();
     if lower.contains("auth.json") || lower.contains(".credentials.json") {
         return REDACTED.to_string();
     }
+    redact_output(input)
+}
+
+/// [`redact`] for command output: a credentials file name alone does not blank the text.
+pub fn redact_output(input: &str) -> String {
     let c: Vec<char> = input.chars().collect();
     let ends = Ends::new(&c);
     let mut ranges = Vec::new();

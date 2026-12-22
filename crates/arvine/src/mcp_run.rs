@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use arvine_runner::builtins::run_builtin;
+use arvine_runner::builtins::{decode, is_credentials_file, run_builtin};
 use arvine_runner::cache::RamCache;
 use arvine_runner::exec::{self, Job};
 use serde_json::{json, Map, Value};
@@ -130,12 +130,38 @@ fn show(res: std::io::Result<exec::Output>) -> Done {
         None => Some("[killed by signal]".to_string()),
     };
     Done {
-        stdout: String::from_utf8_lossy(&o.stdout.bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&o.stderr.bytes).into_owned(),
+        stdout: text(&o.stdout, o.timed_out),
+        stderr: text(&o.stderr, o.timed_out),
         lost: (o.stdout.truncated, o.stderr.truncated),
         status,
         failed: o.code != Some(0),
     }
+}
+
+/// A stream the runner cut loses its partial last line: what marks a secret in it may be gone.
+fn text(captured: &exec::Captured, timed_out: bool) -> String {
+    let mut s = decode(&captured.bytes).into_owned();
+    if captured.truncated || timed_out {
+        s.truncate(s.rfind('\n').map_or(0, |end| end + 1));
+    }
+    s
+}
+
+/// Whether what `c` prints comes out of a credentials file. `ls` and `fd` only print names,
+/// and the first operand of `rg` is its pattern.
+fn reads_credentials(c: &Cmd) -> bool {
+    let skip = match c.program.as_str() {
+        "ls" | "fd" => return false,
+        "rg" => 1,
+        _ => 0,
+    };
+    // split so that shell scripts and `rev:path` are seen too
+    let breaks = |ch: char| ch.is_whitespace() || "\"'=:<>|;&()".contains(ch);
+    c.args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .skip(skip)
+        .any(|a| a.split(breaks).any(is_credentials_file))
 }
 
 /// Start and end of already redacted `s`, about `max` bytes; redacted text is safe to cut anywhere.
@@ -153,8 +179,8 @@ fn clip(s: &str, max: usize) -> String {
 /// Fits one result into `share` bytes of output; the status lines are never cut.
 fn render(d: &Done, share: usize) -> String {
     // the whole capture is redacted before any cut, or a secret could lose the name that marks it
-    let stdout = arvine_feed::redact(&d.stdout);
-    let stderr = arvine_feed::redact(&d.stderr);
+    let stdout = arvine_feed::redact_output(&d.stdout);
+    let stderr = arvine_feed::redact_output(&d.stderr);
     let err_max = (share / 2).max(share.saturating_sub(stdout.len()));
     let out_max = share - stderr.len().min(err_max);
     let mut s = clip(&stdout, out_max);
@@ -204,6 +230,17 @@ fn execute(cmds: &[Cmd], cache: &RamCache) -> Vec<Done> {
     builtin
         .into_iter()
         .filter_map(|b| b.or_else(|| ran.next()))
+        .zip(cmds)
+        .map(|(mut done, c)| {
+            if reads_credentials(c) {
+                for s in [&mut done.stdout, &mut done.stderr] {
+                    if !s.is_empty() {
+                        *s = "[redacted]".to_string();
+                    }
+                }
+            }
+            done
+        })
         .collect()
 }
 
@@ -249,6 +286,51 @@ mod tests {
             ..Done::default()
         };
         render(&done, 200)
+    }
+
+    #[test]
+    fn only_reading_a_credentials_file_blanks_output() {
+        let cmd = |program: &str, args: &[&str]| Cmd {
+            program: program.to_string(),
+            args: args.iter().map(ToString::to_string).collect(),
+            cwd: PathBuf::new(),
+            timeout: Duration::ZERO,
+        };
+        for (program, args) in [
+            ("cat", &["a/auth.json"][..]),
+            ("rg", &["x", ".credentials.json"]),
+            ("git", &["show", "HEAD:auth.json"]),
+            ("sh", &["-c", "cat 'auth.json';true"]),
+            ("cmd", &["/c", "type x\\AUTH.JSON."]),
+        ] {
+            assert!(reads_credentials(&cmd(program, args)), "{program} {args:?}");
+        }
+        for (program, args) in [
+            ("fd", &["auth.json"][..]),
+            ("ls", &["auth.json"]),
+            ("rg", &["auth.json", "src"]),
+            ("cat", &["oauth.json"]),
+        ] {
+            assert!(
+                !reads_credentials(&cmd(program, args)),
+                "{program} {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_stream_drops_its_partial_last_line() {
+        let cut = |bytes: &[u8], truncated| {
+            let captured = exec::Captured {
+                bytes: bytes.to_vec(),
+                truncated,
+            };
+            text(&captured, false)
+        };
+        assert_eq!(cut(b"a\ndb://u:pa", true), "a\n");
+        assert_eq!(cut(b"db://u:pa", true), "");
+        assert_eq!(cut(b"a\nb", false), "a\nb");
+        assert_eq!(cut(b"\xff\xfea\0\n\0b\0", true), "a\n");
     }
 
     #[test]

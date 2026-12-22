@@ -174,16 +174,21 @@ fn serve_with_path(dir: &Path, calls: &[String]) -> Vec<Value> {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    for c in calls {
+    for (id, c) in calls.iter().enumerate() {
+        let mut c: Value = serde_json::from_str(c).unwrap();
+        c["id"] = json!(id);
         writeln!(stdin, "{c}").unwrap();
     }
     drop(stdin);
     let out = child.wait_with_output().unwrap();
-    String::from_utf8(out.stdout)
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+        .collect();
+    // The server replies as calls finish, not in the order they were sent.
+    replies.sort_by_key(|r| r["id"].as_u64());
+    replies
 }
 
 #[cfg(windows)]

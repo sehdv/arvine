@@ -1,4 +1,5 @@
-//! `redact` stays linear and gives the same results as the earlier quadratic version.
+//! `redact` stays linear and gives the recorded results (the earlier quadratic version's, plus
+//! the secrets it missed when whitespace preceded the separator).
 
 use arvine_feed::redact;
 use std::time::{Duration, Instant};
@@ -74,7 +75,7 @@ fn results_match_the_previous_implementation() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    assert_eq!(hash, 11_925_328_090_680_645_546);
+    assert_eq!(hash, 10_912_355_627_250_860_650);
 }
 
 #[test]
