@@ -209,6 +209,7 @@ impl CodePeekState {
                 return None;
             }
             Action::Deny(path) => {
+                self.selected = Some(path.clone());
                 self.reason = Some((path, String::new()));
                 return None;
             }
@@ -216,7 +217,10 @@ impl CodePeekState {
                 self.reason = None;
                 return None;
             }
-            Action::Approve(path) => vec![(path, FileVerdict::Approved)],
+            Action::Approve(path) => {
+                self.selected = Some(path.clone());
+                vec![(path, FileVerdict::Approved)]
+            }
             Action::SubmitReason => {
                 let (path, reason) = self.reason.clone()?;
                 vec![(path, FileVerdict::Denied { reason })]
@@ -524,6 +528,16 @@ mod tests {
         assert!(state.diff.is_none());
         state.finish(done(id));
         assert!(state.diff.is_some());
+    }
+
+    #[test]
+    fn a_verdict_on_another_file_shows_that_file() {
+        let (mut mgr, mut state, _) = queued(&["a", "b", "c"], Path::new("/r"));
+        let home = Path::new("h");
+        state.handle(&mut mgr, approve("b"), home);
+        assert_eq!(state.selected.as_deref(), Some("b"));
+        state.handle(&mut mgr, Action::Deny("c".into()), home);
+        assert_eq!(state.selected.as_deref(), Some("c"));
     }
 
     #[test]

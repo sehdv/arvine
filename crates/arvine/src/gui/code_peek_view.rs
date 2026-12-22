@@ -188,6 +188,21 @@ fn compare(
         .font_family("Consolas")
         .text_size(px(11.));
     let note = |text: String| div().p(Space::sm()).text_color(t.text_muted()).child(text);
+    // Entries that stand for a command whose files are unknown, not for a path.
+    let unknown = match state.selected.as_deref() {
+        Some("(interactive)") => Some(
+            "Interactive commit: what it takes is only chosen while it runs, so there is \
+             nothing to compare.",
+        ),
+        Some("(no file list)") => Some(
+            "The files of this merge could not be listed, so there is nothing to compare. \
+             Check the pull request before approving.",
+        ),
+        _ => None,
+    };
+    if let Some(text) = unknown {
+        return body.child(note(text.into()));
+    }
     let loaded = match &state.diff {
         None => return body.child(note("Loading...".into())),
         Some(Err(e)) => {
@@ -198,7 +213,9 @@ fn compare(
     };
     let file = state.selected.as_ref().and_then(|p| loaded.files.get(p));
     let Some(file) = file else {
-        return body.child(note("No preview for this entry".into()));
+        return body.child(note(
+            "No preview: the diff has no change for this path".into(),
+        ));
     };
     body.when(loaded.partial, |el| {
         el.child(note(
@@ -210,6 +227,7 @@ fn compare(
     .when(file.binary, |el| {
         el.child(note("Binary file, no text to compare".into()))
     })
+    .children(file.notes.iter().map(|n| note(n.clone())))
     .children(file.rows.iter().map(|r| row(t, r)))
     .when(file.hidden > 0, |el| {
         el.child(note(format!("{} more rows not shown", file.hidden)))

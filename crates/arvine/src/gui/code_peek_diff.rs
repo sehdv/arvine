@@ -8,7 +8,7 @@ use std::time::Duration;
 use arvine_mux::git::{output_with_timeout, repo_toplevel};
 use arvine_mux::review::{classify, commit_takes, ReviewKind, ReviewMode};
 
-use super::diff_view::{parse_unified_diff, DiffLineKind, ParsedDiffLine};
+use super::diff_view::{parse_unified_diff, unquote, DiffLineKind, ParsedDiffLine};
 
 // shortcut: capped rows and line length instead of a virtual list (wrapped rows differ in
 // height); use gpui `list` if long files matter.
@@ -42,6 +42,10 @@ pub(super) struct FileView {
     pub rows: Vec<Row>,
     /// Rows beyond the cap.
     pub hidden: usize,
+    /// What the rows alone do not say; never empty when there are no rows.
+    pub notes: Vec<String>,
+    /// The old path of a rename or mode change whose text is still to be read.
+    unread: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -96,6 +100,43 @@ fn rows(lines: &[ParsedDiffLine]) -> Vec<Row> {
     out
 }
 
+/// The notes of one diff section, from the lines ahead of its first hunk.
+fn notes(lines: &[ParsedDiffLine], change: Change, empty: bool) -> Vec<String> {
+    let head = |start: &str| {
+        lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Meta)
+            .find_map(|l| l.text.strip_prefix(start))
+    };
+    let mut out = Vec::new();
+    let same = if empty { ", content unchanged" } else { "" };
+    if let Some(from) = head("rename from ") {
+        out.push(format!("renamed from {from}{same}"));
+    }
+    if let (Some(old), Some(new)) = (head("old mode "), head("new mode ")) {
+        out.push(format!("mode changed from {old} to {new}{same}"));
+    }
+    let mode = |mode: &str| {
+        lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Meta && l.text.ends_with(mode))
+    };
+    if mode(" 160000") {
+        out.push("submodule: the lines are the commit it points to".into());
+    }
+    if mode(" 120000") {
+        out.push("symbolic link: the lines are its target".into());
+    }
+    if empty && out.is_empty() {
+        out.push(match change {
+            Change::Added => "empty file added".into(),
+            Change::Deleted => "empty file deleted".into(),
+            _ => "no text change to show".into(),
+        });
+    }
+    out
+}
+
 fn file_views(raw: &str) -> BTreeMap<String, FileView> {
     let mut out: BTreeMap<String, FileView> = BTreeMap::new();
     for section in parse_unified_diff(raw) {
@@ -116,11 +157,23 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
         };
         let binary = meta("Binary files ") || meta("GIT binary patch");
         let rows = rows(&section.lines);
+        let empty = rows.is_empty() && !binary;
+        let notes = notes(&section.lines, change, empty);
+        let meta_after = |start: &str| {
+            let mut meta = section
+                .lines
+                .iter()
+                .filter(|l| l.kind == DiffLineKind::Meta);
+            meta.find_map(|l| l.text.strip_prefix(start))
+        };
+        let unread = (empty && (meta_after("rename from ").is_some() || meta("new mode ")))
+            .then(|| meta_after("rename from ").map_or_else(|| section.path.clone(), unquote));
         // A type change comes as a delete and an add of the same path.
         match out.get_mut(&section.path) {
             Some(file) => {
                 file.change = Change::Modified;
                 file.binary |= binary;
+                file.notes.extend(notes);
                 file.rows.extend(rows);
             }
             None => {
@@ -129,16 +182,50 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
                     binary,
                     rows,
                     hidden: 0,
+                    notes,
+                    unread,
                 };
                 out.insert(section.path, view);
             }
         }
     }
-    for file in out.values_mut() {
-        file.hidden = file.rows.len().saturating_sub(MAX_ROWS);
-        file.rows.truncate(MAX_ROWS);
-    }
+    out.values_mut().for_each(cap);
     out
+}
+
+fn cap(file: &mut FileView) {
+    file.hidden += file.rows.len().saturating_sub(MAX_ROWS);
+    file.rows.truncate(MAX_ROWS);
+}
+
+/// Git shows no lines for a pure rename or mode change: put the whole file on both sides.
+/// `at` names the blob to read for a new and an old path.
+fn fill_unchanged(
+    root: &Path,
+    files: &mut BTreeMap<String, FileView>,
+    at: impl Fn(&str, &str) -> String,
+) {
+    for (path, file) in files {
+        let Some(old) = file.unread.take() else {
+            continue;
+        };
+        let args = ["cat-file".into(), "blob".into(), at(path, &old)];
+        match output(root, "git", &args) {
+            Ok(text) if text.contains('\0') => file.binary = true,
+            Ok(text) if text.is_empty() => file.notes.push("the file is empty".into()),
+            Ok(text) => {
+                let same = text.lines().zip(1..).map(|(line, n)| {
+                    let side = cell(Some(n), &format!(" {line}"), false);
+                    (side.clone(), side)
+                });
+                file.rows = same.collect();
+                cap(file);
+            }
+            Err(e) => file
+                .notes
+                .push(format!("the content could not be read: {e}")),
+        }
+    }
 }
 
 /// The repository the command acts on, following any `git -C`.
@@ -280,6 +367,8 @@ pub(super) fn load(
     snapshot: &str,
 ) -> Result<Loaded, String> {
     let root = repo_root(cwd, argv);
+    // Where the text of an unchanged file is read from, when it is in the repository.
+    let mut head = None;
     let (raw, partial) = match kind {
         ReviewKind::GitCommit => {
             let mut args = commit_diff_args(argv);
@@ -289,15 +378,30 @@ pub(super) fn load(
         ReviewKind::GhPrMerge => {
             let pr = pr_diff_args(argv)?;
             match local_pr_diff(&root, &pr, snapshot) {
-                Some(raw) => (raw, false),
+                Some(raw) => {
+                    head = snapshot.trim().split_once(' ').map(|(_, oid)| oid);
+                    (raw, false)
+                }
                 None => (output(&root, "gh", &pr)?, true),
             }
         }
     };
-    Ok(Loaded {
-        files: file_views(&raw),
-        partial,
-    })
+    let mut files = file_views(&raw);
+    match (kind, head) {
+        (ReviewKind::GitCommit, _) => {
+            let base = if commit_takes(argv).1 {
+                "HEAD^"
+            } else {
+                "HEAD"
+            };
+            fill_unchanged(&root, &mut files, |_, old| format!("{base}:{old}"));
+        }
+        (ReviewKind::GhPrMerge, Some(head)) => {
+            fill_unchanged(&root, &mut files, |new, _| format!("{head}:{new}"));
+        }
+        (ReviewKind::GhPrMerge, None) => {}
+    }
+    Ok(Loaded { files, partial })
 }
 
 #[cfg(test)]
@@ -360,6 +464,46 @@ mod tests {
         assert_eq!(shown(&files["d"].rows), [pair("1:x*", "")]);
         assert_eq!(files["r"].change, Change::Renamed);
         assert!(files["b"].binary && files["b"].rows.is_empty());
+    }
+
+    #[test]
+    fn sections_without_lines_are_explained() {
+        let raw = "diff --git a/o b/r\nsimilarity index 100%\nrename from o\nrename to r\n\
+                   diff --git a/m b/m\nold mode 100644\nnew mode 100755\n\
+                   diff --git a/n b/n\nnew file mode 100644\nindex 0..e\n\
+                   diff --git a/d b/d\ndeleted file mode 100644\nindex e..0\n\
+                   diff --git a/s b/s\nindex 1..2 160000\n@@ -1 +1 @@\n-Subproject commit 1\n\
+                   +Subproject commit 2\n\
+                   diff --git a/l b/l\nnew file mode 120000\n@@ -0,0 +1 @@\n+target\n";
+        let files = file_views(raw);
+        for (path, want) in [
+            ("r", "renamed from o, content unchanged"),
+            ("m", "mode changed from 100644 to 100755, content unchanged"),
+            ("n", "empty file added"),
+            ("d", "empty file deleted"),
+            ("s", "submodule: the lines are the commit it points to"),
+            ("l", "symbolic link: the lines are its target"),
+        ] {
+            assert_eq!(files[path].notes, [want], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_pure_rename_or_mode_change_shows_the_whole_file_on_both_sides() {
+        let (repo, git) = repo();
+        std::fs::write(repo.path().join("a"), "one\ntwo\n").unwrap();
+        std::fs::write(repo.path().join("x"), "run\n").unwrap();
+        git("add a x");
+        git("commit -q -m base");
+        git("mv a b");
+        git("update-index --chmod=+x x");
+        let argv = words("git commit -m x");
+        let loaded = load(ReviewKind::GitCommit, repo.path(), &argv, "").unwrap();
+        assert_eq!(
+            shown(&loaded.files["b"].rows),
+            [pair("1:one", "1:one"), pair("2:two", "2:two")]
+        );
+        assert_eq!(shown(&loaded.files["x"].rows), [pair("1:run", "1:run")]);
     }
 
     #[test]
