@@ -57,7 +57,7 @@ Code Peek lets you look over an agent's commit or pull request merge before it r
 | Light | `gh pr merge` |
 | Heavy | `git commit` and `gh pr merge` |
 
-At start the app puts `git` and `gh` shims in `$ARVINE_HOME/shims` and puts that folder first on each pane's `PATH`. A held command prints `arvine: Review #N queued` and exits 75 and **has NOT executed**. Open the review from the Overview panel, look at each file's diff, and approve or deny each file.
+At start the app puts `git` and `gh` shims in `$ARVINE_HOME/shims` and puts that folder first on each pane's `PATH`. A held command prints `arvine: Review #N queued` and exits 75 and **has NOT executed**. Open the review from the Overview panel, look at each file's diff, and approve or deny each file. A command that would be held but reads its message from stdin (`-F -` and the like) is refused up front; use `-m` (`--body` for `gh`) or a message file.
 
 - Once every file is approved, the app runs the command with the real program. This is automatic unless you turn off "Auto-Execute on Full Approval". If the changes moved since review, the command is not run.
 - If any file is denied, the command is not run and the reasons are typed into the pane that asked, without pressing Enter. "Require Deny Reason" is on by default.
