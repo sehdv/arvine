@@ -1,12 +1,13 @@
-//! Regressions: the shim must not break commands nobody asked to review, `commit_takes` must
-//! read git's own option grammar, and the Context page must list the skills Claude loads.
+//! Regressions: the shim must not break commands nobody asked to review, option values must not
+//! count as pathspecs, and the Context page must list the skills Claude loads.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use arvine_mux::agent_context::{discover_context, ContextKind, ContextScope};
+use arvine_mux::commit_tree::CommitTree;
 use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use arvine_mux::review::{commit_takes, ReviewMode};
+use arvine_mux::review::ReviewMode;
 use arvine_mux::workspace::WorkspaceManager;
 
 fn words(line: &str) -> Vec<String> {
@@ -78,33 +79,58 @@ async fn commands_the_mode_does_not_gate_are_never_refused() {
     assert!(refused.is_empty(), "{refused:#?}");
 }
 
-#[test]
-fn a_trailer_is_not_a_pathspec() {
-    let argv = ["git", "commit", "--trailer", "Reviewed-by: a", "-m", "x"].map(String::from);
-    assert_eq!(commit_takes(&argv), (false, false));
+/// A repository with a change to `a.txt` in the worktree only.
+fn unstaged() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &str| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(words(args))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args}: {out:?}");
+    };
+    git("init -q");
+    for config in ["user.name t", "user.email t@t", "commit.gpgsign false"] {
+        git(&format!("config {config}"));
+    }
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    std::fs::write(dir.path().join("t.txt"), "template\n").unwrap();
+    git("add a.txt t.txt");
+    git("commit -q -m base");
+    std::fs::write(dir.path().join("a.txt"), "new\n").unwrap();
+    dir
+}
+
+/// Whether `git <line>` would take the unstaged change.
+fn takes_worktree(dir: &Path, line: &str) -> bool {
+    let tree = CommitTree::new(dir, &words(line)).unwrap().unwrap();
+    !tree.diff(&["--name-only"]).unwrap().is_empty()
 }
 
 #[test]
 fn option_values_never_count_as_worktree_content() {
+    let dir = unstaged();
     let mut wrong = Vec::new();
     for line in [
-        "git commit --trailer k:v -m x",
-        "git commit --fixup HEAD",
-        "git commit --squash HEAD -m x",
-        "git commit --reuse-message HEAD",
-        "git commit --reedit-message HEAD",
-        "git commit --template t.txt -m x",
-        "git commit --cleanup verbatim -m x",
-        "git commit -uno -m x",
-        "git commit --trailer=k:v --fixup=HEAD",
-        "git commit -C HEAD",
+        "commit --trailer k:v -m x",
+        "commit --trailer Reviewed-by:a -m x",
+        "commit --fixup HEAD",
+        "commit --squash HEAD -m x",
+        "commit --reuse-message HEAD",
+        "commit --reedit-message HEAD",
+        "commit --template t.txt -m x",
+        "commit --cleanup verbatim -m x",
+        "commit -uno -m x",
+        "commit --trailer=k:v --fixup=HEAD",
+        "commit -C HEAD",
     ] {
-        if commit_takes(&words(line)).0 {
+        if takes_worktree(dir.path(), line) {
             wrong.push(line);
         }
         // A real pathspec after the same options still counts.
         let with_path = format!("{line} -- a.txt");
-        assert!(commit_takes(&words(&with_path)).0, "{with_path}");
+        assert!(takes_worktree(dir.path(), &with_path), "{with_path}");
     }
     assert!(wrong.is_empty(), "taken for pathspec commits: {wrong:#?}");
 }

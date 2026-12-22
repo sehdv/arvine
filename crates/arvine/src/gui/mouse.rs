@@ -296,6 +296,9 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) {
         self.mouse.context_menu = None;
+        if self.wiring.tab.shown() {
+            return; // the hidden layout stays as it is
+        }
         match action {
             MenuAction::Copy => {
                 self.copy_selection(cx);

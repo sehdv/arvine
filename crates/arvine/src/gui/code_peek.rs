@@ -6,24 +6,20 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use arvine_mux::git::repo_toplevel;
-use arvine_mux::review::{
-    classify, commit_takes, FileVerdict, Outcome, PendingReview, ReviewKind, ReviewMode,
-};
-use arvine_mux::workspace::{PaneId, WorkspaceManager};
-use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedString, Window};
+use arvine_mux::commit_tree::CommitTree;
+use arvine_mux::review::{FileVerdict, Outcome, PendingReview, ReviewKind};
+use arvine_mux::workspace::{PaneId, WorkspaceId, WorkspaceManager};
+use gpui::{div, prelude::*, px, rgba, AnyElement};
 
-use super::diff_view::{parse_unified_diff, DiffLineKind, ParsedDiffLine};
+use super::code_peek_diff::{load, Loaded};
+use super::diff_view::{DiffLineKind, ParsedDiffLine};
 use super::icons;
-use super::ArvineView;
 use crate::shim::{find_real, program_name, APPROVED_ENV};
+use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
 
-// shortcut: fixed cap instead of a virtual list; use `uniform_list` if long files matter.
-const MAX_LINES: usize = 2000;
 pub(super) const PEEK_LINES: usize = 30;
 const MAX_REASON_CHARS: usize = 500;
-const RAIL_W_PX: f32 = 260.0;
 const MOVED: &str = "changes moved since review, run the command again";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,13 +30,77 @@ pub(super) enum Action {
     Deny(String),
     SubmitReason,
     CancelReason,
+    /// Approves every file of the shown review that has no verdict yet.
+    AcceptAll,
+    /// Loads the diffs again after a failure.
+    Retry,
+}
+
+/// The Code Peek workspace: whether it has a sidebar entry and whether it fills the canvas.
+/// It is not a mux workspace, so nothing in it owns a pane.
+#[derive(Debug, Default)]
+pub(super) struct PeekTab {
+    pub listed: bool,
+    /// The mux workspace that was active when it was shown.
+    over: Option<Option<WorkspaceId>>,
+}
+
+impl PeekTab {
+    pub fn open(&mut self, active: Option<WorkspaceId>) {
+        self.listed = true;
+        self.over = Some(active);
+    }
+
+    pub fn leave(&mut self) {
+        self.over = None;
+    }
+
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn shown(&self) -> bool {
+        self.over.is_some()
+    }
+
+    /// Something else (IPC, a closed workspace) switched terminals underneath: show them.
+    pub fn follow(&mut self, active: Option<WorkspaceId>) {
+        if self.over.is_some_and(|at| at != active) {
+            self.leave();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Route {
+    Run,
+    Close,
+    /// Would act on a terminal nobody can see.
+    Drop,
+}
+
+/// Where an app shortcut goes while Code Peek is shown.
+pub(super) fn route(shortcut: AppShortcut) -> Route {
+    use AppShortcut as S;
+    match shortcut {
+        S::ClosePane => Route::Close,
+        S::SplitRight
+        | S::SplitDown
+        | S::ToggleZoom
+        | S::ResizeShrink
+        | S::ResizeGrow
+        | S::ScrollUp
+        | S::ScrollDown
+        | S::CopyBuffer
+        | S::PasteClipboard => Route::Drop,
+        _ => Route::Run,
+    }
 }
 
 #[derive(Debug)]
 pub(super) enum Job {
     Diff {
         id: u64,
-        path: String,
         kind: ReviewKind,
         cwd: PathBuf,
         argv: Vec<String>,
@@ -65,12 +125,13 @@ pub(super) enum Job {
 pub(super) enum Done {
     Diff {
         id: u64,
-        path: String,
-        lines: Result<Vec<ParsedDiffLine>, String>,
+        files: Result<Loaded, String>,
     },
     Tell {
         pane: PaneId,
         text: String,
+        /// Also raised as a notification on the pane.
+        warning: Option<String>,
     },
 }
 
@@ -82,27 +143,20 @@ pub(super) struct CodePeekState {
     pub reason: Option<(String, String)>,
     /// Last error or result, shown above the diff.
     pub status: Option<String>,
-    /// Diff of `selected`; `None` while loading.
-    diff: Option<Result<Vec<ParsedDiffLine>, String>>,
+    /// Diffs of the shown review; `None` while loading.
+    pub diff: Option<Result<Loaded, String>>,
 }
 
 impl CodePeekState {
-    /// Shows `review` with its first file.
-    pub fn open(&mut self, review: &PendingReview) -> Option<Job> {
+    /// Shows `review` with its first file and asks for its diffs.
+    pub fn open(&mut self, review: &PendingReview) -> Job {
         *self = Self {
             review_id: Some(review.id),
+            selected: review.files.first().map(|f| f.path.clone()),
             ..Self::default()
         };
-        let first = review.files.first()?.path.clone();
-        Some(self.select(review, first))
-    }
-
-    fn select(&mut self, review: &PendingReview, path: String) -> Job {
-        self.selected = Some(path.clone());
-        self.diff = None;
         Job::Diff {
             id: review.id,
-            path,
             kind: review.kind,
             cwd: review.cwd.clone(),
             argv: review.argv.clone(),
@@ -146,9 +200,19 @@ impl CodePeekState {
             self.status = Some(format!("Review #{id} is already finished"));
             return None;
         };
-        let (path, verdict) = match action {
-            Action::Select(path) => return Some(self.select(&review, path)),
+        let verdicts = match action {
+            Action::Retry => {
+                let selected = self.selected.take();
+                let job = self.open(&review);
+                self.selected = selected;
+                return Some(job);
+            }
+            Action::Select(path) => {
+                self.selected = Some(path);
+                return None;
+            }
             Action::Deny(path) => {
+                self.selected = Some(path.clone());
                 self.reason = Some((path, String::new()));
                 return None;
             }
@@ -156,18 +220,32 @@ impl CodePeekState {
                 self.reason = None;
                 return None;
             }
-            Action::Approve(path) => (path, FileVerdict::Approved),
+            Action::Approve(path) => {
+                self.selected = Some(path.clone());
+                vec![(path, FileVerdict::Approved)]
+            }
             Action::SubmitReason => {
                 let (path, reason) = self.reason.clone()?;
-                (path, FileVerdict::Denied { reason })
+                vec![(path, FileVerdict::Denied { reason })]
             }
+            // A denial already given stays.
+            Action::AcceptAll => review
+                .files
+                .iter()
+                .filter(|f| !review.verdicts.contains_key(&f.path))
+                .map(|f| (f.path.clone(), FileVerdict::Approved))
+                .collect(),
         };
-        if let Err(e) = mgr.set_review_verdict(id, &path, verdict, true) {
-            self.status = Some(match e {
-                arvine_mux::review::VerdictError::ReasonRequired => "A reason is required".into(),
-                other => format!("{other:?}"),
-            });
-            return None;
+        for (path, verdict) in verdicts {
+            if let Err(e) = mgr.set_review_verdict(id, &path, verdict, true) {
+                self.status = Some(match e {
+                    arvine_mux::review::VerdictError::ReasonRequired => {
+                        "A reason is required".into()
+                    }
+                    other => format!("{other:?}"),
+                });
+                return None;
+            }
         }
         self.reason = None;
         self.status = None;
@@ -205,13 +283,13 @@ impl CodePeekState {
     /// Takes a job's result; returns text to write into a pane (without Enter).
     pub fn finish(&mut self, done: Done) -> Option<(PaneId, String)> {
         match done {
-            Done::Diff { id, path, lines } => {
-                if self.review_id == Some(id) && self.selected.as_ref() == Some(&path) {
-                    self.diff = Some(lines);
+            Done::Diff { id, files } => {
+                if self.review_id == Some(id) {
+                    self.diff = Some(files);
                 }
                 None
             }
-            Done::Tell { pane, text } => {
+            Done::Tell { pane, text, .. } => {
                 self.status = Some(text.clone());
                 Some((pane, text))
             }
@@ -224,16 +302,15 @@ pub(super) fn run_job(job: Job) -> Done {
     match job {
         Job::Diff {
             id,
-            path,
             kind,
             cwd,
             argv,
             snapshot,
         } => {
-            let lines = load_diff(kind, &cwd, &argv, &path);
+            let files = load(kind, &cwd, &argv, &snapshot);
             // Checked after loading, so a diff of moved content is never shown.
-            let lines = unmoved(kind, &cwd, &argv, &snapshot).and(lines);
-            Done::Diff { id, path, lines }
+            let files = unmoved(kind, &cwd, &argv, &snapshot).and(files);
+            Done::Diff { id, files }
         }
         Job::Run {
             id,
@@ -245,14 +322,29 @@ pub(super) fn run_job(job: Job) -> Done {
             shims,
         } => {
             let path = std::env::var_os("PATH").unwrap_or_default();
-            let text = match unmoved(kind, &cwd, &argv, &snapshot) {
-                Ok(()) => execute(id, &cwd, &argv, &path, &shims),
+            let mut warning = None;
+            let text = match reviewed(kind, &cwd, &argv, &snapshot) {
+                Ok(landing) => {
+                    let said = execute(id, &cwd, &argv, &path, &shims);
+                    warning = landing.and_then(|l| l.changed_after_commit());
+                    match &warning {
+                        Some(warning) => format!("arvine: {warning}. {said}"),
+                        None => said,
+                    }
+                }
                 Err(why) => format!("arvine: Review #{id} approved but not run: {why}"),
             };
-            let text = one_line(&text);
-            Done::Tell { pane, text }
+            Done::Tell {
+                pane,
+                text: one_line(&text),
+                warning: warning.map(|w| one_line(&w)),
+            }
         }
-        Job::Tell { pane, text } => Done::Tell { pane, text },
+        Job::Tell { pane, text } => Done::Tell {
+            pane,
+            text,
+            warning: None,
+        },
     }
 }
 
@@ -263,6 +355,23 @@ fn unmoved(kind: ReviewKind, cwd: &Path, argv: &[String], snapshot: &str) -> Res
     } else {
         Err(MOVED.to_string())
     }
+}
+
+/// Checks that nothing moved and keeps the reviewed tree, to compare with what lands.
+fn reviewed(
+    kind: ReviewKind,
+    cwd: &Path,
+    argv: &[String],
+    snapshot: &str,
+) -> Result<Option<CommitTree>, String> {
+    if kind == ReviewKind::GitCommit {
+        if let Some(landing) = CommitTree::new(cwd, argv.get(1..).unwrap_or_default())? {
+            return (landing.snapshot() == snapshot)
+                .then_some(Some(landing))
+                .ok_or_else(|| MOVED.to_string());
+        }
+    }
+    unmoved(kind, cwd, argv, snapshot).map(|()| None)
 }
 
 /// Pane input must not carry control characters: a newline would submit the text.
@@ -309,161 +418,6 @@ fn execute(id: u64, cwd: &Path, argv: &[String], path: &std::ffi::OsStr, shims: 
         }
         Err(e) => failed(e.to_string()),
     }
-}
-
-/// The repository the command acts on, following any `git -C`.
-fn repo_root(cwd: &Path, argv: &[String]) -> PathBuf {
-    let dir = argv
-        .split_first()
-        .and_then(|(program, args)| classify(ReviewMode::Heavy, program, args, cwd))
-        .map_or_else(|| cwd.to_path_buf(), |(_, dir)| dir);
-    repo_toplevel(&dir).unwrap_or(dir)
-}
-
-fn load_diff(
-    kind: ReviewKind,
-    cwd: &Path,
-    argv: &[String],
-    path: &str,
-) -> Result<Vec<ParsedDiffLine>, String> {
-    let root = repo_root(cwd, argv);
-    let (program, args) = match kind {
-        ReviewKind::GitCommit => {
-            let mut args = commit_diff_args(argv, path);
-            empty_tree_if_missing(&root, &mut args)?;
-            ("git", args)
-        }
-        ReviewKind::GhPrMerge => ("gh", pr_diff_args(argv)?),
-    };
-    // shortcut: no timeout; a stalled `gh` only leaves this file "Loading".
-    let out = Command::new(program)
-        .current_dir(&root)
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("run {program}: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    parse_unified_diff(&String::from_utf8_lossy(&out.stdout))
-        .into_iter()
-        .find(|s| s.path == path)
-        .map(|s| s.lines)
-        .ok_or_else(|| "No preview for this entry".to_string())
-}
-
-/// Full-file diff of what the commit would record: the index, or the worktree for
-/// `-a` and pathspec commits.
-fn commit_diff_args(argv: &[String], path: &str) -> Vec<String> {
-    let (worktree, amend) = commit_takes(argv);
-    // The user's config must not change what `parse_unified_diff` reads.
-    let mut out: Vec<String> = [
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "-c",
-        "diff.noprefix=false",
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--submodule=short",
-        "-U1000000",
-    ]
-    .map(String::from)
-    .to_vec();
-    if !worktree {
-        out.push("--cached".into());
-    }
-    if amend {
-        out.push("HEAD^".into());
-    } else if worktree {
-        out.push("HEAD".into());
-    }
-    out.push("--".into());
-    out.push(format!(":(top,literal){path}"));
-    out
-}
-
-/// A root commit has no `HEAD^` and a new repository no `HEAD`: diff those against nothing.
-fn empty_tree_if_missing(root: &Path, args: &mut [String]) -> Result<(), String> {
-    let Some(base) = args.iter_mut().find(|a| *a == "HEAD" || *a == "HEAD^") else {
-        return Ok(());
-    };
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("run git: {e}"))
-    };
-    if !git(&["rev-parse", "-q", "--verify", base])?
-        .status
-        .success()
-    {
-        // Asked of git because the id differs between SHA-1 and SHA-256 repositories.
-        let tree = git(&["hash-object", "-t", "tree", "--stdin"])?;
-        *base = String::from_utf8_lossy(&tree.stdout).trim().to_string();
-    }
-    Ok(())
-}
-
-/// `gh pr diff` of the PR the merge names. Unknown flags give no preview rather than
-/// the diff of another PR.
-// shortcut: `gh pr diff` has 3 context lines, not the full file.
-fn pr_diff_args(argv: &[String]) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut repo = None;
-    let mut args = argv.iter().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-R" | "--repo" => repo = args.next(),
-            "-b" | "--body" | "-t" | "--subject" => {
-                args.next();
-            }
-            "-s" | "--squash" | "-m" | "--merge" | "-r" | "--rebase" | "-d" | "--delete-branch"
-            | "--auto" | "--admin" => {}
-            flag if flag.starts_with('-') => return Err(format!("No preview with {flag}")),
-            _ => words.push(arg.clone()),
-        }
-    }
-    let mut out: Vec<String> = ["pr", "diff", "--color=never"].map(String::from).to_vec();
-    if let Some(repo) = repo {
-        out.extend(["--repo".to_string(), repo.clone()]);
-    }
-    // The first two words are `pr merge`.
-    out.extend(words.into_iter().skip(2).take(1));
-    Ok(out)
-}
-
-type OnAction = fn(&mut ArvineView, Action, &mut Window, &mut Context<ArvineView>);
-
-fn button(
-    t: Theme,
-    id: impl Into<gpui::ElementId>,
-    label: impl IntoElement,
-    action: Action,
-    on: OnAction,
-    cx: &mut Context<ArvineView>,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .px(Space::xs())
-        .rounded(Radius::sm())
-        .cursor_pointer()
-        .hover(move |s| s.bg(t.bg_header()))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, _, window, cx| {
-                cx.stop_propagation();
-                on(view, action.clone(), window, cx);
-            }),
-        )
-        .child(label)
 }
 
 fn diff_row(t: Theme, line: &ParsedDiffLine) -> impl IntoElement {
@@ -522,157 +476,6 @@ pub(super) fn render_hover_peek(t: Theme, path: &str, lines: &[ParsedDiffLine]) 
                 .filter(|l| matches!(l.kind, DiffLineKind::Added | DiffLineKind::Removed))
                 .take(PEEK_LINES)
                 .map(|l| diff_row(t, l)),
-        )
-        .into_any_element()
-}
-
-/// The pane body. `review` is `None` once it is finished.
-pub(super) fn render_code_peek(
-    state: &CodePeekState,
-    review: Option<&PendingReview>,
-    t: Theme,
-    on: OnAction,
-    cx: &mut Context<ArvineView>,
-) -> AnyElement {
-    let status = state
-        .status
-        .clone()
-        .map(|s| div().px(Space::sm()).text_color(t.text_muted()).child(s));
-    let Some(review) = review else {
-        return div()
-            .size_full()
-            .p(Space::sm())
-            .text_color(t.text_muted())
-            .child("No pending review")
-            .children(status)
-            .into_any_element();
-    };
-    let (decided, total) = review.progress();
-    let mut rail = div()
-        .id("peek-rail")
-        .w(px(RAIL_W_PX))
-        .flex_shrink_0()
-        .h_full()
-        .overflow_y_scroll()
-        .border_r_1()
-        .border_color(t.border())
-        .child(
-            div()
-                .p(Space::sm())
-                .text_color(t.text_primary())
-                .child(format!(
-                    "Review #{} - {decided} / {total} reviewed",
-                    review.id
-                )),
-        );
-    for (i, file) in review.files.iter().enumerate() {
-        let path = file.path.clone();
-        let (mark, color) = match review.verdicts.get(&path) {
-            Some(FileVerdict::Approved) => (icons::CHECK, t.diff_add()),
-            Some(FileVerdict::Denied { .. }) => (icons::CLOSE, t.diff_del()),
-            None => (icons::DOT, t.text_muted()),
-        };
-        let selected = state.selected.as_ref() == Some(&path);
-        let name: SharedString = path.clone().into();
-        rail = rail.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(Space::xs())
-                .px(Space::sm())
-                .when(selected, |el| el.bg(t.bg_header()))
-                .child(icons::icon(mark, 12., color))
-                .child(icons::file_icon(t, &path))
-                .child(
-                    div()
-                        .id(("peek-file", i))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener({
-                                let path = path.clone();
-                                move |view, _, window, cx| {
-                                    on(view, Action::Select(path.clone()), window, cx);
-                                }
-                            }),
-                        )
-                        .child(name),
-                )
-                .child(button(
-                    t,
-                    ("peek-ok", i),
-                    icons::icon(icons::CHECK, 12., t.diff_add()),
-                    Action::Approve(path.clone()),
-                    on,
-                    cx,
-                ))
-                .child(button(
-                    t,
-                    ("peek-no", i),
-                    icons::icon(icons::CLOSE, 12., t.diff_del()),
-                    Action::Deny(path),
-                    on,
-                    cx,
-                )),
-        );
-    }
-
-    let reason = state.reason.as_ref().map(|(path, text)| {
-        div()
-            .flex()
-            .gap(Space::sm())
-            .p(Space::sm())
-            .border_b_1()
-            .border_color(t.border_focus())
-            .text_color(t.text_primary())
-            .child(format!("Why deny {path}? {text}_"))
-            .child(button(t, "peek-send", "Deny", Action::SubmitReason, on, cx))
-            .child(button(
-                t,
-                "peek-cancel",
-                "Cancel",
-                Action::CancelReason,
-                on,
-                cx,
-            ))
-    });
-    let mut body = div()
-        .id("peek-diff")
-        .flex_1()
-        .min_h(px(0.))
-        .overflow_y_scroll()
-        .font_family("Consolas")
-        .text_size(px(11.));
-    body = match &state.diff {
-        None => body.text_color(t.text_muted()).child("Loading..."),
-        Some(Err(e)) => body.text_color(t.text_muted()).child(e.clone()),
-        Some(Ok(lines)) => body
-            .children(lines.iter().take(MAX_LINES).map(|l| diff_row(t, l)))
-            .when(lines.len() > MAX_LINES, |el| {
-                el.child(format!("{} more lines not shown", lines.len() - MAX_LINES))
-            }),
-    };
-
-    div()
-        .size_full()
-        .flex()
-        // GPUI text defaults to black; names, buttons and notes inherit this.
-        .text_color(t.text_primary())
-        .child(rail)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-                .flex()
-                .flex_col()
-                .children(status)
-                .children(reason)
-                .child(body),
         )
         .into_any_element()
 }
@@ -750,125 +553,129 @@ mod tests {
 
     #[test]
     fn stale_diff_results_are_dropped() {
-        let (mut mgr, mut state, _) = queued(&["a", "b"], Path::new("/r"));
-        state.handle(&mut mgr, Action::Select("b".into()), Path::new("h"));
-        state.finish(Done::Diff {
-            id: state.review_id.unwrap(),
-            path: "a".into(),
-            lines: Ok(Vec::new()),
-        });
+        let (_, mut state, _) = queued(&["a"], Path::new("/r"));
+        let id = state.review_id.unwrap();
+        let done = |id| Done::Diff {
+            id,
+            files: Ok(Loaded::default()),
+        };
+        state.finish(done(id + 1));
         assert!(state.diff.is_none());
+        state.finish(done(id));
+        assert!(state.diff.is_some());
     }
 
     #[test]
-    fn commit_diff_follows_what_the_commit_takes() {
-        for (line, want) in [
-            ("git commit -m x", "--cached"),
-            ("git commit -am x", "HEAD"),
-            ("git commit --message a-b", "--cached"),
-            ("git commit -m x src/a", "HEAD"),
-            ("git commit --amend", "--cached HEAD^"),
+    fn a_verdict_on_another_file_shows_that_file() {
+        let (mut mgr, mut state, _) = queued(&["a", "b", "c"], Path::new("/r"));
+        let home = Path::new("h");
+        state.handle(&mut mgr, approve("b"), home);
+        assert_eq!(state.selected.as_deref(), Some("b"));
+        state.handle(&mut mgr, Action::Deny("c".into()), home);
+        assert_eq!(state.selected.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn only_git_and_gh_are_ever_run() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let refused = execute(
+            2,
+            Path::new("."),
+            &words("sh -c x"),
+            &path,
+            Path::new("none"),
+        );
+        assert!(refused.contains("not run"), "{refused}");
+    }
+
+    #[test]
+    fn retry_reloads_a_failed_diff_and_keeps_the_selection() {
+        let (mut mgr, mut state, _) = queued(&["a", "b"], Path::new("/r"));
+        let home = Path::new("h");
+        state.handle(&mut mgr, Action::Select("b".into()), home);
+        state.finish(Done::Diff {
+            id: state.review_id.unwrap(),
+            files: Err("run gh: timed out".into()),
+        });
+        let job = state.handle(&mut mgr, Action::Retry, home);
+        assert!(matches!(job, Some(Job::Diff { .. })));
+        assert!(state.diff.is_none());
+        assert_eq!(state.selected.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn layout_actions_are_blocked_while_shown() {
+        let gui = [include_str!("mod.rs"), include_str!("mouse.rs")].concat();
+        let gui = gui.replace('\r', "");
+        for name in [
+            "toggle_zoom",
+            "split_pane_by_id",
+            "adjust_root_ratio",
+            "run_menu_action",
         ] {
-            let args = commit_diff_args(&words(line), "f");
-            let start = args.iter().position(|a| a == "-U1000000").unwrap() + 1;
-            let got = args[start..args.len() - 2].join(" ");
-            assert_eq!(got, want, "{line}");
+            let body = gui.split(&format!("fn {name}(")).nth(1).expect(name);
+            let start: String = body.chars().take(400).collect();
+            assert!(start.contains("self.wiring.tab.shown()"), "{name}");
         }
     }
 
     #[test]
-    fn commits_without_a_parent_are_previewed_against_nothing() {
-        let repo = tempfile::tempdir().unwrap();
-        let git = |args: &str| {
-            let out = Command::new("git")
-                .current_dir(repo.path())
-                .args(words(args))
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args}");
-        };
-        let shows = |line: &str| {
-            let lines = load_diff(ReviewKind::GitCommit, repo.path(), &words(line), "a").unwrap();
-            assert!(lines.iter().any(|l| l.text == "+one"), "{line}");
-        };
-        git("init -q");
-        std::fs::write(repo.path().join("a"), "one\n").unwrap();
-        git("add a");
-        shows("git commit -am x");
-        git("-c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -q -m x");
-        shows("git commit --amend --no-edit");
+    fn accept_all_runs_the_held_command_once() {
+        let (mut mgr, mut state, pane) = queued(&["a", "b"], Path::new("/r"));
+        let home = Path::new("h");
+        let job = state.handle(&mut mgr, Action::AcceptAll, home);
+        assert!(matches!(job, Some(Job::Run { pane: p, .. }) if p == pane));
+        assert!(state.handle(&mut mgr, Action::AcceptAll, home).is_none());
+        assert_eq!(mgr.reviews().count(), 0);
     }
 
     #[test]
-    fn pr_diff_names_the_merged_pr_or_gives_up() {
-        let got = pr_diff_args(&words("gh -R o/r pr merge 5 --squash -b text"));
-        assert_eq!(got.unwrap().join(" "), "pr diff --color=never --repo o/r 5");
-        assert!(pr_diff_args(&words("gh pr merge -sd 5")).is_err());
+    fn accept_all_keeps_an_earlier_denial() {
+        let (mut mgr, mut state, _) = queued(&["a", "b"], Path::new("/r"));
+        let home = Path::new("h");
+        state.handle(&mut mgr, Action::Deny("a".into()), home);
+        state.key("x", Some("no"), false, false);
+        assert!(state.handle(&mut mgr, Action::SubmitReason, home).is_none());
+        let job = state.handle(&mut mgr, Action::AcceptAll, home);
+        assert!(matches!(job, Some(Job::Tell { text, .. }) if text.contains("- a: no")));
     }
 
     #[test]
-    fn approved_commit_is_diffed_and_run_with_the_real_git() {
-        let repo = tempfile::tempdir().unwrap();
-        let git = |args: &str| {
-            let out = Command::new("git")
-                .current_dir(repo.path())
-                .args(words(args))
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args}");
-        };
-        git("init -q");
-        git("config user.email t@t");
-        git("config user.name t");
-        git("config commit.gpgsign false");
-        std::fs::write(repo.path().join("a"), "one\n").unwrap();
-        git("add a");
-        let argv = words("git commit -q -m x");
-        let lines = load_diff(ReviewKind::GitCommit, repo.path(), &argv, "a").unwrap();
-        assert!(lines.iter().any(|l| l.text == "+one"));
-        let path = std::env::var_os("PATH").unwrap();
-        let said = execute(1, repo.path(), &argv, &path, Path::new("none"));
-        assert!(said.contains("git ran"), "{said}");
-        git("rev-parse HEAD");
+    fn the_tab_opens_focuses_and_gives_way_to_terminals() {
+        let mut tab = PeekTab::default();
+        assert!(!tab.listed && !tab.shown());
+        tab.open(Some(1));
+        tab.open(Some(1));
+        tab.follow(Some(1));
+        assert!(tab.listed && tab.shown());
+        tab.leave();
+        assert!(tab.listed && !tab.shown());
+        tab.open(Some(1));
+        tab.follow(Some(2));
+        assert!(tab.listed && !tab.shown());
+        tab.close();
+        assert!(!tab.listed && !tab.shown());
+    }
 
-        std::fs::write(repo.path().join("a"), "two\n").unwrap();
-        git("add a");
-        let snapshot =
-            WorkspaceManager::review_snapshot(ReviewKind::GitCommit, repo.path(), &argv).unwrap();
-        let job = |job_snapshot: &str| Job::Run {
-            id: 3,
-            pane: 1,
-            kind: ReviewKind::GitCommit,
-            cwd: repo.path().to_path_buf(),
-            argv: argv.clone(),
-            snapshot: job_snapshot.to_string(),
-            shims: "none".into(),
-        };
-        std::fs::write(repo.path().join("a"), "three\n").unwrap();
-        git("add a");
-        let Done::Tell { text, .. } = run_job(job(&snapshot)) else {
-            panic!("expected a message");
-        };
-        assert!(text.contains(MOVED), "{text}");
-        let Done::Diff { lines, .. } = run_job(Job::Diff {
-            id: 3,
-            path: "a".into(),
-            kind: ReviewKind::GitCommit,
-            cwd: repo.path().to_path_buf(),
-            argv: argv.clone(),
-            snapshot: snapshot.clone(),
-        }) else {
-            panic!("expected a diff");
-        };
-        assert_eq!(lines.unwrap_err(), MOVED);
-        let now =
-            WorkspaceManager::review_snapshot(ReviewKind::GitCommit, repo.path(), &argv).unwrap();
-        let Done::Tell { text, .. } = run_job(job(&now)) else {
-            panic!("expected a message");
-        };
-        assert!(text.contains("git ran"), "{text}");
-
-        let refused = execute(2, repo.path(), &words("sh -c x"), &path, Path::new("none"));
-        assert!(refused.contains("not run"), "{refused}");
+    #[test]
+    fn shortcuts_never_reach_hidden_terminals() {
+        use AppShortcut as S;
+        assert_eq!(route(S::ClosePane), Route::Close);
+        for s in [
+            S::SplitRight,
+            S::PasteClipboard,
+            S::CopyBuffer,
+            S::ToggleZoom,
+        ] {
+            assert_eq!(route(s), Route::Drop, "{s:?}");
+        }
+        for s in [
+            S::CodePeek,
+            S::NewWorkspace,
+            S::TogglePalette,
+            S::NextUnread,
+        ] {
+            assert_eq!(route(s), Route::Run, "{s:?}");
+        }
     }
 }

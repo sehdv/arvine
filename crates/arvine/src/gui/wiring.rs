@@ -1,4 +1,4 @@
-//! Connects the Review page to the app: state, background work, keys.
+//! Connects the Code Peek workspace to the app: state, background work, keys.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -7,13 +7,12 @@ use std::sync::Arc;
 
 use arvine_mux::git::list_worktrees;
 use arvine_mux::pane_io::PaneIo;
-use arvine_mux::workspace::WorkspaceId;
+use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{div, prelude::*, px, AnyView, App, Context, KeyDownEvent, MouseButton, Window};
 
-use super::code_peek::{self, run_job, Action, CodePeekState, Job};
+use super::code_peek::{self, run_job, Action, CodePeekState, Done, Job, PeekTab};
 use super::diff_view::{DiffLineKind, ParsedDiffLine};
 use super::icons;
-use super::overview::{overview_visible, OverviewMode, OverviewPage};
 use super::pane_io::GuiPaneIo;
 use super::ArvineView;
 use crate::theme::{Radius, Space, Theme};
@@ -21,6 +20,7 @@ use crate::theme::{Radius, Space, Theme};
 #[derive(Default)]
 pub(super) struct Wiring {
     pub code_peek: CodePeekState,
+    pub tab: PeekTab,
     /// Reviews already announced.
     seen_reviews: HashSet<u64>,
 }
@@ -59,28 +59,51 @@ pub(super) fn peek_tip(
 impl ArvineView {
     /// A prompt that is off screen must not swallow keys. Called from render.
     pub(super) fn sync_pages(&mut self) {
-        if !overview_visible(self.overview_mode, self.overview_hover)
-            || self.overview_page != OverviewPage::Review
-        {
+        let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+        self.wiring.tab.follow(mgr.active_workspace_id());
+        drop(mgr);
+        if !self.wiring.tab.shown() {
             self.wiring.code_peek.reason = None;
         }
     }
 
-    fn open_review(&mut self, id: u64, cx: &mut Context<Self>) {
-        let review = {
+    /// Opens or focuses Code Peek, on the review it showed last or else the oldest.
+    pub(super) fn open_peek(&mut self, cx: &mut Context<Self>) {
+        let (active, id) = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.review(id).cloned()
+            let last = self.wiring.code_peek.review_id;
+            let last = last.filter(|id| mgr.review(*id).is_some());
+            let id = last.or_else(|| mgr.reviews().next().map(|r| r.id));
+            (mgr.active_workspace_id(), id)
+        };
+        self.wiring.tab.open(active);
+        self.overview_hover = false;
+        self.rename_edit = None;
+        if let Some(id) = id {
+            self.open_review(id, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_peek_tab(&mut self, cx: &mut Context<Self>) {
+        self.wiring.tab.close();
+        self.sync_pages();
+        cx.notify();
+    }
+
+    /// Shows review `id` in Code Peek.
+    pub(super) fn open_review(&mut self, id: u64, cx: &mut Context<Self>) {
+        let (active, review) = {
+            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            (mgr.active_workspace_id(), mgr.review(id).cloned())
         };
         let Some(review) = review else { return };
+        self.wiring.tab.open(active);
+        self.overview_hover = false;
         if self.wiring.code_peek.review_id != Some(id) {
-            if let Some(job) = self.wiring.code_peek.open(&review) {
-                self.run_peek_job(job, cx);
-            }
+            let job = self.wiring.code_peek.open(&review);
+            self.run_peek_job(job, cx);
         }
-        self.overview_mode = OverviewMode::Hidden;
-        self.overview_hover = true;
-        self.overview_pinned = true;
-        self.overview_page = OverviewPage::Review;
         cx.notify();
     }
 
@@ -105,6 +128,19 @@ impl ArvineView {
         cx.spawn(async move |view, cx| {
             let done = task.await;
             let _ = view.update(cx, |this, cx| {
+                if let Done::Tell {
+                    pane,
+                    warning: Some(warning),
+                    ..
+                } = &done
+                {
+                    let mut mgr = this.manager.lock().unwrap_or_else(|e| e.into_inner());
+                    let held = |w: &&Workspace| w.panes.contains_key(pane);
+                    if let Some(ws) = mgr.workspaces().into_iter().find(held).map(|w| w.id) {
+                        let title = Some("commit changed".to_string());
+                        let _ = mgr.notify_pane(ws, *pane, title, warning.clone());
+                    }
+                }
                 if let Some((pane, text)) = this.wiring.code_peek.finish(done) {
                     let io = GuiPaneIo {
                         ptys: Arc::clone(&this.ptys),
@@ -179,25 +215,6 @@ impl ArvineView {
             });
         }
         changed
-    }
-
-    pub(super) fn render_review_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let review = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let id = self.wiring.code_peek.review_id;
-            id.and_then(|id| mgr.review(id).cloned())
-        };
-        div()
-            .flex_1()
-            .min_h(px(0.))
-            .child(code_peek::render_code_peek(
-                &self.wiring.code_peek,
-                review.as_ref(),
-                self.theme,
-                Self::on_peek_action,
-                cx,
-            ))
-            .into_any_element()
     }
 
     /// Overview home rows leading to pending reviews.

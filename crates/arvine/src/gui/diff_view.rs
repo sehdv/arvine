@@ -57,7 +57,7 @@ fn parse_hunk_starts(header: &str) -> Option<(u32, u32)> {
 }
 
 /// Undo git's C-style quoting of a path holding quotes, backslashes or control characters.
-fn unquote(path: &str) -> String {
+pub(super) fn unquote(path: &str) -> String {
     let Some(inner) = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) else {
         return path.to_string();
     };

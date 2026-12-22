@@ -527,7 +527,7 @@ pub fn parse_pull_requests_json(raw: &str) -> Result<Vec<PullRequestInfo>, Strin
 }
 
 /// `Command::output` that kills and reaps the child once `limit` has passed.
-fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
+pub fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
     output_capped(cmd, limit, u64::MAX)
 }
 

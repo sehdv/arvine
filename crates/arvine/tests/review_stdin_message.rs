@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use arvine::{opener, shim, theme};
+use arvine::{opener, shim, terminal_input, theme};
 use arvine_mux::ipc::IpcServer;
 use arvine_mux::review::ReviewMode;
 use arvine_mux::workspace::WorkspaceManager;
@@ -53,6 +53,9 @@ mod gui {
 
     #[path = "../src/gui/diff_view.rs"]
     pub mod diff_view;
+
+    #[path = "../src/gui/code_peek_diff.rs"]
+    mod code_peek_diff;
 
     #[path = "../src/gui/code_peek.rs"]
     mod code_peek;

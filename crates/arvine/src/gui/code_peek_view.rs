@@ -1,0 +1,379 @@
+//! The Code Peek workspace: held reviews on the left, the selected file OLD | NEW on the
+//! right. Paths and contents are untrusted and only ever drawn as text.
+
+use arvine_mux::review::{FileVerdict, PendingReview, ReviewKind};
+use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedString};
+
+use super::code_peek::{Action, CodePeekState};
+use super::code_peek_diff::{Cell, Change, FileView, Row};
+use super::icons;
+use super::tooltips::tip;
+use super::ArvineView;
+use crate::theme::{Radius, Space, Theme};
+
+const RAIL_W_PX: f32 = 280.0;
+
+fn button(
+    t: Theme,
+    id: impl Into<gpui::ElementId>,
+    label: impl IntoElement,
+    action: Action,
+    cx: &mut Context<ArvineView>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(Space::xs())
+        .rounded(Radius::sm())
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.bg_header()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, _, window, cx| {
+                cx.stop_propagation();
+                view.on_peek_action(action.clone(), window, cx);
+            }),
+        )
+        .child(label)
+}
+
+fn side(t: Theme, cell: Option<&Cell>, tint: (gpui::Rgba, gpui::Rgba)) -> gpui::Div {
+    let (bg, fg) = match cell {
+        Some(c) if c.changed => tint,
+        _ => (rgba(0x00000000), t.text_secondary()),
+    };
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .gap(Space::sm())
+        .bg(bg)
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(40.))
+                .text_color(t.text_muted())
+                .children(cell.map(|c| c.line.to_string())),
+        )
+        // No `whitespace_nowrap`: long lines wrap, and the row grows for both sides.
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_color(fg)
+                .children(cell.map(|c| c.text.clone())),
+        )
+}
+
+fn row(t: Theme, (old, new): &Row) -> gpui::Div {
+    div()
+        .flex()
+        .gap(Space::sm())
+        .child(side(t, old.as_ref(), (t.diff_del_bg(), t.diff_del())))
+        .child(side(t, new.as_ref(), (t.diff_add_bg(), t.diff_add())))
+}
+
+fn status(file: Option<&FileView>) -> &'static str {
+    match file.map(|f| f.change) {
+        Some(Change::Added) => "added",
+        Some(Change::Modified) => "modified",
+        Some(Change::Deleted) => "deleted",
+        Some(Change::Renamed) => "renamed",
+        None => "",
+    }
+}
+
+/// One review's header and, for the shown one, its files.
+fn rail_review(
+    state: &CodePeekState,
+    review: &PendingReview,
+    t: Theme,
+    cx: &mut Context<ArvineView>,
+) -> AnyElement {
+    let id = review.id;
+    let shown = state.review_id == Some(id);
+    let (decided, total) = review.progress();
+    let kind = match review.kind {
+        ReviewKind::GitCommit => "git commit",
+        ReviewKind::GhPrMerge => "gh pr merge",
+    };
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(Space::xs())
+        .px(Space::sm())
+        .py(Space::xs())
+        .child(
+            div()
+                .id(("peek-review", id))
+                .flex_1()
+                .min_w(px(0.))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _, _, cx| view.open_review(id, cx)),
+                )
+                .child(format!("Review #{id} · {kind} · {decided}/{total}")),
+        )
+        .when(shown, |el| {
+            el.child(button(t, "peek-all", "Accept all", Action::AcceptAll, cx))
+        });
+    let mut out = div().flex().flex_col().child(header);
+    if !shown {
+        return out.into_any_element();
+    }
+    let loaded = state.diff.as_ref().and_then(|d| d.as_ref().ok());
+    for (i, file) in review.files.iter().enumerate() {
+        let path = file.path.clone();
+        let (mark, color) = match review.verdicts.get(&path) {
+            Some(FileVerdict::Approved) => (icons::CHECK, t.diff_add()),
+            Some(FileVerdict::Denied { .. }) => (icons::CLOSE, t.diff_del()),
+            None => (icons::DOT, t.text_muted()),
+        };
+        let selected = state.selected.as_ref() == Some(&path);
+        let name: SharedString = path.clone().into();
+        out = out.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(Space::xs())
+                .px(Space::sm())
+                .when(selected, |el| el.bg(t.bg_header()))
+                .child(icons::icon(mark, 12., color))
+                .child(icons::file_icon(t, &path))
+                .child(
+                    button(t, ("peek-file", i), name, Action::Select(path.clone()), cx)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap(),
+                )
+                .child(
+                    div()
+                        .text_color(t.text_muted())
+                        .child(status(loaded.and_then(|l| l.files.get(&path)))),
+                )
+                .child(button(
+                    t,
+                    ("peek-ok", i),
+                    icons::icon(icons::CHECK, 12., t.diff_add()),
+                    Action::Approve(path.clone()),
+                    cx,
+                ))
+                .child(button(
+                    t,
+                    ("peek-no", i),
+                    icons::icon(icons::CLOSE, 12., t.diff_del()),
+                    Action::Deny(path),
+                    cx,
+                )),
+        );
+    }
+    out.into_any_element()
+}
+
+/// The selected file, or why there is nothing to compare.
+fn compare(
+    state: &CodePeekState,
+    t: Theme,
+    cx: &mut Context<ArvineView>,
+) -> gpui::Stateful<gpui::Div> {
+    let body = div()
+        .id(SharedString::from(format!(
+            "peek-diff-{:?}-{:?}",
+            state.review_id, state.selected
+        )))
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .font_family("Consolas")
+        .text_size(px(11.));
+    let note = |text: String| div().p(Space::sm()).text_color(t.text_muted()).child(text);
+    // Entries that stand for a command whose files are unknown, unless a file has that name.
+    let real = |p: &str| {
+        let loaded = state.diff.as_ref().and_then(|d| d.as_ref().ok());
+        loaded.is_some_and(|l| l.files.contains_key(p))
+    };
+    let unknown = match state.selected.as_deref().filter(|p| !real(p)) {
+        Some("(interactive)") => Some(
+            "Interactive commit: what it takes is only chosen while it runs, so there is \
+             nothing to compare.",
+        ),
+        Some("(no file list)") => Some(
+            "The files of this merge could not be listed, so there is nothing to compare. \
+             Check the pull request before approving.",
+        ),
+        _ => None,
+    };
+    if let Some(text) = unknown {
+        return body.child(note(text.into()));
+    }
+    let loaded = match &state.diff {
+        None => return body.child(note("Loading...".into())),
+        Some(Err(e)) => {
+            let retry = button(t, "peek-retry", "Retry", Action::Retry, cx);
+            return body.child(note(e.clone())).child(div().flex().child(retry));
+        }
+        Some(Ok(loaded)) => loaded,
+    };
+    let file = state.selected.as_ref().and_then(|p| loaded.files.get(p));
+    let Some(file) = file else {
+        return body.child(note(
+            "No preview: the diff has no change for this path".into(),
+        ));
+    };
+    body.when(loaded.partial, |el| {
+        el.child(note(
+            "Partial context: the PR is not available locally, so only the lines around each \
+             change are shown."
+                .into(),
+        ))
+    })
+    .when(file.binary, |el| {
+        el.child(note("Binary file, no text to compare".into()))
+    })
+    .children(file.notes.iter().map(|n| note(n.clone())))
+    .children(file.rows.iter().map(|r| row(t, r)))
+    .when(file.hidden > 0, |el| {
+        el.child(note(format!("{} more rows not shown", file.hidden)))
+    })
+}
+
+impl ArvineView {
+    pub(super) fn render_code_peek(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let state = &self.wiring.code_peek;
+        let reviews: Vec<PendingReview> = {
+            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.reviews().cloned().collect()
+        };
+        let shown = reviews.iter().any(|r| state.review_id == Some(r.id));
+        let mut rail = div()
+            .id("peek-rail")
+            .w(px(RAIL_W_PX))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(t.border());
+        for review in &reviews {
+            rail = rail.child(rail_review(state, review, t, cx));
+        }
+        let reason = state.reason.as_ref().map(|(path, text)| {
+            div()
+                .flex()
+                .gap(Space::sm())
+                .p(Space::sm())
+                .border_b_1()
+                .border_color(t.border_focus())
+                .child(format!("Why deny {path}? {text}_"))
+                .child(button(t, "peek-send", "Deny", Action::SubmitReason, cx))
+                .child(button(t, "peek-cancel", "Cancel", Action::CancelReason, cx))
+        });
+        let title = |text| div().flex_1().px(Space::sm()).child(text);
+        let right = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .children(
+                state
+                    .status
+                    .clone()
+                    .map(|s| div().px(Space::sm()).text_color(t.text_muted()).child(s)),
+            )
+            .map(|el| {
+                if !shown {
+                    return el.child(div().p(Space::sm()).child("No pending review selected"));
+                }
+                el.children(reason)
+                    .child(
+                        div()
+                            .flex()
+                            .border_b_1()
+                            .border_color(t.border())
+                            .text_color(t.text_muted())
+                            .child(title("OLD"))
+                            .child(title("NEW")),
+                    )
+                    .child(compare(state, t, cx))
+            });
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .bg(t.bg_pane())
+            .text_xs()
+            // GPUI text defaults to black; names, buttons and notes inherit this.
+            .text_color(t.text_primary())
+            .child(rail)
+            .child(right)
+            .into_any_element()
+    }
+
+    /// The workspace's sidebar button. It never carries a status ring or dot.
+    pub(super) fn render_peek_entry(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let t = self.theme;
+        let tab = &self.wiring.tab;
+        if !tab.listed {
+            return None;
+        }
+        let shown = tab.shown();
+        let close = div()
+            .id("peek-tab-close")
+            .px(px(3.))
+            .text_color(t.text_muted())
+            .cursor_pointer()
+            .tooltip(tip(t, "Close Code Peek".to_string()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_peek_tab(cx);
+                }),
+            )
+            .child("x");
+        let entry = div()
+            .id("peek-tab")
+            .rounded(Radius::sm())
+            .bg(if shown {
+                t.bg_card_active()
+            } else {
+                t.bg_card()
+            })
+            .border_1()
+            .border_color(if shown { t.border_focus() } else { t.border() })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .text_xs()
+            .text_color(t.text_primary())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.open_peek(cx)),
+            )
+            .child(icons::icon(icons::CODE_PEEK, 14., t.text_primary()));
+        let entry = if compact {
+            entry
+                .w(px(32.))
+                .h(px(32.))
+                .justify_center()
+                .relative()
+                .tooltip(tip(t, "Code Peek".to_string()))
+                .child(close.absolute().top(px(-3.)).right(px(-1.)))
+        } else {
+            entry
+                .px(Space::sm())
+                .py(px(6.))
+                .gap(px(6.))
+                .child(div().flex_1().child("Code Peek"))
+                .child(close)
+        };
+        Some(entry.into_any_element())
+    }
+}

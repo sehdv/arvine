@@ -1,4 +1,4 @@
-//! Floating Overview panel: live sections that expand in place, plus the Diff and Review pages.
+//! Floating Overview panel: live sections that expand in place, plus the Diff page.
 
 use std::collections::HashSet;
 
@@ -27,7 +27,6 @@ pub enum OverviewPage {
     #[default]
     Home,
     Diff,
-    Review,
 }
 
 /// Home sections that can be expanded in place.
@@ -78,7 +77,6 @@ impl OverviewPage {
         match self {
             Self::Home => "Overview",
             Self::Diff => "Git Diff",
-            Self::Review => "Review",
         }
     }
 }
@@ -88,7 +86,6 @@ pub fn overview_panel_width(page: OverviewPage) -> f32 {
     match page {
         OverviewPage::Home => 316.0,
         OverviewPage::Diff => 460.0,
-        OverviewPage::Review => 760.0,
     }
 }
 
@@ -587,6 +584,7 @@ impl ArvineView {
                                             this.manager.lock().unwrap_or_else(|e| e.into_inner());
                                         let _ = mgr.focus_pane(ws_id, pid);
                                         drop(mgr);
+                                        this.wiring.tab.leave();
                                         window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     }),
@@ -655,7 +653,6 @@ impl ArvineView {
         let body = match page {
             OverviewPage::Home => self.render_overview_home(active_ws, cx),
             OverviewPage::Diff => self.render_diff_drawer(active_ws, cx),
-            OverviewPage::Review => self.render_review_page(cx),
         };
 
         div()
@@ -799,9 +796,8 @@ mod tests {
     }
 
     #[test]
-    fn overview_panel_width_expands_for_diff_and_review() {
+    fn overview_panel_width_expands_for_diff() {
         let w = overview_panel_width;
-        assert!(w(OverviewPage::Review) > w(OverviewPage::Diff));
         assert!(w(OverviewPage::Diff) > w(OverviewPage::Home));
     }
 

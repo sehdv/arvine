@@ -1,6 +1,8 @@
 mod approval;
 mod canvas;
 mod code_peek;
+mod code_peek_diff;
+mod code_peek_view;
 pub mod cwd;
 mod diff_view;
 pub mod feed_view;
@@ -520,6 +522,9 @@ impl ArvineView {
     }
 
     pub(super) fn toggle_zoom(&mut self, cx: &mut Context<Self>) {
+        if self.wiring.tab.shown() {
+            return; // the hidden layout stays as it is
+        }
         if self.zoomed_pane.is_some() {
             self.zoomed_pane = None;
         } else {
@@ -533,6 +538,7 @@ impl ArvineView {
     }
 
     pub(super) fn cycle_workspace(&mut self, delta: isize) {
+        self.wiring.tab.leave();
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
         let cur = mgr
@@ -559,6 +565,7 @@ impl ArvineView {
     }
 
     pub(super) fn spawn_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wiring.tab.leave();
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         let cwd = cwd::active_pane_cwd(&mgr)
             .or_else(|| std::env::current_dir().ok())
@@ -606,6 +613,9 @@ impl ArvineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.wiring.tab.shown() {
+            return; // the hidden layout stays as it is
+        }
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         let _ = mgr.split_pane(ws_id, pane_id, axis);
         drop(mgr);
@@ -615,6 +625,9 @@ impl ArvineView {
     }
 
     fn adjust_root_ratio(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if self.wiring.tab.shown() {
+            return; // the hidden layout stays as it is
+        }
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ws_id) = mgr.active_workspace_id() {
             if let Some(cur) = mgr.workspace(ws_id).and_then(|w| w.layout.ratio()) {
@@ -699,6 +712,7 @@ impl ArvineView {
     }
 
     pub(super) fn jump_next_unread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wiring.tab.leave();
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ws_id, pane_id)) = mgr.next_unread_pane() {
             let _ = mgr.focus_pane(ws_id, pane_id);
@@ -728,16 +742,8 @@ impl ArvineView {
             PaletteAction::NewWorktree => self.spawn_worktree_workspace(window, cx),
             PaletteAction::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
             PaletteAction::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
-            PaletteAction::ClosePane => {
-                let target = {
-                    let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                    mgr.active_workspace_id()
-                        .and_then(|ws| mgr.workspace(ws).map(|w| (ws, w.active_pane)))
-                };
-                if let Some((ws_id, pane_id)) = target {
-                    self.close_pane_or_workspace(ws_id, pane_id, window, cx);
-                }
-            }
+            PaletteAction::ClosePane => self.run_shortcut(AppShortcut::ClosePane, window, cx),
+            PaletteAction::CodePeek => self.open_peek(cx),
             PaletteAction::ToggleBarn => {
                 self.open_overview_section(overview::Section::Barn, cx);
             }
@@ -755,7 +761,7 @@ impl ArvineView {
                 cx.notify();
             }
             PaletteAction::NextUnread => self.jump_next_unread(window, cx),
-            PaletteAction::CopyBuffer => self.copy_active_buffer(cx),
+            PaletteAction::CopyBuffer => self.run_shortcut(AppShortcut::CopyBuffer, window, cx),
             PaletteAction::ScrollBottom => {
                 let active_pane = {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -772,6 +778,7 @@ impl ArvineView {
                 cx.notify();
             }
             PaletteAction::FocusWorkspace(ws_id) => {
+                self.wiring.tab.leave();
                 let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = mgr.select_workspace(ws_id);
                 drop(mgr);
@@ -779,6 +786,7 @@ impl ArvineView {
                 cx.notify();
             }
             PaletteAction::FocusPane(ws_id, pane_id) => {
+                self.wiring.tab.leave();
                 let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = mgr.focus_pane(ws_id, pane_id);
                 drop(mgr);
@@ -793,6 +801,9 @@ impl ArvineView {
     }
 
     pub(super) fn write_active_pty_each(&self, make: impl Fn(&PtySession) -> Vec<u8>) {
+        if self.wiring.tab.shown() {
+            return; // keys, pastes and drops never reach a hidden terminal
+        }
         let targets: Vec<PaneId> = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             mgr.active_workspace_id()
@@ -992,6 +1003,13 @@ impl ArvineView {
     }
 
     fn run_shortcut(&mut self, shortcut: AppShortcut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wiring.tab.shown() {
+            match code_peek::route(shortcut) {
+                code_peek::Route::Run => {}
+                code_peek::Route::Close => return self.close_peek_tab(cx),
+                code_peek::Route::Drop => return,
+            }
+        }
         match shortcut {
             AppShortcut::NewWorkspace => self.spawn_new_workspace(window, cx),
             AppShortcut::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
@@ -1012,6 +1030,7 @@ impl ArvineView {
             AppShortcut::ToggleBarn => {
                 self.open_overview_section(overview::Section::Barn, cx);
             }
+            AppShortcut::CodePeek => self.open_peek(cx),
             AppShortcut::TogglePalette => self.toggle_palette(cx),
             AppShortcut::ToggleFrost => self.toggle_frosted(window, cx),
             AppShortcut::ToggleSync => {
@@ -1235,14 +1254,17 @@ impl Render for ArvineView {
         self.sync_pages();
         self.sync_pr_diffs(active_ws.as_ref(), cx);
 
+        let peek = self.wiring.tab.shown();
+        let lit = active_ws_id.filter(|_| !peek);
         let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
         let sidebar = if self.show_sidebar || self.sidebar_hover {
-            self.render_sidebar(&workspaces, active_ws_id, cx)
+            self.render_sidebar(&workspaces, lit, cx)
         } else {
-            self.render_compact_sidebar(&workspaces, active_ws_id, cx)
+            self.render_compact_sidebar(&workspaces, lit, cx)
         };
 
         let canvas = match &active_ws {
+            _ if peek => self.render_code_peek(cx),
             Some(ws) => {
                 let zoomed_node = self.zoomed_pane.map(SplitNode::Leaf);
                 let layout = zoomed_node.as_ref().unwrap_or(&ws.layout);

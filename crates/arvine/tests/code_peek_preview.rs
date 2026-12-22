@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use arvine::{opener, shim, theme};
+use arvine::{opener, shim, terminal_input, theme};
 use arvine_mux::review::ReviewKind;
 use arvine_mux::workspace::WorkspaceManager;
 
@@ -50,6 +50,9 @@ mod gui {
     #[path = "../src/gui/diff_view.rs"]
     pub mod diff_view;
 
+    #[path = "../src/gui/code_peek_diff.rs"]
+    mod code_peek_diff;
+
     #[path = "../src/gui/code_peek.rs"]
     mod code_peek;
 
@@ -63,15 +66,25 @@ mod gui {
     ) -> Result<Vec<String>, String> {
         let job = code_peek::Job::Diff {
             id: 1,
-            path: path.to_string(),
             kind,
             cwd: cwd.to_path_buf(),
             argv: argv.to_vec(),
             snapshot,
         };
         match code_peek::run_job(job) {
-            code_peek::Done::Diff { lines, .. } => {
-                lines.map(|l| l.into_iter().map(|l| l.text).collect())
+            code_peek::Done::Diff { files, .. } => {
+                let loaded = files?;
+                let file = loaded.files.get(path).ok_or("No preview for this entry")?;
+                let line = |c: &Option<code_peek_diff::Cell>, mark: char| {
+                    let c = c.as_ref().filter(|c| c.changed)?;
+                    Some(format!("{mark}{}", c.text))
+                };
+                Ok(file
+                    .rows
+                    .iter()
+                    .flat_map(|(old, new)| [line(old, '-'), line(new, '+')])
+                    .flatten()
+                    .collect())
             }
             other => Err(format!("{other:?}")),
         }
