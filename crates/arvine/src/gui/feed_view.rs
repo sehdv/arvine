@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use arvine_mux::barn::BarnEntry;
 use gpui::{div, prelude::*, px, Context, MouseButton};
 
-use crate::gui::ArvineView;
+use crate::gui::{icons, ArvineView};
 use crate::theme::{Radius, Space, Theme};
 
 pub const FEED_PREFIX: &str = "feed/";
@@ -20,12 +20,12 @@ pub enum FeedOutcome {
 }
 
 impl FeedOutcome {
-    pub fn glyph(self) -> &'static str {
+    pub fn icon(self) -> &'static str {
         match self {
-            Self::Requested => "⋯",
-            Self::Ok => "✓",
-            Self::Failed => "✗",
-            Self::Unknown => "·",
+            Self::Requested => icons::ELLIPSIS,
+            Self::Ok => icons::CHECK,
+            Self::Failed => icons::CLOSE,
+            Self::Unknown => icons::DOT,
         }
     }
 
@@ -248,12 +248,7 @@ pub(super) fn render_feed_section(
                     .items_start()
                     .gap(Space::xs())
                     .font_family("Consolas")
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(r.outcome.color(t))
-                            .child(r.outcome.glyph()),
-                    )
+                    .child(icons::icon(r.outcome.icon(), 12., r.outcome.color(t)))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -352,8 +347,8 @@ mod tests {
                 FeedOutcome::Unknown
             ]
         );
-        let g: Vec<_> = o.iter().map(|o| o.glyph()).collect();
-        assert_eq!(g, ["✗", "⋯", "✓", "·"]);
+        let g: Vec<_> = o.iter().map(|o| o.icon()).collect();
+        assert_eq!(g, [icons::CLOSE, icons::ELLIPSIS, icons::CHECK, icons::DOT]);
     }
 
     #[test]

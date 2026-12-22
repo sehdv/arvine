@@ -3,7 +3,7 @@ use gpui::{canvas, div, point, prelude::*, px, Context, MouseButton, MouseDownEv
 
 use crate::gui::canvas::{agent_breakdown, ws_status, WsStatus};
 use crate::gui::tooltips::tip;
-use crate::gui::{feed_view, ArvineView};
+use crate::gui::{feed_view, icons, ArvineView};
 use crate::palette::{build_palette_entries, filter_palette, MAX_VISIBLE_PALETTE_ITEMS};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
@@ -147,6 +147,7 @@ impl ArvineView {
                     .w(px(580.))
                     .max_h(px(480.))
                     .bg(t.bg_floating())
+                    .shadow_lg()
                     .border_1()
                     .border_color(t.border_focus())
                     .rounded(Radius::lg())
@@ -182,7 +183,7 @@ impl ArvineView {
                                     .flex_row()
                                     .items_center()
                                     .gap(Space::sm())
-                                    .child(div().text_sm().text_color(t.text_muted()).child("⌕"))
+                                    .child(icons::icon(icons::SEARCH, 14., t.text_muted()))
                                     .child(
                                         div()
                                             .text_sm()
@@ -690,7 +691,7 @@ impl ArvineView {
                             self.is_streaming(ws),
                         );
                         let initials = workspace_initials(&ws.name);
-                        let micro_badge = has_agent.then_some("✦");
+                        let micro_badge = has_agent.then_some(icons::SPARKLES);
                         let branch = ws
                             .git
                             .as_ref()
@@ -766,10 +767,7 @@ impl ArvineView {
                                         .absolute()
                                         .bottom(px(1.))
                                         .right(px(2.))
-                                        .text_color(t.text_muted())
-                                        .text_size(px(9.))
-                                        .line_height(px(9.))
-                                        .child(badge),
+                                        .child(icons::icon(badge, 9., t.text_muted())),
                                 )
                             })
                             .when(is_worktree, |el| {

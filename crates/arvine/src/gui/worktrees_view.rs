@@ -14,6 +14,7 @@ use arvine_mux::git::{
 use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId, WorkspaceManager};
 use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel, Window};
 
+use super::icons;
 use super::tooltips::tip;
 use super::ArvineView;
 use crate::theme::{Radius, Space};
@@ -560,6 +561,7 @@ impl ArvineView {
             .p(Space::sm())
             .rounded(Radius::lg())
             .bg(t.bg_dropdown())
+            .shadow_lg()
             .border_1()
             .border_color(t.border_focus())
             .flex()
@@ -704,6 +706,7 @@ impl ArvineView {
                                     .items_center()
                                     .gap(Space::xs())
                                     .overflow_hidden()
+                                    .child(icons::icon(icons::BRANCH, 12., t.text_muted()))
                                     .child(
                                         div()
                                             .min_w(px(0.))
@@ -784,9 +787,9 @@ impl ArvineView {
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(Radius::sm())
-                            .text_color(t.text_muted())
+                            .group("wt-reveal")
                             .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_base()).text_color(t.text_primary()))
+                            .hover(|s| s.bg(t.bg_base()))
                             .tooltip(tip(t, "Open in file explorer".to_string()))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -795,7 +798,10 @@ impl ArvineView {
                                     crate::opener::show_folder(cx, &reveal);
                                 }),
                             )
-                            .child("⧉"),
+                            .child(
+                                icons::icon(icons::FOLDER_OPEN, 12., t.text_muted())
+                                    .group_hover("wt-reveal", |s| s.text_color(t.text_primary())),
+                            ),
                     )
                     .when(!is_main, |el| {
                         el.child(
@@ -804,9 +810,9 @@ impl ArvineView {
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(Radius::sm())
-                                .text_color(t.text_muted())
+                                .group("wt-rm")
                                 .cursor_pointer()
-                                .hover(|s| s.bg(t.bg_base()).text_color(t.diff_del()))
+                                .hover(|s| s.bg(t.bg_base()))
                                 .tooltip(tip(t, "Remove worktree".to_string()))
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -820,7 +826,10 @@ impl ArvineView {
                                         );
                                     }),
                                 )
-                                .child("✕"),
+                                .child(
+                                    icons::icon(icons::CLOSE, 12., t.text_muted())
+                                        .group_hover("wt-rm", |s| s.text_color(t.diff_del())),
+                                ),
                         )
                     })
             }))

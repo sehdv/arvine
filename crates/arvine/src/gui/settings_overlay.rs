@@ -3,7 +3,7 @@ use std::time::Instant;
 use arvine_mux::review::ReviewMode;
 use gpui::{div, prelude::*, px, Context, MouseButton, Window};
 
-use crate::gui::{panels, tooltips, ArvineView, STATUS_BAR_PX};
+use crate::gui::{icons, panels, tooltips, ArvineView, STATUS_BAR_PX};
 use crate::shortcuts::{leader_hint, leader_live};
 use crate::theme::{save_ui_prefs, Appearance, GlassStyle, Radius, Space, Theme};
 
@@ -40,16 +40,15 @@ fn mode_row(
                 .flex_row()
                 .items_center()
                 .gap(Space::sm())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if active {
-                            t.text_primary()
-                        } else {
-                            t.text_muted()
-                        })
-                        .child(icon),
-                )
+                .child(icons::icon(
+                    icon,
+                    12.,
+                    if active {
+                        t.text_primary()
+                    } else {
+                        t.text_muted()
+                    },
+                ))
                 .child(
                     div()
                         .text_xs()
@@ -322,7 +321,7 @@ impl ArvineView {
                                 mode_row(
                                     t,
                                     "vs-frosted-liquid",
-                                    "❄",
+                                    icons::FROST,
                                     "Frosted",
                                     t.frosted && t.glass_style == GlassStyle::FrostedLiquid,
                                 )
@@ -342,7 +341,7 @@ impl ArvineView {
                                 mode_row(
                                     t,
                                     "vs-liquid",
-                                    "◈",
+                                    icons::GLASS,
                                     "Liquid",
                                     t.frosted && t.glass_style == GlassStyle::Liquid,
                                 )
@@ -354,17 +353,18 @@ impl ArvineView {
                                 ),
                             )
                             .child(
-                                mode_row(t, "vs-solid", "■", "Solid", !t.frosted).on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.set_glass_mode(
-                                            false,
-                                            this.theme.glass_style,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ),
+                                mode_row(t, "vs-solid", icons::SOLID, "Solid", !t.frosted)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.set_glass_mode(
+                                                false,
+                                                this.theme.glass_style,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
                             ),
                     ),
             )
@@ -464,6 +464,7 @@ impl ArvineView {
             .p(Space::md())
             .rounded(Radius::lg())
             .bg(t.bg_floating())
+            .shadow_lg()
             .border_1()
             .border_color(t.border_focus())
             .flex()
@@ -501,10 +502,8 @@ impl ArvineView {
                             .px(Space::xs())
                             .py(px(2.))
                             .rounded(Radius::sm())
-                            .text_xs()
-                            .text_color(t.text_muted())
                             .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()).text_color(t.text_primary()))
+                            .hover(|s| s.bg(t.bg_card_active()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -512,7 +511,7 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .child("✕"),
+                            .child(icons::icon(icons::CLOSE, 12., t.text_muted())),
                     ),
             )
             .child(self.view_section(cx));

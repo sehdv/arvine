@@ -346,6 +346,7 @@ impl ArvineView {
             .py(Space::xs())
             .rounded(Radius::md())
             .bg(t.bg_dropdown())
+            .shadow_lg()
             .border_1()
             .border_color(t.border_focus())
             .flex()

@@ -1,5 +1,6 @@
 //! Revamped Git Diff drawer: interactive changed-file filter, ratio bar, and line-numbered hunks.
 
+use super::icons;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -218,6 +219,16 @@ pub fn diff_ratio_widths(insertions: usize, deletions: usize, total_px: f32) -> 
     (add_w, del_w)
 }
 
+/// Tint for a pull request by its check state.
+pub(super) fn pr_color(t: Theme, state: CheckState) -> gpui::Rgba {
+    match state {
+        CheckState::Passing => t.diff_add(),
+        CheckState::Failing => t.diff_del(),
+        CheckState::Pending => t.warm_yellow(0xff),
+        CheckState::None => t.text_muted(),
+    }
+}
+
 fn render_diff_line(t: Theme, line: ParsedDiffLine) -> gpui::AnyElement {
     let (bg, fg) = match line.kind {
         DiffLineKind::Added => (Some(t.diff_add_bg()), t.diff_add()),
@@ -350,6 +361,10 @@ impl ArvineView {
                                     .border_color(t.border())
                                     .text_size(px(10.))
                                     .text_color(t.text_secondary())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(icons::icon(icons::BRANCH, 12., t.text_muted()))
                                     .child(branch.clone()),
                             )
                             .when(total_ins > 0 || total_del > 0, |el| {
@@ -396,6 +411,10 @@ impl ArvineView {
                                             cx.notify();
                                         }),
                                     )
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(icons::icon(icons::DIFF, 12., t.text_secondary()))
                                     .child(format!("Changes ({})", files.len())),
                             )
                             .child(
@@ -423,6 +442,10 @@ impl ArvineView {
                                             cx.notify();
                                         }),
                                     )
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(icons::icon(icons::PULL_REQUEST, 12., t.text_secondary()))
                                     .child(format!("PRs ({})", prs.len())),
                             ),
                     ),
@@ -442,12 +465,7 @@ impl ArvineView {
                 })
                 .children(prs.iter().enumerate().map(|(idx, pr)| {
                     let url = pr.url.clone();
-                    let check_color = match pr.checks_state {
-                        CheckState::Passing => t.diff_add(),
-                        CheckState::Failing => t.diff_del(),
-                        CheckState::Pending => t.warm_yellow(0xff),
-                        CheckState::None => t.text_muted(),
-                    };
+                    let check_color = pr_color(t, pr.checks_state);
                     div()
                         .id(("diff-pr-card", idx))
                         .p(Space::sm())
@@ -482,11 +500,7 @@ impl ArvineView {
                                         .items_center()
                                         .gap(Space::xs())
                                         .child(
-                                            div()
-                                                .w(px(6.))
-                                                .h(px(6.))
-                                                .rounded(Radius::pill())
-                                                .bg(check_color),
+                                            icons::icon(icons::PULL_REQUEST, 12., check_color),
                                         )
                                         .child(
                                             div()
@@ -508,9 +522,14 @@ impl ArvineView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.))
-                                        .text_color(t.text_muted())
-                                        .child("↗ Open"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(10.))
+                                    .text_color(t.text_muted())
+                                    .child(icons::icon(icons::EXTERNAL, 10., t.text_muted()))
+                                    .child("Open"),
                                 ),
                         )
                         .child(div().text_color(t.text_primary()).child(pr.title.clone()))
@@ -652,6 +671,7 @@ impl ArvineView {
                                         cx.notify();
                                     }),
                                 )
+                                .child(icons::file_icon(t, &f.path))
                                 .child(
                                     div()
                                         .flex_1()
@@ -683,9 +703,9 @@ impl ArvineView {
                                                 .id(("diff-file-open", idx))
                                                 .px(px(4.))
                                                 .rounded(Radius::sm())
-                                                .text_color(t.text_muted())
+                                                .group("diff-file-open")
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(t.bg_base()).text_color(t.text_primary()))
+                                                .hover(|s| s.bg(t.bg_base()))
                                                 .tooltip(tip(t, "Open in file explorer".to_string()))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
@@ -708,7 +728,16 @@ impl ArvineView {
                                                         }
                                                     }),
                                                 )
-                                                .child("↗"),
+                                                .child(
+                                                    icons::icon(
+                                                        icons::FOLDER_OPEN,
+                                                        12.,
+                                                        t.text_muted(),
+                                                    )
+                                                    .group_hover("diff-file-open", |s| {
+                                                        s.text_color(t.text_primary())
+                                                    }),
+                                                ),
                                         ),
                                 )
                         })),
@@ -731,8 +760,13 @@ impl ArvineView {
                             .bg(t.bg_card())
                             .border_b_1()
                             .border_color(t.border())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(Space::xs())
                             .font_family("Consolas")
                             .text_color(t.text_primary())
+                            .child(icons::file_icon(t, &path))
                             .child(path),
                     )
                     .children(lines.into_iter().map(|line| render_diff_line(t, line)))
