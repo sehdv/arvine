@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arvine_mux::git::{
-    allocate_worktree, allocate_worktree_from, check_removable, checkout_worktree, inspect_git,
+    allocate_worktree, allocate_worktree_from, check_removal, checkout_worktree, inspect_git,
     list_worktrees, primary_repo_root, remove_worktree, sanitize_slug, worktree_status,
     WorktreeInfo, WorktreeStatus,
 };
@@ -391,10 +391,10 @@ impl ArvineView {
         self.worktree_status = Some("Removing worktree...".to_string());
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
-            let path = target.clone();
+            let (root, path) = (main.clone(), target.clone());
             let check = cx
                 .background_executor()
-                .spawn(async move { check_removable(&path) })
+                .spawn(async move { check_removal(&root, &path) })
                 .await;
             let _ = view.update_in(cx, |this, window, cx| match check {
                 Ok(()) => this.close_checked_panes_and_remove(target, main, window, cx),
@@ -421,9 +421,15 @@ impl ArvineView {
             let total: usize = mgr.workspaces().iter().map(|w| w.panes.len()).sum();
             // Closing every pane would leave the window with no workspace.
             if total > 0 && panes.len() == total {
-                mgr.create_workspace("main".to_string(), main);
+                mgr.create_workspace("main".to_string(), main.clone());
             }
             panes
+        };
+        // git cannot run inside a folder that is gone.
+        let cwd = if target.is_dir() {
+            target.clone()
+        } else {
+            main
         };
         let closed = !panes.is_empty();
         for (ws, pane) in panes {
@@ -431,13 +437,13 @@ impl ArvineView {
         }
         self.run_worktree_action(
             move |_| {
-                let first = remove_worktree(&target, &target, false);
+                let first = remove_worktree(&cwd, &target, false);
                 if first.is_ok() || !closed {
                     return first;
                 }
                 // Windows releases a killed process's handles a moment later.
                 std::thread::sleep(Duration::from_millis(500));
-                remove_worktree(&target, &target, false)
+                remove_worktree(&cwd, &target, false)
             },
             cx,
         );

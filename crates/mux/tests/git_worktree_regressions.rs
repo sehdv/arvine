@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use arvine_mux::git::{
-    allocate_worktree, inspect_git, parse_pull_requests_json, remove_worktree, CheckState,
-    WorktreeAllocation,
+    allocate_worktree, check_removal, inspect_git, list_worktrees, parse_pull_requests_json,
+    remove_worktree, CheckState, WorktreeAllocation,
 };
 
 fn git(cwd: &Path, args: &[&str]) -> String {
@@ -331,4 +331,59 @@ fn inspect_git_ignores_repo_diff_settings_and_textconv() {
     assert!(diff.contains("rename from old.txt"), "{diff}");
     assert!(diff.contains("\n \n-b\n+c"), "{diff}");
     assert!(!diff.contains("CONV:"), "{diff}");
+}
+
+/// Linked worktrees of `repo` as git lists them.
+fn linked(repo: &Path) -> Vec<PathBuf> {
+    let list = list_worktrees(repo).expect("list");
+    list.into_iter().skip(1).map(|w| w.path).collect()
+}
+
+#[test]
+fn removing_a_deleted_worktree_drops_only_its_own_registration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let group = dir.path().join("group");
+    for (name, how) in [("on branch", &["-b", "b"][..]), ("detached", &["--detach"])] {
+        let path = group.join(name).to_string_lossy().to_string();
+        let mut args = vec!["worktree", "add", "-q"];
+        args.extend(how);
+        args.push(&path);
+        git(&repo, &args);
+    }
+    std::fs::remove_dir_all(&group).expect("delete parent");
+    let gone = linked(&repo);
+    assert_eq!(gone.len(), 2);
+    for (left, target) in [(1, &gone[0]), (0, &gone[1])] {
+        assert_eq!(check_removal(&repo, target), Ok(()));
+        assert_eq!(remove_worktree(&repo, target, false), Ok(()));
+        assert_eq!(linked(&repo).len(), left, "no blanket prune");
+    }
+}
+
+#[test]
+fn a_locked_or_unregistered_missing_worktree_is_still_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let wt = allocate_worktree(&repo, "locked").expect("alloc").path;
+    let listed = linked(&repo).remove(0);
+    git(&repo, &["worktree", "lock", &listed.to_string_lossy()]);
+    std::fs::remove_dir_all(&wt).expect("delete folder");
+
+    let locked = Err("worktree is locked".to_string());
+    assert_eq!(check_removal(&repo, &listed), locked);
+    assert!(remove_worktree(&repo, &listed, false).is_err());
+    assert_eq!(linked(&repo).len(), 1);
+    assert!(check_removal(&repo, &dir.path().join("never-added")).is_err());
+}
+
+#[test]
+fn an_existing_worktree_is_checked_as_before() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let wt = allocate_worktree(&repo, "dirty").expect("alloc").path;
+    assert_eq!(check_removal(&repo, &wt), Ok(()));
+    std::fs::write(wt.join("new.txt"), "x").expect("write");
+    assert!(check_removal(&repo, &wt).is_err());
+    assert!(check_removal(&repo, &repo).is_err());
 }
