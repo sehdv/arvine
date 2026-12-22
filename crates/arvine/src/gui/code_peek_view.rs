@@ -188,8 +188,12 @@ fn compare(
         .font_family("Consolas")
         .text_size(px(11.));
     let note = |text: String| div().p(Space::sm()).text_color(t.text_muted()).child(text);
-    // Entries that stand for a command whose files are unknown, not for a path.
-    let unknown = match state.selected.as_deref() {
+    // Entries that stand for a command whose files are unknown, unless a file has that name.
+    let real = |p: &str| {
+        let loaded = state.diff.as_ref().and_then(|d| d.as_ref().ok());
+        loaded.is_some_and(|l| l.files.contains_key(p))
+    };
+    let unknown = match state.selected.as_deref().filter(|p| !real(p)) {
         Some("(interactive)") => Some(
             "Interactive commit: what it takes is only chosen while it runs, so there is \
              nothing to compare.",

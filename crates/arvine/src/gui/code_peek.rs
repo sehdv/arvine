@@ -541,6 +541,19 @@ mod tests {
     }
 
     #[test]
+    fn only_git_and_gh_are_ever_run() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let refused = execute(
+            2,
+            Path::new("."),
+            &words("sh -c x"),
+            &path,
+            Path::new("none"),
+        );
+        assert!(refused.contains("not run"), "{refused}");
+    }
+
+    #[test]
     fn retry_reloads_a_failed_diff_and_keeps_the_selection() {
         let (mut mgr, mut state, _) = queued(&["a", "b"], Path::new("/r"));
         let home = Path::new("h");

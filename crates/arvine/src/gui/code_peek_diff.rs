@@ -3,17 +3,18 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arvine_mux::git::{output_with_timeout, repo_toplevel};
-use arvine_mux::review::{classify, commit_takes, ReviewKind, ReviewMode};
+use arvine_mux::review::{classify, commit_plan, CommitPlan, ReviewKind, ReviewMode};
 
 use super::diff_view::{parse_unified_diff, unquote, DiffLineKind, ParsedDiffLine};
 
 // shortcut: capped rows and line length instead of a virtual list (wrapped rows differ in
 // height); use gpui `list` if long files matter.
 const MAX_ROWS: usize = 2000;
-const MAX_COLS: usize = 2000;
+const MAX_COLS: usize = 20_000;
 /// A stalled `git` or `gh` ends in an error the view offers to retry.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -31,6 +32,8 @@ pub(super) struct Cell {
     pub line: u32,
     pub text: String,
     pub changed: bool,
+    /// The line was longer than what is kept.
+    pub cut: bool,
 }
 
 pub(super) type Row = (Option<Cell>, Option<Cell>);
@@ -55,12 +58,68 @@ pub(super) struct Loaded {
     pub partial: bool,
 }
 
+/// Characters that draw as nothing, or reorder what is around them.
+fn hidden_char(c: char) -> bool {
+    (c.is_control() && c != '\t')
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
+/// The line as drawn: tabs, carriage returns and invisible characters get a mark.
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("→   "),
+            '\r' => out.push('␍'),
+            c if hidden_char(c) => out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn cell(line: Option<u32>, raw: &str, changed: bool) -> Option<Cell> {
-    let text = raw.get(1..).unwrap_or_default().chars().take(MAX_COLS);
+    let mut rest = raw.chars();
+    rest.next();
+    let text: String = rest.by_ref().take(MAX_COLS).collect();
     Some(Cell {
         line: line?,
-        text: text.collect::<String>().replace('\t', "    "),
+        text: visible(&text),
         changed,
+        cut: rest.next().is_some(),
+    })
+}
+
+/// Notes for whatever the rows of a file cannot show by themselves.
+fn remarks(file: &mut FileView) {
+    let cells = || file.rows.iter().flat_map(|(o, n)| o.iter().chain(n));
+    let mut out = Vec::new();
+    if cells().any(|c| c.cut) {
+        out.push(format!("lines longer than {MAX_COLS} characters are cut"));
+    }
+    if cells().any(|c| c.text.contains('\u{fffd}')) {
+        out.push("not valid UTF-8: unreadable bytes show as \u{fffd}".into());
+    }
+    let twins = file.rows.iter().any(|row| match row {
+        (Some(o), Some(n)) => o.changed && o.text.trim_end() == n.text.trim_end(),
+        _ => false,
+    });
+    if twins {
+        out.push("some changed lines differ only in ways that do not show".into());
+    }
+    file.notes.extend(out);
+}
+
+/// Which side lacks its final newline, read from the line ahead of git's marker.
+fn newline_notes(lines: &[ParsedDiffLine]) -> impl Iterator<Item = String> + '_ {
+    lines.windows(2).filter_map(|w| {
+        let marker = w[1].kind == DiffLineKind::Meta && w[1].text.starts_with('\\');
+        let side = match w[0].kind {
+            DiffLineKind::Removed => "the old file has",
+            DiffLineKind::Added => "the new file has",
+            _ => "both files have",
+        };
+        marker.then(|| format!("{side} no final newline"))
     })
 }
 
@@ -127,19 +186,22 @@ fn notes(lines: &[ParsedDiffLine], change: Change, empty: bool) -> Vec<String> {
     if mode(" 120000") {
         out.push("symbolic link: the lines are its target".into());
     }
-    if empty && out.is_empty() {
-        out.push(match change {
-            Change::Added => "empty file added".into(),
-            Change::Deleted => "empty file deleted".into(),
-            _ => "no text change to show".into(),
-        });
+    if head("new file mode 100755").is_some() {
+        out.push("new executable file (100755)".into());
+    }
+    match change {
+        Change::Added if empty => out.push("empty file added".into()),
+        Change::Deleted if empty => out.push("empty file deleted".into()),
+        _ if empty && out.is_empty() => out.push("no text change to show".into()),
+        _ => {}
     }
     out
 }
 
 fn file_views(raw: &str) -> BTreeMap<String, FileView> {
     let mut out: BTreeMap<String, FileView> = BTreeMap::new();
-    for section in parse_unified_diff(raw) {
+    // The parser splits on `lines()`, which would swallow a carriage return.
+    for section in parse_unified_diff(&raw.replace('\r', "␍")) {
         let meta = |start: &str| {
             section
                 .lines
@@ -158,7 +220,8 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
         let binary = meta("Binary files ") || meta("GIT binary patch");
         let rows = rows(&section.lines);
         let empty = rows.is_empty() && !binary;
-        let notes = notes(&section.lines, change, empty);
+        let mut notes = notes(&section.lines, change, empty);
+        notes.extend(newline_notes(&section.lines));
         let meta_after = |start: &str| {
             let mut meta = section
                 .lines
@@ -198,10 +261,45 @@ fn cap(file: &mut FileView) {
     file.rows.truncate(MAX_ROWS);
 }
 
+/// The old path of each rename gets its own entry: it may be listed, and approved, by itself.
+fn add_moved_from(files: &mut BTreeMap<String, FileView>) {
+    let gone: Vec<(String, FileView)> = files
+        .iter()
+        .filter_map(|(path, file)| {
+            let from = file.notes.iter().find_map(|n| {
+                n.strip_prefix("renamed from ")
+                    .map(|n| n.trim_end_matches(", content unchanged"))
+            })?;
+            let rows = file.rows.iter().filter_map(|(old, _)| {
+                let old = old.clone()?;
+                Some((
+                    Some(Cell {
+                        changed: true,
+                        ..old
+                    }),
+                    None,
+                ))
+            });
+            let view = FileView {
+                change: Change::Deleted,
+                binary: file.binary,
+                rows: rows.collect(),
+                hidden: file.hidden,
+                notes: vec![format!("moved to {path}")],
+                unread: None,
+            };
+            Some((unquote(from), view))
+        })
+        .collect();
+    for (path, view) in gone {
+        files.entry(path).or_insert(view);
+    }
+}
+
 /// Git shows no lines for a pure rename or mode change: put the whole file on both sides.
 /// `at` names the blob to read for a new and an old path.
 fn fill_unchanged(
-    root: &Path,
+    repo: &Repo,
     files: &mut BTreeMap<String, FileView>,
     at: impl Fn(&str, &str) -> String,
 ) {
@@ -210,11 +308,11 @@ fn fill_unchanged(
             continue;
         };
         let args = ["cat-file".into(), "blob".into(), at(path, &old)];
-        match output(root, "git", &args) {
+        match repo.git(&args) {
             Ok(text) if text.contains('\0') => file.binary = true,
             Ok(text) if text.is_empty() => file.notes.push("the file is empty".into()),
             Ok(text) => {
-                let same = text.lines().zip(1..).map(|(line, n)| {
+                let same = text.split_terminator('\n').zip(1..).map(|(line, n)| {
                     let side = cell(Some(n), &format!(" {line}"), false);
                     (side.clone(), side)
                 });
@@ -228,7 +326,7 @@ fn fill_unchanged(
     }
 }
 
-/// The repository the command acts on, following any `git -C`.
+/// The repository a merge command acts on, following any `git -C`.
 fn repo_root(cwd: &Path, argv: &[String]) -> PathBuf {
     let dir = argv
         .split_first()
@@ -237,20 +335,142 @@ fn repo_root(cwd: &Path, argv: &[String]) -> PathBuf {
     repo_toplevel(&dir).unwrap_or(dir)
 }
 
-fn output(root: &Path, program: &str, args: &[String]) -> Result<String, String> {
-    let mut command = Command::new(program);
-    command.current_dir(root).args(args);
-    let out =
-        output_with_timeout(&mut command, TIMEOUT).map_err(|e| format!("run {program}: {e}"))?;
+fn run(command: &mut Command) -> Result<String, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let out = output_with_timeout(command, TIMEOUT).map_err(|e| format!("run {program}: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn output(root: &Path, program: &str, args: &[String]) -> Result<String, String> {
+    run(Command::new(program).current_dir(root).args(args))
+}
+
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| (*a).to_string()).collect()
+}
+
+/// Where git runs for a command, resolved as git resolves the command's own globals.
+struct Repo {
+    dir: PathBuf,
+    globals: Vec<String>,
+    /// Set for a throwaway index.
+    index: Option<PathBuf>,
+}
+
+impl Repo {
+    fn git(&self, args: &[String]) -> Result<String, String> {
+        let mut command = Command::new("git");
+        command
+            .current_dir(&self.dir)
+            .args(&self.globals)
+            .args(args);
+        if let Some(index) = &self.index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        run(&mut command)
+    }
+
+    fn line(&self, args: &[&str]) -> Result<String, String> {
+        let out = self.git(&strings(args))?;
+        Ok(out.trim_end_matches(['\r', '\n']).to_string())
+    }
+}
+
+/// A directory of our own under the system temp directory, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("arvine-peek-{}-{nanos}-{n}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir(&dir).map_err(|e| format!("temp dir: {e}"))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Keeps the modification time, which git compares to spot files changed since.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    let modified = std::fs::metadata(from)?.modified()?;
+    std::fs::copy(from, to)?;
+    let copy = std::fs::File::options().write(true).open(to)?;
+    copy.set_modified(modified)
+}
+
+/// The pathspecs of the command, from its arguments or the file it names.
+fn pathspecs(repo: &Repo, plan: &CommitPlan) -> Result<Vec<String>, String> {
+    let mut specs = plan.paths.clone();
+    if let Some(file) = &plan.paths_file {
+        let text = std::fs::read_to_string(repo.dir.join(file))
+            .map_err(|e| format!("read {file}: {e}"))?;
+        let by = if plan.paths_file_nul { '\0' } else { '\n' };
+        let lines = text.split(by).map(|l| l.trim_end_matches('\r'));
+        specs.extend(lines.filter(|l| !l.is_empty()).map(unquote));
+    }
+    Ok(specs)
+}
+
+/// Builds in `index` the tree the command would commit. The real index and worktree are
+/// only read.
+fn build_index(
+    here: &Repo,
+    top: &Repo,
+    plan: &CommitPlan,
+    real: &Path,
+    index: &Path,
+) -> Result<(), String> {
+    let paths = pathspecs(here, plan)?;
+    let head = here
+        .git(&strings(&["rev-parse", "-q", "--verify", "HEAD"]))
+        .is_ok();
+    // `git commit <paths>` (and a bare `--amend -o`) starts from HEAD, not the index.
+    let from_head = !plan.all && !plan.include && (!paths.is_empty() || (plan.only && plan.amend));
+    if from_head {
+        let tree = if head { "HEAD" } else { "--empty" };
+        top.git(&strings(&["read-tree", tree]))?;
+    } else if real.exists() {
+        copy_index(real, index).map_err(|e| format!("copy the index: {e}"))?;
+    }
+    if plan.all {
+        top.git(&strings(&["add", "-u", "--", ":/"]))?;
+        return Ok(());
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut list = strings(&["ls-files", "-z", "--full-name"]);
+    if from_head && head {
+        list.push("--with-tree=HEAD".into());
+    }
+    list.push("--".into());
+    list.extend(paths);
+    let matched = here.git(&list)?;
+    let matched: Vec<String> = matched.split_terminator('\0').map(str::to_owned).collect();
+    // Batched to stay under the command line limit.
+    for batch in matched.chunks(100) {
+        let mut add = strings(&["update-index", "--add", "--remove", "--"]);
+        add.extend_from_slice(batch);
+        top.git(&add)?;
+    }
+    Ok(())
+}
+
 /// `git diff` with whole files; the user's config must not change what is parsed.
 fn diff_args() -> Vec<String> {
-    [
+    strings(&[
         "-c",
         "diff.mnemonicPrefix=false",
         "-c",
@@ -266,38 +486,74 @@ fn diff_args() -> Vec<String> {
         "--submodule=short",
         "-M",
         "-U1000000",
-    ]
-    .map(String::from)
-    .to_vec()
+    ])
 }
 
-/// What the commit would record: the index, or the worktree for `-a` and pathspec commits.
-fn commit_diff_args(argv: &[String]) -> Vec<String> {
-    let (worktree, amend) = commit_takes(argv);
-    let mut out = diff_args();
-    if !worktree {
-        out.push("--cached".into());
-    }
-    if amend {
-        out.push("HEAD^".into());
-    } else if worktree {
-        out.push("HEAD".into());
-    }
-    out
-}
-
-/// A root commit has no `HEAD^` and a new repository no `HEAD`: diff those against nothing.
-fn empty_tree_if_missing(root: &Path, args: &mut [String]) -> Result<(), String> {
-    let Some(base) = args.iter_mut().find(|a| *a == "HEAD" || *a == "HEAD^") else {
-        return Ok(());
+/// The files a held commit would change, against the commit it builds on.
+fn load_commit(cwd: &Path, argv: &[String]) -> Result<BTreeMap<String, FileView>, String> {
+    let at = argv
+        .iter()
+        .position(|a| a == "commit")
+        .ok_or("not a git commit")?;
+    // The options ahead of `commit`, exactly as the held snapshot passes them.
+    let globals = argv.get(1..at).unwrap_or_default().to_vec();
+    let asked = Repo {
+        dir: cwd.to_path_buf(),
+        globals,
+        index: None,
     };
-    let verify = ["rev-parse", "-q", "--verify", base].map(String::from);
-    if output(root, "git", &verify).is_err() {
-        // Asked of git because the id differs between SHA-1 and SHA-256 repositories.
-        let tree = ["hash-object", "-t", "tree", "--stdin"].map(String::from);
-        *base = output(root, "git", &tree)?.trim().to_string();
+    let git_dir = asked.line(&["rev-parse", "--absolute-git-dir"])?;
+    let root = PathBuf::from(asked.line(&["rev-parse", "--show-toplevel"])?);
+    let prefix = asked.line(&["rev-parse", "--show-prefix"])?;
+    // Absolute from here on, so relative globals cannot resolve a second time.
+    let mut pinned = Vec::new();
+    let mut words = asked.globals.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "-C" | "--git-dir" | "--work-tree" => {
+                words.next();
+            }
+            w if w.starts_with("--git-dir=") || w.starts_with("--work-tree=") => {}
+            "-c" | "--config-env" | "--namespace" => {
+                pinned.push(word.clone());
+                pinned.extend(words.next().cloned());
+            }
+            _ => pinned.push(word.clone()),
+        }
     }
-    Ok(())
+    pinned.push(format!("--git-dir={git_dir}"));
+    pinned.push(format!("--work-tree={}", root.display()));
+
+    let scratch = Scratch::new()?;
+    let index = scratch.0.join("index");
+    let repo = |dir: PathBuf| Repo {
+        dir,
+        globals: pinned.clone(),
+        index: Some(index.clone()),
+    };
+    // Paths are matched against the real index, as git does; only `top` writes.
+    let here = Repo {
+        index: None,
+        ..repo(root.join(prefix))
+    };
+    let top = repo(root.clone());
+    let plan = commit_plan(argv);
+    // Asked without the throwaway index in the environment, which would name itself.
+    let real = asked.line(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let real = PathBuf::from(real);
+    build_index(&here, &top, &plan, &real, &index)?;
+
+    // A root commit has no `HEAD^` and a new repository no `HEAD`: diff against nothing.
+    let mut base = if plan.amend { "HEAD^" } else { "HEAD" }.to_string();
+    if top.line(&["rev-parse", "-q", "--verify", &base]).is_err() {
+        // Asked of git because the id differs between SHA-1 and SHA-256 repositories.
+        base = top.line(&["hash-object", "-t", "tree", "--stdin"])?;
+    }
+    let mut args = diff_args();
+    args.extend(["--cached".into(), base.clone(), "--".into()]);
+    let mut files = file_views(&top.git(&args)?);
+    fill_unchanged(&top, &mut files, |_, old| format!("{base}:{old}"));
+    Ok(files)
 }
 
 /// `gh pr diff` of the PR the merge names. Unknown flags give no preview rather than
@@ -328,35 +584,43 @@ fn pr_diff_args(argv: &[String]) -> Result<Vec<String>, String> {
 }
 
 /// Whole-file `base...head` diff, when both ends are in the local repository.
-/// `snapshot` names the head the review holds: `pr <oid>` or `local <oid>`.
-fn local_pr_diff(root: &Path, pr: &[String], snapshot: &str) -> Option<String> {
-    let (source, head) = snapshot.trim().split_once(' ')?;
-    let bases = if source == "pr" {
-        let mut view: Vec<String> = ["pr", "view", "--json", "baseRefOid", "--jq", ".baseRefOid"]
-            .map(String::from)
-            .to_vec();
-        view.extend_from_slice(pr.get(3..)?);
-        vec![output(root, "gh", &view).ok()?.trim().to_string()]
-    } else {
-        [
-            "origin/HEAD",
-            "origin/main",
-            "origin/master",
-            "main",
-            "master",
-        ]
-        .map(String::from)
-        .to_vec()
-    };
+fn range_diff(root: &Path, base: &str, head: &str) -> Option<String> {
     // Neither end may be read by git as an option.
-    bases
-        .iter()
-        .filter(|b| !b.is_empty() && !b.starts_with('-') && !head.starts_with('-'))
-        .find_map(|base| {
-            let mut args = diff_args();
-            args.extend([format!("{base}...{head}"), "--".into()]);
-            output(root, "git", &args).ok()
-        })
+    if base.is_empty() || base.starts_with('-') || head.starts_with('-') {
+        return None;
+    }
+    let mut args = diff_args();
+    args.extend([format!("{base}...{head}"), "--".into()]);
+    output(root, "git", &args).ok()
+}
+
+fn load_merge(cwd: &Path, argv: &[String], snapshot: &str) -> Result<Loaded, String> {
+    let root = repo_root(cwd, argv);
+    let pr = pr_diff_args(argv)?;
+    // `local <oid>` means `gh` could not name the PR head; the local branch is not the PR.
+    let head = snapshot
+        .trim()
+        .strip_prefix("pr ")
+        .ok_or("gh could not name the head of the pull request; run the merge again")?;
+    let mut view = strings(&["pr", "view", "--json", "baseRefOid", "--jq", ".baseRefOid"]);
+    view.extend_from_slice(pr.get(3..).unwrap_or_default());
+    let local = output(&root, "gh", &view)
+        .ok()
+        .and_then(|base| range_diff(&root, base.trim(), head));
+    let (raw, partial) = match local {
+        Some(raw) => (raw, false),
+        None => (output(&root, "gh", &pr)?, true),
+    };
+    let mut files = file_views(&raw);
+    if !partial {
+        let repo = Repo {
+            dir: root,
+            globals: Vec::new(),
+            index: None,
+        };
+        fill_unchanged(&repo, &mut files, |new, _| format!("{head}:{new}"));
+    }
+    Ok(Loaded { files, partial })
 }
 
 /// Blocking: every file diff of what the held command would land.
@@ -366,42 +630,16 @@ pub(super) fn load(
     argv: &[String],
     snapshot: &str,
 ) -> Result<Loaded, String> {
-    let root = repo_root(cwd, argv);
-    // Where the text of an unchanged file is read from, when it is in the repository.
-    let mut head = None;
-    let (raw, partial) = match kind {
-        ReviewKind::GitCommit => {
-            let mut args = commit_diff_args(argv);
-            empty_tree_if_missing(&root, &mut args)?;
-            (output(&root, "git", &args)?, false)
-        }
-        ReviewKind::GhPrMerge => {
-            let pr = pr_diff_args(argv)?;
-            match local_pr_diff(&root, &pr, snapshot) {
-                Some(raw) => {
-                    head = snapshot.trim().split_once(' ').map(|(_, oid)| oid);
-                    (raw, false)
-                }
-                None => (output(&root, "gh", &pr)?, true),
-            }
-        }
+    let mut loaded = match kind {
+        ReviewKind::GitCommit => Loaded {
+            files: load_commit(cwd, argv)?,
+            partial: false,
+        },
+        ReviewKind::GhPrMerge => load_merge(cwd, argv, snapshot)?,
     };
-    let mut files = file_views(&raw);
-    match (kind, head) {
-        (ReviewKind::GitCommit, _) => {
-            let base = if commit_takes(argv).1 {
-                "HEAD^"
-            } else {
-                "HEAD"
-            };
-            fill_unchanged(&root, &mut files, |_, old| format!("{base}:{old}"));
-        }
-        (ReviewKind::GhPrMerge, Some(head)) => {
-            fill_unchanged(&root, &mut files, |new, _| format!("{head}:{new}"));
-        }
-        (ReviewKind::GhPrMerge, None) => {}
-    }
-    Ok(Loaded { files, partial })
+    loaded.files.values_mut().for_each(remarks);
+    add_moved_from(&mut loaded.files);
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -515,18 +753,25 @@ mod tests {
     }
 
     #[test]
-    fn commit_diff_follows_what_the_commit_takes() {
-        for (line, want) in [
-            ("git commit -m x", "--cached"),
-            ("git commit -am x", "HEAD"),
-            ("git commit --message a-b", "--cached"),
-            ("git commit -m x src/a", "HEAD"),
-            ("git commit --amend", "--cached HEAD^"),
-        ] {
-            let args = commit_diff_args(&words(line));
-            let start = args.iter().position(|a| a == "-U1000000").unwrap() + 1;
-            assert_eq!(args[start..].join(" "), want, "{line}");
-        }
+    fn pr_diff_names_the_merged_pr_or_gives_up() {
+        let got = pr_diff_args(&words("gh -R o/r pr merge 5 --squash -b text"));
+        assert_eq!(got.unwrap().join(" "), "pr diff --color=never --repo o/r 5");
+        assert!(pr_diff_args(&words("gh pr merge -sd 5")).is_err());
+    }
+
+    #[test]
+    fn invisible_differences_are_marked_or_noted() {
+        assert_eq!(visible("\ta\r\u{202e}"), "→   a␍⟨U+202E⟩");
+        let raw = "diff --git a/f b/f\n@@ -1 +1 @@\n-a \n+a\n\\ No newline at end of file\n";
+        let mut file = file_views(raw).remove("f").unwrap();
+        remarks(&mut file);
+        assert_eq!(
+            file.notes,
+            [
+                "the new file has no final newline",
+                "some changed lines differ only in ways that do not show"
+            ]
+        );
     }
 
     fn repo() -> (tempfile::TempDir, impl Fn(&str) -> String) {
@@ -539,6 +784,27 @@ mod tests {
         };
         git("init -q -b main");
         (repo, git)
+    }
+
+    #[test]
+    fn a_preview_leaves_the_real_index_and_worktree_alone() {
+        let (repo, git) = repo();
+        std::fs::write(repo.path().join("a"), "one\n").unwrap();
+        git("add a");
+        git("commit -q -m base");
+        std::fs::write(repo.path().join("a"), "two\n").unwrap();
+        let index = || std::fs::read(repo.path().join(".git/index")).unwrap();
+        let before = index();
+        for line in [
+            "git commit -am x",
+            "git commit -m x -- a",
+            "git commit -i a",
+        ] {
+            let loaded = load(ReviewKind::GitCommit, repo.path(), &words(line), "").unwrap();
+            assert_eq!(shown(&loaded.files["a"].rows), [pair("1:one*", "1:two*")]);
+        }
+        assert_eq!(index(), before);
+        assert_eq!(git("status --porcelain"), " M a\n");
     }
 
     #[test]
@@ -570,15 +836,11 @@ mod tests {
         git("checkout -q -b topic");
         std::fs::write(repo.path().join("a"), text.replace("20\n", "twenty\n")).unwrap();
         git("commit -q -am change");
-        let snapshot = format!("local {}", git("rev-parse HEAD"));
-        let loaded = load(
-            ReviewKind::GhPrMerge,
-            repo.path(),
-            &words("gh pr merge"),
-            &snapshot,
-        )
-        .unwrap();
-        assert_eq!(loaded.files["a"].rows.len(), 20);
-        assert!(!loaded.partial);
+        let head = git("rev-parse HEAD");
+        let raw = range_diff(repo.path(), "main", head.trim()).unwrap();
+        assert_eq!(file_views(&raw)["a"].rows.len(), 20);
+        let snapshot = format!("local {head}");
+        let argv = words("gh pr merge");
+        assert!(load(ReviewKind::GhPrMerge, repo.path(), &argv, &snapshot).is_err());
     }
 }

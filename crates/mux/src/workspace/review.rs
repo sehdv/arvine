@@ -231,7 +231,7 @@ fn interactive(args: &[String]) -> bool {
     commit_args(args.iter().map(String::as_str)).any(|arg| match arg {
         CommitArg::Long(name) => name.starts_with("int") || name.starts_with("patc"),
         CommitArg::Short(flags) => flags.contains('p'),
-        CommitArg::Path => false,
+        CommitArg::Path(_) => false,
     })
 }
 
