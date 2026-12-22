@@ -162,8 +162,8 @@ const LIGHT_DIFF_HUNK_HEX: u32 = 0x66665f;
 const LIGHT_SELECTION_HEX: u32 = 0xc9d8ee;
 
 const LIGHT_ANSI16: [u32; 16] = [
-    0x1a1a1a, 0xc0343f, 0x1a7f37, 0x8a6100, 0x1f63c4, 0x9a36b5, 0x0e7480, 0x6b6b6b, // normal
-    0x767672, 0xcc2430, 0x22803a, 0x946200, 0x2a6fd0, 0xa644c2, 0x0f7a87, 0x505050, // bright
+    0x1a1a1a, 0xc0343f, 0x1a7f37, 0x8a6100, 0x1f63c4, 0x9a36b5, 0x0e7480, 0x5c5c5c, // normal
+    0x6a6a66, 0xcc2430, 0x22803a, 0x946200, 0x2a6fd0, 0xa644c2, 0x0f7a87, 0x505050, // bright
 ];
 
 impl Theme {
@@ -231,14 +231,24 @@ impl Theme {
             return 0xff;
         }
         let pct = self.opacity_pct.saturating_add(boost_pct).min(100);
-        ((u16::from(pct) * 255) / 100) as u8
+        (((u16::from(pct) * 255) / 100) as u8).max(self.min_alpha())
+    }
+
+    /// Light surfaces stay nearly opaque: dark text must read over whatever is behind.
+    fn min_alpha(&self) -> u8 {
+        if self.light {
+            FLOATING_MIN_ALPHA
+        } else {
+            0
+        }
     }
 
     pub fn bg_base_alpha(&self) -> u8 {
         if !self.frosted {
             return 0xff;
         }
-        ((u32::from(self.opacity_pct.min(100)) * 255 * 45) / 10_000) as u8
+        let alpha = (u32::from(self.opacity_pct.min(100)) * 255 * 45) / 10_000;
+        (alpha as u8).max(self.min_alpha())
     }
 
     pub fn bg_sidebar_alpha(&self) -> u8 {
@@ -632,6 +642,43 @@ mod tests {
         }
         let (bg, fg) = t.selection();
         assert!(contrast(fg, bg) >= 3.0);
+    }
+
+    #[test]
+    fn light_glass_surfaces_stay_readable_over_black() {
+        for glass_style in [GlassStyle::FrostedLiquid, GlassStyle::Liquid] {
+            for opacity_pct in 0..=100 {
+                let t = Theme::from_prefs(UiPrefs {
+                    frosted: true,
+                    glass_style,
+                    opacity_pct,
+                    appearance: Appearance::Light,
+                    ..UiPrefs::default()
+                });
+                let surfaces = [
+                    t.bg_base(),
+                    t.bg_pane(),
+                    t.bg_sidebar(),
+                    t.bg_menubar(),
+                    t.bg_header(),
+                    t.bg_panel(),
+                ];
+                let mut texts = vec![t.text_primary(), t.text_secondary(), t.text_muted()];
+                texts.extend((0..16).map(|i| t.ansi(i)));
+                for s in surfaces {
+                    let over_black = Rgba {
+                        r: s.r * s.a,
+                        g: s.g * s.a,
+                        b: s.b * s.a,
+                        a: 1.0,
+                    };
+                    for c in &texts {
+                        let ratio = contrast(*c, over_black);
+                        assert!(ratio >= 3.0, "{opacity_pct}% {c:?} on {s:?}: {ratio}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

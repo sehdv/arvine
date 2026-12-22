@@ -1260,7 +1260,11 @@ impl Render for ArvineView {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| this.spawn_new_workspace(window, cx)),
                         )
-                        .child("+ New workspace"),
+                        .flex()
+                        .items_center()
+                        .gap(Space::xs())
+                        .child(icons::icon(icons::PLUS, 14., t.text_primary()))
+                        .child("New workspace"),
                 )
                 .child(format!(
                     "or press {}",

@@ -2,6 +2,7 @@
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
 use gpui::{div, prelude::*, px, Context, MouseButton, Rgba};
 
+use super::icons;
 use super::tooltips;
 use super::ArvineView;
 use crate::terminal_input::AppShortcut;
@@ -98,8 +99,8 @@ impl ArvineView {
                 div()
                     .flex()
                     .flex_row()
+                    .items_center()
                     .gap(Space::xs())
-                    .text_color(t.text_muted())
                     .child(
                         div()
                             .id(("pane-zoom", pid))
@@ -128,7 +129,15 @@ impl ArvineView {
                                     window.focus(&this.focus_handle, cx);
                                 }),
                             )
-                            .child(if is_zoomed { "[-]" } else { "[+]" }),
+                            .child(icons::icon(
+                                icons::ZOOM,
+                                12.,
+                                if is_zoomed {
+                                    t.text_primary()
+                                } else {
+                                    t.text_muted()
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -152,7 +161,7 @@ impl ArvineView {
                                     );
                                 }),
                             )
-                            .child("|"),
+                            .child(icons::icon(icons::SPLIT_RIGHT, 12., t.text_muted())),
                     )
                     .child(
                         div()
@@ -176,7 +185,7 @@ impl ArvineView {
                                     );
                                 }),
                             )
-                            .child("-"),
+                            .child(icons::icon(icons::SPLIT_DOWN, 12., t.text_muted())),
                     )
                     .child(
                         div()
@@ -194,7 +203,7 @@ impl ArvineView {
                                     this.close_pane_or_workspace(ws_id, pid, window, cx);
                                 }),
                             )
-                            .child("x"),
+                            .child(icons::icon(icons::CLOSE, 12., t.text_muted())),
                     ),
             )
             .into_any_element()

@@ -350,7 +350,8 @@ impl ArvineView {
                             .flex_row()
                             .items_center()
                             .gap(Space::xs())
-                            .child(div().text_sm().text_color(t.text_primary()).child("± Git Diff"))
+                            .child(icons::icon(icons::DIFF, 14., t.text_primary()))
+                            .child(div().text_sm().text_color(t.text_primary()).child("Git Diff"))
                             .child(
                                 div()
                                     .px(px(6.))

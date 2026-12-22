@@ -12,6 +12,7 @@ use gpui::{div, prelude::*, px, AnyView, App, Context, KeyDownEvent, MouseButton
 
 use super::code_peek::{self, run_job, Action, CodePeekState, Job};
 use super::diff_view::{DiffLineKind, ParsedDiffLine};
+use super::icons;
 use super::overview::{overview_visible, OverviewMode, OverviewPage};
 use super::pane_io::GuiPaneIo;
 use super::ArvineView;
@@ -228,14 +229,15 @@ impl ArvineView {
             .flex_col()
             .gap(Space::xs())
             .children(reviews.into_iter().map(|(id, files)| {
-                row(
-                    ("ov-review", id),
-                    format!("Review #{id} · {files} file(s) ›"),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| this.open_review(id, cx)),
-                )
+                row(("ov-review", id), format!("Review #{id} · {files} file(s)"))
+                    .flex()
+                    .items_center()
+                    .gap(Space::xs())
+                    .child(icons::icon(icons::CHEVRON_RIGHT, 12., t.text_muted()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.open_review(id, cx)),
+                    )
             }))
             .into_any_element()
     }

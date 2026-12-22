@@ -488,7 +488,7 @@ impl ArvineView {
                                     this.spawn_new_workspace(window, cx)
                                 }),
                             )
-                            .child("+"),
+                            .child(icons::icon(icons::PLUS, 12., t.text_primary())),
                     ),
             )
             .child(
