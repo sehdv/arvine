@@ -512,4 +512,72 @@ mod tests {
         assert_eq!(runs[1].font.style, FontStyle::Italic);
         assert!(runs[1].background_color.is_some());
     }
+
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let luminance = |c: Rgba| {
+            let lin = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Contrast of the text a program prints with this SGR, as the pane draws it.
+    fn drawn_contrast(sgr: &str, appearance: crate::theme::Appearance) -> f32 {
+        let t = Theme::from_prefs(UiPrefs {
+            appearance,
+            ..UiPrefs::default()
+        });
+        let rows = arvine_pty::render_ansi_spans(format!("\x1b[{sgr}mX\x1b[0m").as_bytes(), 10, 1);
+        let segment = styled_segment(&rows[0][0], &t);
+        assert_eq!(segment.text, "X", "{sgr}");
+        contrast(segment.fg, segment.bg.unwrap_or(t.bg_pane()))
+    }
+
+    /// Status bars and badges: black on white, white on black, white on red, white on dark gray.
+    #[test]
+    fn light_mode_keeps_common_colored_backgrounds_readable() {
+        let bad: Vec<_> = ["30;47", "37;40", "97;41", "37;48;5;236"]
+            .into_iter()
+            .map(|sgr| (sgr, drawn_contrast(sgr, crate::theme::Appearance::Light)))
+            .filter(|(_, ratio)| *ratio < 3.0)
+            .collect();
+        assert!(bad.is_empty(), "unreadable in light mode: {bad:?}");
+    }
+
+    /// Any named text color that reads well on a background in dark mode must read in light mode.
+    #[test]
+    fn light_mode_keeps_every_dark_readable_color_pair_readable() {
+        use crate::theme::Appearance::{Dark, Light};
+        let named = |base: u8, bright: u8| {
+            (0..8).flat_map(move |i| [format!("{}", base + i), format!("{}", bright + i)])
+        };
+        let backgrounds: Vec<String> = named(40, 100)
+            .chain((232..=255).map(|i| format!("48;5;{i}")))
+            .collect();
+        let mut pairs: Vec<String> = named(40, 100).map(|bg| format!("39;{bg}")).collect();
+        for fg in named(30, 90) {
+            for bg in &backgrounds {
+                pairs.push(format!("{fg};{bg}"));
+                pairs.push(format!("7;{fg};{bg}"));
+            }
+        }
+        let bad: Vec<_> = pairs
+            .iter()
+            .filter(|sgr| drawn_contrast(sgr, Dark) >= 4.5 && drawn_contrast(sgr, Light) < 3.0)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "{} of {} pairs unreadable in light mode, first: {:?}",
+            bad.len(),
+            pairs.len(),
+            &bad[..bad.len().min(12)]
+        );
+    }
 }
