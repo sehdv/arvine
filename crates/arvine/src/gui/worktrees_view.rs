@@ -21,6 +21,7 @@ use crate::theme::{warm_orange, Radius, Space};
 const NAME_LIMIT: usize = 100;
 const STATUS_TTL: Duration = Duration::from_secs(5);
 const CREATING: &str = "Creating worktree...";
+const BUSY: &str = "Another worktree is still being created";
 
 /// Last known status per worktree path; `None` while the first read is running.
 #[derive(Default)]
@@ -108,9 +109,26 @@ pub enum WorktreeInputOutcome {
 pub struct WorktreeInput {
     pub buf: String,
     pub error: Option<String>,
+    /// The name this prompt is having created.
+    submitted: Option<String>,
 }
 
 impl WorktreeInput {
+    /// The status for Enter on `name`; a creation starts only when none is in flight (`busy`).
+    fn submit(&mut self, name: &str, busy: bool) -> &'static str {
+        if !busy {
+            self.submitted = Some(name.to_string());
+        } else if self.submitted.as_deref() != Some(name) {
+            return BUSY;
+        }
+        CREATING
+    }
+
+    /// Whether the creation of `name` finishes what this prompt still shows.
+    fn finished_by(&self, name: &str) -> bool {
+        self.submitted.as_deref() == Some(name) && self.buf.trim() == name
+    }
+
     pub fn key(
         &mut self,
         key: &str,
@@ -192,10 +210,11 @@ impl ArvineView {
                 cx.notify();
             }
             WorktreeInputOutcome::Submit(slug) => {
-                self.worktree_status = Some(CREATING.to_string());
-                cx.notify();
                 // A second Enter must not create it twice, even from a reopened prompt.
-                if !std::mem::replace(&mut self.worktree_creating, true) {
+                let busy = std::mem::replace(&mut self.worktree_creating, true);
+                self.worktree_status = Some(input.submit(&slug, busy).to_string());
+                cx.notify();
+                if !busy {
                     self.create_worktree_async(slug, window, cx);
                 }
             }
@@ -255,7 +274,7 @@ impl ArvineView {
                         if this
                             .worktree_input
                             .as_ref()
-                            .is_some_and(|i| i.buf.trim() == slug)
+                            .is_some_and(|i| i.finished_by(&slug))
                         {
                             this.worktree_input = None;
                             this.show_menu = false;
@@ -881,6 +900,26 @@ mod tests {
             };
             assert_eq!(status_text(status), want);
         }
+    }
+
+    #[test]
+    fn a_refused_name_is_kept_and_not_closed_by_the_first_creation() {
+        let mut first = WorktreeInput::default();
+        first.buf = "a".to_string();
+        assert_eq!(first.submit("a", false), CREATING);
+        assert_eq!(first.submit("a", true), CREATING);
+        assert!(first.finished_by("a"));
+
+        let mut reopened = WorktreeInput::default();
+        reopened.buf = "b".to_string();
+        assert_eq!(reopened.submit("b", true), BUSY);
+        assert_eq!(reopened.buf, "b");
+        assert!(!reopened.finished_by("a"));
+
+        // Retyping the first name in a new prompt does not make it that prompt's creation.
+        reopened.buf = "a".to_string();
+        assert_eq!(reopened.submit("a", true), BUSY);
+        assert!(!reopened.finished_by("a"));
     }
 
     #[test]

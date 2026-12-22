@@ -9,6 +9,13 @@ fn macos_reveals(os: Os) -> bool {
     os == Os::MacOs
 }
 
+/// The trailing separator stops Windows running a sibling `foo.bat` when asked to open `foo`.
+fn folder_target(dir: &Path) -> PathBuf {
+    let mut target = shell_path(dir);
+    target.push("");
+    target
+}
+
 /// Show a folder in the file manager. Anything that is not a directory is ignored.
 pub fn show_folder(cx: &gpui::App, dir: &Path) {
     if !dir.is_dir() {
@@ -17,7 +24,7 @@ pub fn show_folder(cx: &gpui::App, dir: &Path) {
     if macos_reveals(Os::current()) {
         cx.reveal_path(dir);
     } else {
-        cx.open_with_system(&shell_path(dir));
+        cx.open_with_system(&folder_target(dir));
     }
 }
 
@@ -112,6 +119,28 @@ mod tests {
         assert!(macos_reveals(Os::MacOs));
         assert!(!macos_reveals(Os::Windows));
         assert!(!macos_reveals(Os::Linux));
+    }
+
+    #[test]
+    fn folder_target_always_ends_with_a_separator() {
+        let cases: &[(&str, &str)] = if cfg!(windows) {
+            &[
+                (r"C:\x\foo", "C:\\x\\foo\\"),
+                ("C:\\x\\foo\\", "C:\\x\\foo\\"),
+                ("C:/x/foo", "C:\\x\\foo\\"),
+                (r"\\?\C:\x\foo", "C:\\x\\foo\\"),
+                ("C:\\", "C:\\"),
+                (r"\\host\share", "\\\\host\\share\\"),
+                (r"\\?\UNC\host\share\foo", "\\\\host\\share\\foo\\"),
+            ]
+        } else {
+            &[("/x/foo", "/x/foo/"), ("/x/foo/", "/x/foo/"), ("/", "/")]
+        };
+        for (input, want) in cases {
+            // Compared as text: path equality ignores a trailing separator.
+            let got = folder_target(Path::new(input));
+            assert_eq!(got.to_str(), Some(*want), "{input}");
+        }
     }
 
     #[test]
