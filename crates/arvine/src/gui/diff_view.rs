@@ -686,7 +686,7 @@ impl ArvineView {
                                                 .text_color(t.text_muted())
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(t.bg_base()).text_color(t.text_primary()))
-                                                .tooltip(tip(t, "Open file".to_string()))
+                                                .tooltip(tip(t, "Open in file explorer".to_string()))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |_, _, _, cx| {
@@ -700,14 +700,10 @@ impl ArvineView {
                                                                     &open_path,
                                                                 )
                                                             {
-                                                                // Never execute repo content.
-                                                                if crate::opener::is_inert(&abs) {
-                                                                    cx.open_with_system(&abs);
-                                                                } else {
-                                                                    cx.reveal_path(
-                                                                        &crate::opener::shell_path(&abs),
-                                                                    );
-                                                                }
+                                                                // Reveal only: never execute repo content.
+                                                                cx.reveal_path(
+                                                                    &crate::opener::shell_path(&abs),
+                                                                );
                                                             }
                                                         }
                                                     }),

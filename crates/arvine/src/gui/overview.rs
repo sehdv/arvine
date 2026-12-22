@@ -66,6 +66,11 @@ fn rows_shown(preview: usize, expanded: bool) -> usize {
     }
 }
 
+/// Whether a section needs its "Show all" link: rows are hidden behind the preview.
+fn has_more(total: usize, preview: usize) -> bool {
+    total > preview
+}
+
 impl OverviewPage {
     pub fn title(self) -> &'static str {
         match self {
@@ -109,22 +114,8 @@ pub fn mode_on_zen_change(entering_zen: bool) -> OverviewMode {
     }
 }
 
-fn count_pill(t: Theme, count: usize, highlight: bool) -> gpui::AnyElement {
+fn count_label(t: Theme, count: usize, highlight: bool) -> gpui::AnyElement {
     div()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(Radius::pill())
-        .bg(if highlight {
-            rgba(0xfb923c22)
-        } else {
-            t.bg_card()
-        })
-        .border_1()
-        .border_color(if highlight {
-            warm_orange(0x88)
-        } else {
-            t.border()
-        })
         .text_size(px(10.))
         .text_color(if highlight {
             warm_orange(0xff)
@@ -149,7 +140,6 @@ struct SectionHeaderSpec {
     highlight: bool,
     shortcut: Option<String>,
     click: HeaderClick,
-    expanded: bool,
 }
 
 fn clickable_section_header(
@@ -166,7 +156,6 @@ fn clickable_section_header(
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
         .cursor_pointer()
         .hover(|s| s.bg(t.bg_card_active()))
         .tooltip(tip_shortcut(t, spec.title, spec.shortcut))
@@ -196,12 +185,7 @@ fn clickable_section_header(
                         .text_color(t.text_primary())
                         .child(spec.title),
                 )
-                .child(count_pill(t, spec.count, spec.highlight)),
-        )
-        .child(
-            div()
-                .text_color(t.text_muted())
-                .child(if spec.expanded { "⌄" } else { "›" }),
+                .child(count_label(t, spec.count, spec.highlight)),
         )
         .into_any_element()
 }
@@ -373,7 +357,6 @@ impl ArvineView {
                             highlight: false,
                             shortcut: long_label(AppShortcut::ToggleDiff),
                             click: HeaderClick::Diff(DiffTab::Changes),
-                            expanded: false,
                         },
                         cx,
                     ))
@@ -443,7 +426,7 @@ impl ArvineView {
                                     )
                             }),
                     )
-                    .when(git_files.len() > 4, |el| {
+                    .when(has_more(git_files.len(), 4), |el| {
                         el.child(see_all_link(t, "ov-see-diff", Section::Diff, diff_open, cx))
                     }),
             )
@@ -463,7 +446,6 @@ impl ArvineView {
                             highlight: false,
                             shortcut: None,
                             click: HeaderClick::Toggle(Section::Worktrees),
-                            expanded: wt_open,
                         },
                         cx,
                     ))
@@ -514,7 +496,6 @@ impl ArvineView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .font_family("Consolas")
                                             .text_color(t.text_primary())
                                             .child(label),
                                     )
@@ -531,13 +512,15 @@ impl ArvineView {
                     .when(wt_open, |el| {
                         el.child(self.render_worktrees_drawer(active_ws, cx))
                     })
-                    .child(see_all_link(
-                        t,
-                        "ov-see-wt",
-                        Section::Worktrees,
-                        wt_open,
-                        cx,
-                    )),
+                    .when(has_more(worktrees.len(), 3), |el| {
+                        el.child(see_all_link(
+                            t,
+                            "ov-see-wt",
+                            Section::Worktrees,
+                            wt_open,
+                            cx,
+                        ))
+                    }),
             )
             .child(div().h(px(1.)).w_full().bg(t.border()))
             .child(
@@ -555,7 +538,6 @@ impl ArvineView {
                             highlight: false,
                             shortcut: None,
                             click: HeaderClick::Diff(DiffTab::PullRequests),
-                            expanded: false,
                         },
                         cx,
                     ))
@@ -608,7 +590,7 @@ impl ArvineView {
                                 )
                         },
                     ))
-                    .when(prs.len() > 3, |el| {
+                    .when(has_more(prs.len(), 3), |el| {
                         el.child(see_all_link(t, "ov-see-prs", Section::Prs, prs_open, cx))
                     }),
             )
@@ -628,7 +610,6 @@ impl ArvineView {
                             highlight: false,
                             shortcut: long_label(AppShortcut::ToggleBarn),
                             click: HeaderClick::Toggle(Section::Barn),
-                            expanded: barn_open,
                         },
                         cx,
                     ))
@@ -694,7 +675,9 @@ impl ArvineView {
                     .when(barn_open, |el| {
                         el.child(self.render_barn_drawer(active_ws, cx))
                     })
-                    .child(see_all_link(t, "ov-see-barn", Section::Barn, barn_open, cx)),
+                    .when(has_more(barn_total, 3), |el| {
+                        el.child(see_all_link(t, "ov-see-barn", Section::Barn, barn_open, cx))
+                    }),
             )
             .child(div().h(px(1.)).w_full().bg(t.border()))
             .child(
@@ -717,7 +700,7 @@ impl ArvineView {
                                     .text_color(t.text_primary())
                                     .child("Panes"),
                             )
-                            .child(count_pill(t, panes_list.len(), false)),
+                            .child(count_label(t, panes_list.len(), false)),
                     )
                     .children(panes_list.into_iter().map(
                         |(ws_id, pid, title, agent, active, unread, alive)| {
@@ -985,6 +968,7 @@ mod tests {
 
     #[test]
     fn expanded_sections_list_every_row() {
+        assert!(!has_more(0, 3) && !has_more(3, 3) && has_more(4, 3));
         assert_eq!((0..9).take(rows_shown(3, false)).count(), 3);
         assert_eq!((0..9).take(rows_shown(3, true)).count(), 9);
     }

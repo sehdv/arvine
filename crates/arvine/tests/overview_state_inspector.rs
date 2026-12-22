@@ -207,7 +207,11 @@ fn show_all_expands_in_place_and_keeps_every_action_reachable() {
         assert!(ov.contains(token), "home lacks {token}");
     }
     let drawer = read(WORKTREES);
-    for id in ["wt-new-btn", "wt-prune-btn", "wt-ide", "wt-reveal", "wt-rm"] {
+    assert!(
+        !drawer.contains("wt-ide"),
+        "an open in editor button is back"
+    );
+    for id in ["wt-new-btn", "wt-prune-btn", "wt-reveal", "wt-rm"] {
         assert!(drawer.contains(id), "worktree rows lost {id}");
     }
     assert!(read("src/gui/panels.rs").contains("barn-clear"));

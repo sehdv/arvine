@@ -17,7 +17,6 @@ use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel,
 use super::overview::{overview_visible, OverviewMode, OverviewPage, Section};
 use super::tooltips::tip;
 use super::ArvineView;
-use crate::opener::open_in_ide;
 use crate::theme::{warm_orange, Radius, Space};
 
 const NAME_LIMIT: usize = 100;
@@ -82,11 +81,20 @@ fn agent_name(agent: AgentKind) -> &'static str {
     }
 }
 
+/// The non-zero counts; empty for a worktree with nothing to report.
 fn status_text(s: WorktreeStatus) -> String {
-    format!(
-        "↑{} ↓{}  +{} -{}",
-        s.ahead, s.behind, s.insertions, s.deletions
-    )
+    let group = |counts: [(&str, usize); 2]| {
+        let shown = counts.iter().filter(|(_, n)| *n > 0);
+        let parts: Vec<String> = shown.map(|(sign, n)| format!("{sign}{n}")).collect();
+        parts.join(" ")
+    };
+    let commits = group([("↑", s.ahead), ("↓", s.behind)]);
+    let lines = group([("+", s.insertions), ("-", s.deletions)]);
+    [commits, lines]
+        .into_iter()
+        .filter(|g| !g.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,12 +419,6 @@ impl ArvineView {
         );
     }
 
-    fn open_worktree_in_ide(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let res = open_in_ide(&path, ".");
-        self.worktree_status = res.err();
-        cx.notify();
-    }
-
     /// Cached statuses for `worktrees`, starting a background read for stale ones.
     fn worktree_statuses(
         &self,
@@ -622,7 +624,6 @@ impl ArvineView {
                                 .py(px(4.))
                                 .rounded(Radius::sm())
                                 .bg(t.bg_base())
-                                .font_family("Consolas")
                                 .text_color(t.text_primary())
                                 .child(format!("{}█", input.buf)),
                         )
@@ -670,12 +671,12 @@ impl ArvineView {
                 let wt_click = wt.clone();
                 let wt_rm_path = wt.path.clone();
                 let wt_main = main_path.clone();
-                let ide_path = wt.path.clone();
                 let reveal = wt.path.clone();
                 let status = statuses.remove(&wt.path).map(|s| match s {
                     Ok(s) => status_text(s),
                     Err(err) => format!("status unavailable: {err}"),
                 });
+                let status = status.filter(|s| !s.is_empty());
                 let badges = agents.get_mut(idx).map(std::mem::take).unwrap_or_default();
                 div()
                     .id(("wt-row", idx))
@@ -723,7 +724,6 @@ impl ArvineView {
                                         div()
                                             .min_w(px(0.))
                                             .truncate()
-                                            .font_family("Consolas")
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(t.text_primary())
                                             .child(label),
@@ -779,7 +779,6 @@ impl ArvineView {
                                 el.child(
                                     div()
                                         .truncate()
-                                        .font_family("Consolas")
                                         .text_size(px(10.))
                                         .text_color(t.text_secondary())
                                         .child(status),
@@ -797,25 +796,6 @@ impl ArvineView {
                     )
                     .child(
                         div()
-                            .id(("wt-ide", idx))
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(Radius::sm())
-                            .text_color(t.text_muted())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_base()).text_color(t.text_primary()))
-                            .tooltip(tip(t, "Open in editor".to_string()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_worktree_in_ide(ide_path.clone(), cx);
-                                }),
-                            )
-                            .child("↗"),
-                    )
-                    .child(
-                        div()
                             .id(("wt-reveal", idx))
                             .px(px(6.))
                             .py(px(2.))
@@ -823,7 +803,7 @@ impl ArvineView {
                             .text_color(t.text_muted())
                             .cursor_pointer()
                             .hover(|s| s.bg(t.bg_base()).text_color(t.text_primary()))
-                            .tooltip(tip(t, "Reveal folder".to_string()))
+                            .tooltip(tip(t, "Open in file explorer".to_string()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_, _, _, cx| {
@@ -924,6 +904,24 @@ mod tests {
             deletions: 3,
         };
         assert_eq!(status_text(status), "↑2 ↓1  +10 -3");
+    }
+
+    #[test]
+    fn status_line_omits_zero_counts() {
+        for (ahead, behind, insertions, deletions, want) in [
+            (0, 0, 0, 0, ""),
+            (2, 0, 0, 0, "↑2"),
+            (0, 1, 0, 3, "↓1  -3"),
+            (0, 0, 10, 0, "+10"),
+        ] {
+            let status = WorktreeStatus {
+                ahead,
+                behind,
+                insertions,
+                deletions,
+            };
+            assert_eq!(status_text(status), want);
+        }
     }
 
     #[test]

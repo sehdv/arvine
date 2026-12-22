@@ -15,7 +15,6 @@ use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedSt
 
 use super::diff_view::{parse_unified_diff, DiffLineKind, ParsedDiffLine};
 use super::ArvineView;
-use crate::opener::open_in_ide;
 use crate::shim::{find_real, program_name, APPROVED_ENV};
 use crate::theme::{Radius, Space, Theme};
 
@@ -34,7 +33,6 @@ pub(super) enum Action {
     Deny(String),
     SubmitReason,
     CancelReason,
-    Jump,
 }
 
 #[derive(Debug)]
@@ -56,11 +54,6 @@ pub(super) enum Job {
         snapshot: String,
         shims: PathBuf,
     },
-    Jump {
-        cwd: PathBuf,
-        argv: Vec<String>,
-        path: String,
-    },
     Tell {
         pane: PaneId,
         text: String,
@@ -78,7 +71,6 @@ pub(super) enum Done {
         pane: PaneId,
         text: String,
     },
-    Jumped(Result<(), String>),
 }
 
 #[derive(Debug, Default)]
@@ -155,7 +147,6 @@ impl CodePeekState {
         };
         let (path, verdict) = match action {
             Action::Select(path) => return Some(self.select(&review, path)),
-            Action::Jump => return self.jump(&review),
             Action::Deny(path) => {
                 self.reason = Some((path, String::new()));
                 return None;
@@ -210,14 +201,6 @@ impl CodePeekState {
         })
     }
 
-    fn jump(&self, review: &PendingReview) -> Option<Job> {
-        Some(Job::Jump {
-            cwd: review.cwd.clone(),
-            argv: review.argv.clone(),
-            path: self.selected.clone()?,
-        })
-    }
-
     /// Takes a job's result; returns text to write into a pane (without Enter).
     pub fn finish(&mut self, done: Done) -> Option<(PaneId, String)> {
         match done {
@@ -230,10 +213,6 @@ impl CodePeekState {
             Done::Tell { pane, text } => {
                 self.status = Some(text.clone());
                 Some((pane, text))
-            }
-            Done::Jumped(result) => {
-                self.status = result.err();
-                None
             }
         }
     }
@@ -272,7 +251,6 @@ pub(super) fn run_job(job: Job) -> Done {
             let text = one_line(&text);
             Done::Tell { pane, text }
         }
-        Job::Jump { cwd, argv, path } => Done::Jumped(open_in_ide(&repo_root(&cwd, &argv), &path)),
         Job::Tell { pane, text } => Done::Tell { pane, text },
     }
 }
@@ -682,14 +660,6 @@ pub(super) fn render_code_peek(
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(button(
-                    t,
-                    "peek-jump",
-                    "\u{2197} Open in editor",
-                    Action::Jump,
-                    on,
-                    cx,
-                ))
                 .children(status)
                 .children(reason)
                 .child(body),
