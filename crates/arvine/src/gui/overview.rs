@@ -106,6 +106,8 @@ struct SectionHeaderSpec {
     highlight: bool,
     shortcut: Option<String>,
     target: OverviewPage,
+    /// Diff tab to show, for headers that lead to the Diff page.
+    tab: Option<DiffTab>,
 }
 
 fn clickable_section_header(
@@ -114,6 +116,7 @@ fn clickable_section_header(
     cx: &mut Context<ArvineView>,
 ) -> gpui::AnyElement {
     let target = spec.target;
+    let tab = spec.tab;
     div()
         .id(spec.id)
         .px(Space::xs())
@@ -129,6 +132,9 @@ fn clickable_section_header(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
+                if let Some(tab) = tab {
+                    this.diff_tab = tab;
+                }
                 this.overview_page = target;
                 cx.notify();
             }),
@@ -169,12 +175,30 @@ fn see_all_link(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
+                if target == OverviewPage::Diff {
+                    this.diff_tab = DiffTab::Changes;
+                }
                 this.overview_page = target;
                 cx.notify();
             }),
         )
         .child("See all")
         .into_any_element()
+}
+
+/// Whether the panel is shown after a mouse move. `from_right` is the pointer's distance from
+/// the window's right edge, `None` above or below the panel. A pinned panel ignores the pointer
+/// until it has been inside once.
+pub(super) fn hover_after_move(
+    hovered: bool,
+    pinned: &mut bool,
+    from_right: Option<f32>,
+    panel_w: f32,
+) -> bool {
+    let reach = if hovered { panel_w } else { 18.0 };
+    let inside = from_right.is_some_and(|d| (0.0..=reach).contains(&d));
+    *pinned &= hovered && !inside;
+    inside || *pinned
 }
 
 impl ArvineView {
@@ -188,6 +212,7 @@ impl ArvineView {
         } else {
             self.overview_mode = OverviewMode::Hidden;
             self.overview_hover = true;
+            self.overview_pinned = true;
             self.overview_page = target;
         }
         cx.notify();
@@ -273,6 +298,7 @@ impl ArvineView {
                             highlight: false,
                             shortcut: long_label(AppShortcut::ToggleDiff),
                             target: OverviewPage::Diff,
+                            tab: Some(DiffTab::Changes),
                         },
                         cx,
                     ))
@@ -303,6 +329,7 @@ impl ArvineView {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     this.selected_diff_file = Some(click_path.clone());
+                                    this.diff_tab = DiffTab::Changes;
                                     this.overview_page = OverviewPage::Diff;
                                     cx.notify();
                                 }),
@@ -355,6 +382,7 @@ impl ArvineView {
                             highlight: false,
                             shortcut: None,
                             target: OverviewPage::Worktrees,
+                            tab: None,
                         },
                         cx,
                     ))
@@ -427,6 +455,7 @@ impl ArvineView {
                             highlight: false,
                             shortcut: None,
                             target: OverviewPage::Diff,
+                            tab: Some(DiffTab::PullRequests),
                         },
                         cx,
                     ))
@@ -515,6 +544,7 @@ impl ArvineView {
                             highlight: false,
                             shortcut: long_label(AppShortcut::ToggleBarn),
                             target: OverviewPage::Barn,
+                            tab: None,
                         },
                         cx,
                     ))
@@ -791,6 +821,20 @@ impl ArvineView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_panel_stays_until_the_mouse_has_visited_it() {
+        let mut pinned = true;
+        assert!(hover_after_move(true, &mut pinned, Some(900.0), 336.0));
+        assert!(hover_after_move(true, &mut pinned, None, 336.0));
+        assert!(hover_after_move(true, &mut pinned, Some(100.0), 336.0));
+        assert!(!pinned);
+        assert!(!hover_after_move(true, &mut pinned, Some(900.0), 336.0));
+        let mut stale = true;
+        assert!(!hover_after_move(false, &mut stale, Some(100.0), 336.0));
+        assert!(!stale);
+        assert!(hover_after_move(false, &mut stale, Some(5.0), 336.0));
+    }
 
     #[test]
     fn overview_mode_transitions_keep_hidden_and_zen_off_only() {

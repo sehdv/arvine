@@ -1,6 +1,7 @@
 //! Worktree Manager drawer: list, create, switch, remove, and prune git worktrees.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use arvine_mux::git::{
@@ -10,7 +11,7 @@ use arvine_mux::git::{
 use arvine_mux::workspace::Workspace;
 use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, Window};
 
-use super::overview::{OverviewMode, OverviewPage};
+use super::overview::{overview_visible, OverviewMode, OverviewPage};
 use super::tooltips::tip;
 use super::ArvineView;
 use crate::theme::{warm_orange, Radius, Space};
@@ -76,6 +77,7 @@ impl ArvineView {
     pub(super) fn begin_new_worktree(&mut self, cx: &mut Context<Self>) {
         self.overview_mode = OverviewMode::Hidden;
         self.overview_hover = true;
+        self.overview_pinned = true;
         self.overview_page = OverviewPage::Worktrees;
         self.worktree_input = Some(WorktreeInput::default());
         self.worktree_status = None;
@@ -88,6 +90,12 @@ impl ArvineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // A prompt that is off screen must not swallow keys.
+        if !overview_visible(self.overview_mode, self.overview_hover)
+            || self.overview_page != OverviewPage::Worktrees
+        {
+            self.worktree_input = None;
+        }
         let Some(input) = self.worktree_input.as_mut() else {
             return false;
         };
@@ -217,58 +225,54 @@ impl ArvineView {
     }
 
     fn remove_worktree_entry(&mut self, target: PathBuf, cx: &mut Context<Self>) {
-        let (ws_id, cwd) = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(id) = mgr.active_workspace_id() else {
-                return;
-            };
-            let Some(ws) = mgr.workspace(id) else {
-                return;
-            };
-            (id, ws.cwd.clone())
-        };
-        let bg_mgr = Arc::clone(&self.manager);
-        let bg_wake = self.wake.clone();
-        self._runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
-                remove_worktree(&cwd, &target, false)?;
-                list_worktrees(&cwd)
-            })
-            .await;
-            if let Ok(Ok(wts)) = res {
-                let mut mgr = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
-                mgr.set_workspace_worktrees(ws_id, wts);
-                bg_wake.notify();
-            }
-        });
-        cx.notify();
+        self.worktree_status = Some("Removing worktree...".to_string());
+        self.run_worktree_action(move |cwd| remove_worktree(cwd, &target, false), cx);
     }
 
     fn prune_worktrees_action(&mut self, cx: &mut Context<Self>) {
-        let (ws_id, cwd) = {
+        self.worktree_status = Some("Pruning worktrees...".to_string());
+        self.run_worktree_action(|cwd| prune_worktrees(cwd).map(drop), cx);
+    }
+
+    /// Run a git worktree command in the background, then show the new list or git's error.
+    fn run_worktree_action(
+        &mut self,
+        action: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let target = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(id) = mgr.active_workspace_id() else {
-                return;
-            };
-            let Some(ws) = mgr.workspace(id) else {
-                return;
-            };
-            (id, ws.cwd.clone())
+            mgr.active_workspace_id()
+                .and_then(|id| mgr.workspace(id).map(|ws| (id, ws.cwd.clone())))
         };
-        let bg_mgr = Arc::clone(&self.manager);
-        let bg_wake = self.wake.clone();
-        self._runtime.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || {
-                prune_worktrees(&cwd)?;
-                list_worktrees(&cwd)
-            })
-            .await;
-            if let Ok(Ok(wts)) = res {
-                let mut mgr = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
-                mgr.set_workspace_worktrees(ws_id, wts);
-                bg_wake.notify();
-            }
-        });
+        let Some((ws_id, cwd)) = target else {
+            self.worktree_status = None;
+            return;
+        };
+        cx.spawn(async move |view, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    action(&cwd)?;
+                    list_worktrees(&cwd)
+                })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                match res {
+                    Ok(wts) => {
+                        let mut mgr = this.manager.lock().unwrap_or_else(|e| e.into_inner());
+                        this.git_gen.fetch_add(1, Ordering::SeqCst);
+                        mgr.set_workspace_worktrees(ws_id, wts);
+                        drop(mgr);
+                        this.worktree_status = None;
+                        this.wake.notify();
+                    }
+                    Err(err) => this.worktree_status = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

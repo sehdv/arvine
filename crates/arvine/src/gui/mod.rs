@@ -17,6 +17,7 @@ mod worktrees_view;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,6 +64,8 @@ pub(super) struct ArvineView {
     pub(super) spawn_failures: Arc<Mutex<BTreeMap<PaneId, String>>>,
     pub(super) overview_mode: overview::OverviewMode,
     pub(super) overview_hover: bool,
+    /// Opened by key, menu or palette: stays open until the mouse has been inside it.
+    pub(super) overview_pinned: bool,
     pub(super) overview_page: overview::OverviewPage,
     pub(super) feed_filter: Option<u64>,
     pub(super) selected_diff_file: Option<String>,
@@ -96,6 +99,8 @@ pub(super) struct ArvineView {
     git_last: Option<(WorkspaceId, Instant)>,
     git_focus_gained: bool,
     git_cwd: Option<(WorkspaceId, PathBuf)>,
+    /// Bumped by every newer git write, so a late background result is dropped.
+    pub(super) git_gen: Arc<AtomicU64>,
     last_pty_gens: BTreeMap<PaneId, u64>,
     last_pty_sizes: BTreeMap<PaneId, (u16, u16)>,
     approvals: Arc<Approvals>,
@@ -210,6 +215,7 @@ impl ArvineView {
             spawn_failures,
             overview_mode: overview::OverviewMode::Hidden,
             overview_hover: false,
+            overview_pinned: false,
             overview_page: overview::OverviewPage::Home,
             feed_filter: None,
             selected_diff_file: None,
@@ -243,6 +249,7 @@ impl ArvineView {
             last_mux_revision: 0,
             wake,
             git_last,
+            git_gen: Arc::default(),
             git_focus_gained: false,
             git_cwd: None,
             last_pty_gens: BTreeMap::new(),
@@ -415,8 +422,14 @@ impl ArvineView {
         let active = mgr.active_workspace_id();
         let now = Instant::now();
         let active_cwd = active.and_then(|id| mgr.workspace(id).map(|w| (id, w.cwd.as_path())));
+        let last_ws = self.git_cwd.as_ref().map(|(id, _)| *id);
         if cwd::cwd_changed(&mut self.git_cwd, active_cwd) {
             self.git_last = None;
+            // Same workspace, new directory: the old repo's lists must not linger.
+            if let Some(id) = active.filter(|id| last_ws == Some(*id)) {
+                dirty |= mgr.set_workspace_worktrees(id, Vec::new());
+                dirty |= mgr.set_workspace_prs(id, Vec::new());
+            }
         }
         if git_refresh_due(self.git_last, active, self.git_focus_gained, now) {
             let target = active.and_then(|id| mgr.workspace(id).map(|w| (id, w.cwd.clone())));
@@ -424,27 +437,26 @@ impl ArvineView {
                 self.git_last = Some((id, now));
                 self.git_focus_gained = false;
                 let bg_mgr = Arc::clone(&self.manager);
-                // inspect_git / list_worktrees / list_pull_requests spawn children: keep off GPUI thread.
-                self._runtime.spawn(async move {
-                    if let Ok((git_res, wt_res, pr_res)) = tokio::task::spawn_blocking(move || {
-                        (
-                            inspect_git(&cwd),
-                            list_worktrees(&cwd),
-                            list_pull_requests(&cwd),
-                        )
-                    })
-                    .await
+                let git_gen = Arc::clone(&self.git_gen);
+                let gen = git_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                // These spawn children: keep off the GPUI thread. Local results land before gh.
+                self._runtime.spawn_blocking(move || {
+                    let git = inspect_git(&cwd);
+                    let wts = list_worktrees(&cwd);
                     {
                         let mut m = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Ok(git) = git_res {
+                        if git_gen.load(Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        if let Ok(git) = git {
                             m.set_workspace_git(id, git);
                         }
-                        if let Ok(wts) = wt_res {
-                            m.set_workspace_worktrees(id, wts);
-                        }
-                        if let Ok(prs) = pr_res {
-                            m.set_workspace_prs(id, prs);
-                        }
+                        m.set_workspace_worktrees(id, wts.unwrap_or_default());
+                    }
+                    let prs = list_pull_requests(&cwd);
+                    let mut m = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                    if git_gen.load(Ordering::SeqCst) == gen {
+                        m.set_workspace_prs(id, prs.unwrap_or_default());
                     }
                 });
             }
@@ -1289,11 +1301,12 @@ impl Render for ArvineView {
                 if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
                     let vp_w = f32::from(vp.width);
                     let panel_w = overview::overview_panel_width(this.overview_page) + 20.0;
-                    let next_ov_hover = if this.overview_hover {
-                        in_band && x >= (vp_w - panel_w).max(0.0) && x <= vp_w
-                    } else {
-                        in_band && x >= (vp_w - 18.0).max(0.0) && x <= vp_w
-                    };
+                    let next_ov_hover = overview::hover_after_move(
+                        this.overview_hover,
+                        &mut this.overview_pinned,
+                        in_band.then_some(vp_w - x),
+                        panel_w,
+                    );
                     if next_ov_hover != this.overview_hover {
                         this.overview_hover = next_ov_hover;
                         cx.notify();
