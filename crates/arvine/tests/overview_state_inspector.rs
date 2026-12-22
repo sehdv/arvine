@@ -70,14 +70,16 @@ fn new_worktree_opens_the_menu_flyout_not_the_overview() {
 
 #[test]
 fn only_one_menu_flyout_is_open_at_a_time() {
-    let menu = read(MENU);
-    let opened = menu.matches("show_review_flyout = true;").count();
+    // Whitespace removed, so line endings and indentation do not matter.
+    let menu: String = read(MENU).split_whitespace().collect();
+    let opened = menu.matches("show_review_flyout=true;").count();
     let cancelled = menu
-        .matches("show_review_flyout = true;\n                self.worktree_input = None;")
+        .matches("show_review_flyout=true;self.worktree_input=None;")
         .count()
         + menu
-            .matches("show_review_flyout = true;\n                                    this.worktree_input = None;")
+            .matches("show_review_flyout=true;this.worktree_input=None;")
             .count();
+    assert!(opened > 0, "no place opens Review");
     assert_eq!(
         opened, cancelled,
         "opening Review must drop the worktree prompt"
