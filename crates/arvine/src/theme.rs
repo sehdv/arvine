@@ -52,10 +52,6 @@ impl Radius {
 
 pub const DEFAULT_OPACITY_PCT: u8 = 36;
 
-fn default_opacity_pct() -> u8 {
-    DEFAULT_OPACITY_PCT
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassStyle {
     #[default]
@@ -72,24 +68,15 @@ pub enum EditorChoice {
     Zed,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiPrefs {
     pub frosted: bool,
-    #[serde(default = "default_opacity_pct")]
     pub opacity_pct: u8,
-    #[serde(default)]
     pub glass_style: GlassStyle,
-    #[serde(default)]
     pub review_mode: ReviewMode,
-    #[serde(default = "default_true")]
     pub require_deny_reason: bool,
-    #[serde(default = "default_true")]
     pub auto_execute_approved: bool,
-    #[serde(default)]
     pub preferred_editor: EditorChoice,
 }
 
@@ -338,7 +325,16 @@ pub fn load_ui_prefs(home: &Path) -> UiPrefs {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return UiPrefs::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let Ok(file) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) else {
+        return UiPrefs::default();
+    };
+    // Apply one field at a time so an invalid value costs only that field.
+    file.into_iter()
+        .fold(UiPrefs::default(), |prefs, (key, value)| {
+            let mut next = serde_json::json!(prefs);
+            next[key] = value;
+            serde_json::from_value(next).unwrap_or(prefs)
+        })
 }
 
 pub fn save_ui_prefs(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
@@ -361,6 +357,25 @@ mod tests {
         assert!(prefs.frosted && prefs.require_deny_reason && prefs.auto_execute_approved);
         assert_eq!(prefs.review_mode, ReviewMode::No);
         assert_eq!(prefs.preferred_editor, EditorChoice::SystemDefault);
+    }
+
+    #[test]
+    fn partial_or_invalid_fields_keep_the_other_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |json: &str| {
+            std::fs::write(dir.path().join("ui.json"), json).expect("write");
+            load_ui_prefs(dir.path())
+        };
+        let heavy = UiPrefs {
+            review_mode: ReviewMode::Heavy,
+            ..UiPrefs::default()
+        };
+        let mut saved = serde_json::json!(heavy);
+        saved.as_object_mut().expect("object").remove("frosted");
+        assert_eq!(load(&saved.to_string()), heavy);
+        saved["glass_style"] = "Nope".into();
+        saved["opacity_pct"] = 900.into();
+        assert_eq!(load(&saved.to_string()), heavy);
     }
 
     #[test]
