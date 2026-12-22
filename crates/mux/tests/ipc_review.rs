@@ -38,6 +38,8 @@ fn git(dir: &Path, args: &[&str]) {
 async fn rig() -> Rig {
     let dir = tempdir().unwrap();
     git(dir.path(), &["init", "-q", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "t"]);
+    git(dir.path(), &["config", "user.email", "t@t"]);
     for name in ["a.txt", "b.txt"] {
         std::fs::write(dir.path().join(name), "one").unwrap();
     }

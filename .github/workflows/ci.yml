@@ -104,4 +104,4 @@ jobs:
           shared-key: test-${{ matrix.crate }}
 
       - name: Tests
-        run: cargo test -p ${{ matrix.crate }}
+        run: cargo test -p ${{ matrix.crate }} --no-fail-fast

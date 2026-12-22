@@ -617,6 +617,8 @@ mod tests {
             output(&root, "git", &all).unwrap()
         };
         git("init -q -b main");
+        git("config user.name t");
+        git("config user.email t@t");
         (repo, git)
     }
 

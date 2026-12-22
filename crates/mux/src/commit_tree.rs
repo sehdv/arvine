@@ -339,6 +339,8 @@ mod tests {
             line(run(command.args(words(args))).unwrap())
         };
         git("init -q -b main");
+        git("config user.name t");
+        git("config user.email t@t");
         std::fs::write(repo.path().join("a"), "one\n").unwrap();
         git("add a");
         git("commit -q -m base");
