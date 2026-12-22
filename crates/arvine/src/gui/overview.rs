@@ -26,6 +26,9 @@ pub enum OverviewPage {
     Diff,
     Worktrees,
     Barn,
+    Sessions,
+    Context,
+    Review,
 }
 
 impl OverviewPage {
@@ -35,6 +38,9 @@ impl OverviewPage {
             Self::Diff => "Git Diff",
             Self::Worktrees => "Worktrees",
             Self::Barn => "Barn",
+            Self::Sessions => "Sessions",
+            Self::Context => "Context",
+            Self::Review => "Review",
         }
     }
 }
@@ -46,6 +52,8 @@ pub fn overview_panel_width(page: OverviewPage) -> f32 {
         OverviewPage::Diff => 460.0,
         OverviewPage::Worktrees => 400.0,
         OverviewPage::Barn => 372.0,
+        OverviewPage::Sessions | OverviewPage::Context => 400.0,
+        OverviewPage::Review => 760.0,
     }
 }
 
@@ -703,6 +711,7 @@ impl ArvineView {
                         },
                     )),
             )
+            .child(self.render_overview_nav(cx))
             .into_any_element()
     }
 
@@ -722,6 +731,9 @@ impl ArvineView {
             OverviewPage::Diff => self.render_diff_drawer(active_ws, cx),
             OverviewPage::Worktrees => self.render_worktrees_drawer(active_ws, cx),
             OverviewPage::Barn => self.render_barn_drawer(active_ws, cx),
+            OverviewPage::Sessions | OverviewPage::Context | OverviewPage::Review => {
+                self.render_wiring_page(page, cx)
+            }
         };
 
         div()

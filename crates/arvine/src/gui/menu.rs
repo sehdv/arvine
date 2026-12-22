@@ -3,6 +3,7 @@ use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window, WindowContro
 
 use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage};
 use crate::gui::panels::render_arvine_mark;
+use crate::gui::settings_overlay::SettingsSection;
 use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
 use crate::gui::ArvineView;
 use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
@@ -82,7 +83,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
                 "Frosted Glass",
                 Some(AppShortcut::ToggleFrost),
             ),
-            (MenuItem::ViewSettings, "⚙", "View Settings", None),
+            (MenuItem::ViewSettings, "⚙", "Settings", None),
             (
                 MenuItem::Zen,
                 "▣",
@@ -120,7 +121,10 @@ impl ArvineView {
                 self.overview_mode = toggle_overview_mode(self.overview_mode, self.zen_mode);
                 self.overview_hover = false;
             }
-            MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
+            MenuItem::ViewSettings => {
+                self.show_view_settings = !self.show_view_settings;
+                self.settings_section = SettingsSection::View;
+            }
             MenuItem::Zen => self.toggle_zen_mode(),
             MenuItem::Barn => self.open_overview_page(OverviewPage::Barn, cx),
             MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),

@@ -279,6 +279,7 @@ fn ui_prefs_persist_frosted_toggle_and_default_cleanly() {
         frosted: true,
         opacity_pct: 25,
         glass_style: arvine::theme::GlassStyle::Liquid,
+        ..UiPrefs::default()
     };
     save_ui_prefs(dir.path(), &custom).unwrap();
     assert_eq!(load_ui_prefs(dir.path()), custom);

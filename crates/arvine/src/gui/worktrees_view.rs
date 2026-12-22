@@ -1,20 +1,92 @@
 //! Worktree Manager drawer: list, create, switch, remove, and prune git worktrees.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arvine_mux::git::{
-    allocate_worktree, inspect_git, list_worktrees, prune_worktrees, remove_worktree,
-    sanitize_slug, WorktreeInfo,
+    allocate_worktree, allocate_worktree_from, checkout_worktree, inspect_git, list_worktrees,
+    prune_worktrees, remove_worktree, sanitize_slug, worktree_status, WorktreeInfo, WorktreeStatus,
 };
-use arvine_mux::workspace::Workspace;
-use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, Window};
+use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId, WorkspaceManager};
+use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel, Window};
 
 use super::overview::{overview_visible, OverviewMode, OverviewPage};
 use super::tooltips::tip;
 use super::ArvineView;
+use crate::opener::open_in_ide;
 use crate::theme::{warm_orange, Radius, Space};
+
+const NAME_LIMIT: usize = 100;
+const STATUS_TTL: Duration = Duration::from_secs(5);
+
+/// Last known status per worktree path; `None` while the first read is running.
+#[derive(Default)]
+struct StatusCache(HashMap<PathBuf, (Instant, Option<Result<WorktreeStatus, String>>)>);
+
+impl gpui::Global for StatusCache {}
+
+/// What the prompt text asks for. `:` cannot occur in a branch name, so it is a safe separator.
+#[derive(Debug, PartialEq, Eq)]
+enum NewWorktree<'a> {
+    /// `slug`: a new branch from HEAD.
+    Head(&'a str),
+    /// `slug:base`: a new branch from `base`.
+    From(&'a str, &'a str),
+    /// `:branch`: check out an existing local branch.
+    Existing(&'a str),
+}
+
+fn parse_new_worktree(input: &str) -> NewWorktree<'_> {
+    match input.split_once(':') {
+        None => NewWorktree::Head(input),
+        Some(("", branch)) => NewWorktree::Existing(branch),
+        Some((slug, "")) => NewWorktree::Head(slug),
+        Some((slug, base)) => NewWorktree::From(slug, base),
+    }
+}
+
+fn canon(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Every pane whose live directory is `target` or inside it.
+fn panes_inside(mgr: &WorkspaceManager, target: &Path) -> Vec<(WorkspaceId, PaneId)> {
+    let target = canon(target);
+    mgr.workspaces()
+        .iter()
+        .flat_map(|ws| ws.panes.values().map(move |p| (ws.id, p)))
+        .filter(|(_, p)| canon(&p.cwd).starts_with(&target))
+        .map(|(ws, p)| (ws, p.id))
+        .collect()
+}
+
+/// Agents whose pane sits in the worktree at `path`, one entry per pane.
+fn agents_in(mgr: &WorkspaceManager, path: &Path) -> Vec<AgentKind> {
+    mgr.workspaces()
+        .iter()
+        .flat_map(|ws| ws.panes.values().map(move |p| (ws.id, p)))
+        .filter(|(ws, p)| mgr.pane_worktree(*ws, p.id).is_some_and(|w| w.path == path))
+        .filter_map(|(_, p)| p.agent)
+        .collect()
+}
+
+fn agent_name(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude => "claude",
+        AgentKind::Codex => "codex",
+        AgentKind::Agy => "agy",
+    }
+}
+
+fn status_text(s: WorktreeStatus) -> String {
+    format!(
+        "↑{} ↓{}  +{} -{}",
+        s.ahead, s.behind, s.insertions, s.deletions
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeInputOutcome {
@@ -52,7 +124,7 @@ impl WorktreeInput {
                 self.error = None;
             }
             "space" if !ctrl && !alt => {
-                if self.buf.chars().count() < 48 {
+                if self.buf.chars().count() < NAME_LIMIT {
                     self.buf.push('-');
                     self.error = None;
                 }
@@ -60,7 +132,7 @@ impl WorktreeInput {
             _ if !ctrl && !alt => {
                 if let Some(ch) = key_char {
                     for c in ch.chars().filter(|c| !c.is_control()) {
-                        if self.buf.chars().count() < 48 {
+                        if self.buf.chars().count() < NAME_LIMIT {
                             self.buf.push(c);
                         }
                     }
@@ -115,7 +187,7 @@ impl ArvineView {
             }
             WorktreeInputOutcome::Submit(slug) => {
                 self.worktree_input = None;
-                self.worktree_status = Some(format!("Creating arvine/{}...", sanitize_slug(&slug)));
+                self.worktree_status = Some("Creating worktree...".to_string());
                 cx.notify();
                 self.create_worktree_async(slug, window, cx);
             }
@@ -137,7 +209,13 @@ impl ArvineView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let alloc = allocate_worktree(&base_cwd, &slug_clone)?;
+                    let alloc = match parse_new_worktree(&slug_clone) {
+                        NewWorktree::Head(slug) => allocate_worktree(&base_cwd, slug),
+                        NewWorktree::From(slug, base) => {
+                            allocate_worktree_from(&base_cwd, slug, base)
+                        }
+                        NewWorktree::Existing(branch) => checkout_worktree(&base_cwd, branch),
+                    }?;
                     let git = inspect_git(&alloc.path).ok();
                     let wts = list_worktrees(&alloc.path).ok();
                     Ok::<_, String>((alloc, git, wts))
@@ -224,9 +302,135 @@ impl ArvineView {
         cx.notify();
     }
 
-    fn remove_worktree_entry(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+    /// Panes inside `target` hold directory handles that block removal on Windows, so they are
+    /// closed first; the user confirms when any of them still has a live process.
+    fn remove_worktree_entry(
+        &mut self,
+        target: PathBuf,
+        main: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panes = {
+            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            panes_inside(&mgr, &target)
+        };
+        let running = {
+            let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
+            panes
+                .iter()
+                .filter(|(_, p)| ptys.get(p).is_some_and(|s| s.exit_code().is_none()))
+                .count()
+        };
+        if running == 0 {
+            self.close_panes_and_remove(target, main, window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Close {running} running pane(s) and remove this worktree?"),
+            Some(&target.to_string_lossy()),
+            &["Close and remove", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if answer.await == Ok(0) {
+                let _ = view.update_in(cx, |this, window, cx| {
+                    this.close_panes_and_remove(target, main, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn close_panes_and_remove(
+        &mut self,
+        target: PathBuf,
+        main: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Looked up again: panes may have changed while the prompt was open.
+        let panes = {
+            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            let panes = panes_inside(&mgr, &target);
+            let total: usize = mgr.workspaces().iter().map(|w| w.panes.len()).sum();
+            // Closing every pane would leave the window with no workspace.
+            if total > 0 && panes.len() == total {
+                mgr.create_workspace("main".to_string(), main);
+            }
+            panes
+        };
+        let closed = !panes.is_empty();
+        for (ws, pane) in panes {
+            self.close_pane_or_workspace(ws, pane, window, cx);
+        }
         self.worktree_status = Some("Removing worktree...".to_string());
-        self.run_worktree_action(move |cwd| remove_worktree(cwd, &target, false), cx);
+        self.run_worktree_action(
+            move |_| {
+                let first = remove_worktree(&target, &target, false);
+                if first.is_ok() || !closed {
+                    return first;
+                }
+                // Windows releases a killed process's handles a moment later.
+                std::thread::sleep(Duration::from_millis(500));
+                remove_worktree(&target, &target, false)
+            },
+            cx,
+        );
+    }
+
+    fn open_worktree_in_ide(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let res = open_in_ide(self.theme.preferred_editor, &path, ".", 1, 1);
+        self.worktree_status = res.err();
+        cx.notify();
+    }
+
+    /// Cached statuses for `worktrees`, starting a background read for stale ones.
+    fn worktree_statuses(
+        &self,
+        worktrees: &[WorktreeInfo],
+        cx: &mut Context<Self>,
+    ) -> HashMap<PathBuf, Result<WorktreeStatus, String>> {
+        let cache = &mut cx.default_global::<StatusCache>().0;
+        let mut stale = Vec::new();
+        let mut known = HashMap::new();
+        for wt in worktrees.iter().filter(|w| !w.bare && !w.prunable) {
+            let entry = cache.get_mut(&wt.path);
+            if let Some(Some(status)) = entry.as_ref().map(|e| &e.1) {
+                known.insert(wt.path.clone(), status.clone());
+            }
+            match entry {
+                Some(e) if e.0.elapsed() < STATUS_TTL => continue,
+                Some(e) => e.0 = Instant::now(),
+                None => {
+                    cache.insert(wt.path.clone(), (Instant::now(), None));
+                }
+            }
+            stale.push(wt.path.clone());
+        }
+        if !stale.is_empty() {
+            cx.spawn(async move |view, cx| {
+                let read = cx
+                    .background_executor()
+                    .spawn(async move {
+                        stale
+                            .into_iter()
+                            .map(|p| (worktree_status(&p), p))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let _ = view.update(cx, |_, cx| {
+                    let cache = &mut cx.default_global::<StatusCache>().0;
+                    for (status, path) in read {
+                        cache.insert(path, (Instant::now(), Some(status)));
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        known
     }
 
     fn prune_worktrees_action(&mut self, cx: &mut Context<Self>) {
@@ -283,13 +487,19 @@ impl ArvineView {
     ) -> gpui::AnyElement {
         let t = self.theme;
         let worktrees = active_ws.map(|w| w.worktrees.clone()).unwrap_or_default();
-        let open_cwds: Vec<PathBuf> = {
+        let mut statuses = self.worktree_statuses(&worktrees, cx);
+        let (open_cwds, mut agents): (Vec<PathBuf>, Vec<Vec<AgentKind>>) = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.workspaces()
-                .iter()
-                .map(|w| std::fs::canonicalize(&w.cwd).unwrap_or_else(|_| w.cwd.clone()))
-                .collect()
+            (
+                mgr.workspaces().iter().map(|w| canon(&w.cwd)).collect(),
+                worktrees.iter().map(|w| agents_in(&mgr, &w.path)).collect(),
+            )
         };
+        let main_path = worktrees
+            .iter()
+            .find(|w| w.is_main)
+            .map(|w| w.path.clone())
+            .unwrap_or_default();
 
         div()
             .id("worktrees-scroll")
@@ -366,10 +576,13 @@ impl ArvineView {
                     ),
             )
             .when_some(self.worktree_input.as_ref(), |el, input| {
-                let preview = if input.buf.trim().is_empty() {
-                    "arvine/<name>".to_string()
-                } else {
-                    format!("arvine/{}", sanitize_slug(&input.buf))
+                let preview = match parse_new_worktree(input.buf.trim()) {
+                    NewWorktree::Head("") => "name, name:base or :branch".to_string(),
+                    NewWorktree::Head(slug) => format!("arvine/{}", sanitize_slug(slug)),
+                    NewWorktree::From(slug, base) => {
+                        format!("arvine/{} from {base}", sanitize_slug(slug))
+                    }
+                    NewWorktree::Existing(branch) => format!("existing {branch}"),
                 };
                 el.child(
                     div()
@@ -430,7 +643,7 @@ impl ArvineView {
                 )
             })
             .children(worktrees.into_iter().enumerate().map(|(idx, wt)| {
-                let wt_canon = std::fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+                let wt_canon = canon(&wt.path);
                 let is_open = open_cwds.contains(&wt_canon);
                 let label = wt.branch.clone().unwrap_or_else(|| {
                     wt.head
@@ -442,6 +655,14 @@ impl ArvineView {
                 let is_main = wt.is_main;
                 let wt_click = wt.clone();
                 let wt_rm_path = wt.path.clone();
+                let wt_main = main_path.clone();
+                let ide_path = wt.path.clone();
+                let reveal = wt.path.clone();
+                let status = statuses.remove(&wt.path).map(|s| match s {
+                    Ok(s) => status_text(s),
+                    Err(err) => format!("status unavailable: {err}"),
+                });
+                let badges = agents.get_mut(idx).map(std::mem::take).unwrap_or_default();
                 div()
                     .id(("wt-row", idx))
                     .p(Space::sm())
@@ -522,8 +743,26 @@ impl ArvineView {
                                                 .text_color(warm_orange(0xff))
                                                 .child("prunable"),
                                         )
-                                    }),
+                                    })
+                                    .children(badges.into_iter().map(|a| {
+                                        div()
+                                            .px(px(5.))
+                                            .rounded(Radius::pill())
+                                            .bg(t.bg_base())
+                                            .text_size(px(10.))
+                                            .text_color(t.text_secondary())
+                                            .child(agent_name(a))
+                                    })),
                             )
+                            .when_some(status, |el, status| {
+                                el.child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.))
+                                        .text_color(t.text_secondary())
+                                        .child(status),
+                                )
+                            })
                             .child(
                                 div()
                                     .overflow_hidden()
@@ -532,6 +771,44 @@ impl ArvineView {
                                     .text_color(t.text_muted())
                                     .child(path_str),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id(("wt-ide", idx))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(Radius::sm())
+                            .text_color(t.text_muted())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_base()).text_color(t.text_primary()))
+                            .tooltip(tip(t, "Open in editor".to_string()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_worktree_in_ide(ide_path.clone(), cx);
+                                }),
+                            )
+                            .child("↗"),
+                    )
+                    .child(
+                        div()
+                            .id(("wt-reveal", idx))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(Radius::sm())
+                            .text_color(t.text_muted())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_base()).text_color(t.text_primary()))
+                            .tooltip(tip(t, "Reveal folder".to_string()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.reveal_path(&reveal);
+                                }),
+                            )
+                            .child("⧉"),
                     )
                     .when(!is_main, |el| {
                         el.child(
@@ -546,9 +823,14 @@ impl ArvineView {
                                 .tooltip(tip(t, "Remove worktree".to_string()))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.remove_worktree_entry(wt_rm_path.clone(), cx);
+                                        this.remove_worktree_entry(
+                                            wt_rm_path.clone(),
+                                            wt_main.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     }),
                                 )
                                 .child("✕"),
@@ -562,6 +844,64 @@ impl ArvineView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arvine_mux::git::parse_worktree_porcelain;
+
+    #[test]
+    fn prompt_text_selects_how_the_worktree_is_created() {
+        assert_eq!(parse_new_worktree("fix"), NewWorktree::Head("fix"));
+        assert_eq!(parse_new_worktree("fix:"), NewWorktree::Head("fix"));
+        assert_eq!(
+            parse_new_worktree("fix:origin/dev"),
+            NewWorktree::From("fix", "origin/dev")
+        );
+        assert_eq!(
+            parse_new_worktree(":feat/x"),
+            NewWorktree::Existing("feat/x")
+        );
+    }
+
+    #[test]
+    fn panes_inside_matches_whole_path_components_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (wt, sibling) = (dir.path().join("wt"), dir.path().join("wt-2"));
+        let sub = wt.join("src");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        std::fs::create_dir_all(&sibling).expect("mkdir");
+        let mut mgr = WorkspaceManager::new();
+        let (a, pa) = mgr.create_workspace("a".to_string(), wt.clone());
+        let (b, pb) = mgr.create_workspace("b".to_string(), sub);
+        mgr.create_workspace("c".to_string(), sibling);
+        mgr.create_workspace("d".to_string(), dir.path().to_path_buf());
+        let mut found = panes_inside(&mgr, &wt);
+        found.sort_unstable();
+        assert_eq!(found, vec![(a, pa), (b, pb)]);
+    }
+
+    #[test]
+    fn agent_badges_go_to_the_deepest_worktree_only() {
+        let mut mgr = WorkspaceManager::new();
+        let (ws, pane) = mgr.create_workspace("a".to_string(), PathBuf::from("/r/wt"));
+        mgr.set_workspace_worktrees(
+            ws,
+            parse_worktree_porcelain("worktree /r\n\nworktree /r/wt\n"),
+        );
+        if let Some(p) = mgr.workspace_mut(ws).and_then(|w| w.panes.get_mut(&pane)) {
+            p.agent = Some(AgentKind::Codex);
+        }
+        assert_eq!(agents_in(&mgr, Path::new("/r/wt")), vec![AgentKind::Codex]);
+        assert!(agents_in(&mgr, Path::new("/r")).is_empty());
+    }
+
+    #[test]
+    fn status_line_shows_all_four_counts() {
+        let status = WorktreeStatus {
+            ahead: 2,
+            behind: 1,
+            insertions: 10,
+            deletions: 3,
+        };
+        assert_eq!(status_text(status), "↑2 ↓1  +10 -3");
+    }
 
     #[test]
     fn worktree_input_handles_typing_submit_and_cancel() {

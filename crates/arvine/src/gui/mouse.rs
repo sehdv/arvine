@@ -11,6 +11,7 @@ use gpui::{
     Window,
 };
 
+use super::terminal_element::{highlight_segments, Segment};
 use super::ArvineView;
 use crate::context_menu::{menu_entries, MenuAction};
 use crate::links::link_at;
@@ -36,55 +37,25 @@ pub(super) struct MouseState {
 }
 
 impl MouseState {
-    /// Highlighted row: plain text split into before / selected / after.
-    pub fn row_override(
+    /// Highlighted row when it holds the selection or the hovered link.
+    pub fn row_highlight(
         &self,
         pid: PaneId,
         row: usize,
         line: &str,
         t: &Theme,
-    ) -> Option<AnyElement> {
-        let chars: Vec<char> = line.chars().collect();
-        let in_range =
-            |r: Option<(usize, usize)>, i: usize| r.is_some_and(|(a, b)| (a..b).contains(&i));
+    ) -> Option<Vec<Segment>> {
         let sel = self
             .selection
             .as_ref()
             .filter(|(p, _)| *p == pid)
-            .and_then(|(_, s)| s.row_span(row, chars.len()));
+            .and_then(|(_, s)| s.row_span(row, line.chars().count()));
         let link = self
             .hover
             .filter(|(p, r, _)| *p == pid && *r == row)
             .and_then(|(_, _, i)| link_at(line, i))
             .map(|l| (l.start, l.end));
-        if sel.is_none() && link.is_none() {
-            return None;
-        }
-        // Group consecutive chars with the same (selected, underlined) look into one run.
-        let mut runs: Vec<(bool, bool, String)> = Vec::new();
-        for (i, ch) in chars.iter().enumerate() {
-            let look = (in_range(sel, i), in_range(link, i));
-            match runs.last_mut() {
-                Some((s, u, text)) if (*s, *u) == look => text.push(*ch),
-                _ => runs.push((look.0, look.1, ch.to_string())),
-            }
-        }
-        let mut row_el = div()
-            .flex()
-            .flex_row()
-            .whitespace_nowrap()
-            .text_color(t.text_primary());
-        for (selected, underlined, text) in runs {
-            let mut run = div().child(text);
-            if selected {
-                run = run.bg(t.border_focus()).text_color(t.bg_base());
-            }
-            if underlined {
-                run = run.underline();
-            }
-            row_el = row_el.child(run);
-        }
-        Some(row_el.into_any_element())
+        (sel.is_some() || link.is_some()).then(|| highlight_segments(line, sel, link, t))
     }
 }
 
@@ -313,9 +284,18 @@ impl ArvineView {
     }
 
     pub(super) fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+        let item = cx.read_from_clipboard();
+        if let Some(text) = item.as_ref().and_then(|i| i.text()) {
             self.mouse.selection = None;
             self.write_active_pty_each(|s| crate::paste::paste_bytes(&text, s.bracketed_paste()));
+        } else if let Some(image) = item.and_then(|i| {
+            i.into_entries().find_map(|e| match e {
+                gpui::ClipboardEntry::Image(image) => Some(image),
+                _ => None,
+            })
+        }) {
+            self.mouse.selection = None;
+            self.paste_image(image, cx);
         }
         cx.notify();
     }

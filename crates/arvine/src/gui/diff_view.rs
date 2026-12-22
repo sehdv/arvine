@@ -1,5 +1,9 @@
 //! Revamped Git Diff drawer: interactive changed-file filter, ratio bar, and line-numbered hunks.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::wiring::{changed_lines, peek_tip};
 use arvine_mux::git::{repo_toplevel, CheckState};
 use arvine_mux::workspace::Workspace;
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
@@ -280,9 +284,14 @@ impl ArvineView {
         let total_del = git.map_or(0, |g| g.deletions);
         let (add_w, del_w) = diff_ratio_widths(total_ins, total_del, DIFF_DRAWER_W_PX - 32.0);
         let selected_file = self.selected_diff_file.as_deref();
-        let sections: Vec<FileDiffSection> = git
+        let parsed = git
             .map(|g| parse_unified_diff(&g.unified_diff))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let peeks: HashMap<String, Rc<Vec<ParsedDiffLine>>> = parsed
+            .iter()
+            .map(|s| (s.path.clone(), changed_lines(&s.lines)))
+            .collect();
+        let sections: Vec<FileDiffSection> = parsed
             .into_iter()
             .filter(|s| selected_file.is_none_or(|sel| sel == s.path))
             .collect();
@@ -606,8 +615,10 @@ impl ArvineView {
                             let click_path = f.path.clone();
                             let open_path = f.path.clone();
                             let open_cwd = ws_cwd.clone();
+                            let peek = peeks.get(&f.path).map(|l| peek_tip(t, f.path.clone(), l.clone()));
                             div()
                                 .id(("diff-file-row", idx))
+                                .when_some(peek, |row, peek| row.tooltip(peek))
                                 .px(px(6.))
                                 .py(px(3.))
                                 .rounded(Radius::sm())

@@ -3,11 +3,12 @@ use gpui::{
     canvas, div, point, prelude::*, px, rgba, Context, MouseButton, MouseDownEvent, PathBuilder,
 };
 
+use crate::gui::canvas::{agent_breakdown, ws_status, WsStatus};
 use crate::gui::tooltips::tip;
 use crate::gui::{feed_view, ArvineView};
 use crate::palette::{build_palette_entries, filter_palette, MAX_VISIBLE_PALETTE_ITEMS};
 use crate::terminal_input::AppShortcut;
-use crate::theme::{warm_orange, Radius, Space};
+use crate::theme::{warm_orange, warm_yellow, Radius, Space};
 
 /// Top-left titlebar brand mark: literally the text `Ar`.
 pub(super) fn render_arvine_mark(color: gpui::Rgba) -> gpui::AnyElement {
@@ -617,8 +618,21 @@ impl ArvineView {
                                     )
                                     .child(
                                         div()
-                                            .text_color(t.text_primary())
-                                            .child(self.sidebar_label(ws_id, &ws.name)),
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_color(t.text_primary())
+                                                    .child(self.sidebar_label(ws_id, &ws.name)),
+                                            )
+                                            .when_some(agent_breakdown(ws), |el, agents| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .text_color(t.text_muted())
+                                                        .child(agents),
+                                                )
+                                            }),
                                     )
                                     .when(is_active, |el| {
                                         el.when_some(branch, |el, b| {
@@ -680,6 +694,7 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
+        let in_review = self.workspaces_in_review();
         div()
             .w(px(48.))
             .flex_shrink_0()
@@ -708,14 +723,13 @@ impl ArvineView {
                         let has_unread = ws.panes.values().any(|p| p.notification.is_some());
                         let has_agent = ws.panes.values().any(|p| p.agent.is_some());
                         let is_worktree = ws.worktree_branch.is_some();
+                        let status = ws_status(
+                            has_unread,
+                            in_review.contains(&ws_id),
+                            self.is_streaming(ws),
+                        );
                         let initials = workspace_initials(&ws.name);
-                        let micro_badge = if is_worktree {
-                            Some("⎇")
-                        } else if has_agent {
-                            Some("✦")
-                        } else {
-                            None
-                        };
+                        let micro_badge = has_agent.then_some("✦");
                         let branch = ws
                             .git
                             .as_ref()
@@ -731,6 +745,14 @@ impl ArvineView {
                                     .push_str(&format!(" (+{} -{})", g.insertions, g.deletions));
                             }
                         }
+                        if let Some(agents) = agent_breakdown(ws) {
+                            tip_text.push_str(&format!(" · {agents}"));
+                        }
+                        match status {
+                            WsStatus::Review => tip_text.push_str(" · review pending"),
+                            WsStatus::Streaming => tip_text.push_str(" · streaming"),
+                            WsStatus::Unread | WsStatus::Idle => {}
+                        }
 
                         div()
                             .id(("ws-compact", ws_id))
@@ -744,12 +766,12 @@ impl ArvineView {
                                 t.bg_card()
                             })
                             .border_1()
-                            .border_color(if has_unread {
-                                t.notify()
-                            } else if is_active {
-                                t.border_focus()
-                            } else {
-                                t.border()
+                            .border_color(match status {
+                                WsStatus::Unread => t.notify(),
+                                WsStatus::Review => warm_orange(0xff),
+                                WsStatus::Streaming => warm_yellow(0xff),
+                                WsStatus::Idle if is_active => t.border_focus(),
+                                WsStatus::Idle => t.border(),
                             })
                             .flex()
                             .items_center()
@@ -787,6 +809,18 @@ impl ArvineView {
                                         .text_size(px(9.))
                                         .line_height(px(9.))
                                         .child(badge),
+                                )
+                            })
+                            .when(is_worktree, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(2.))
+                                        .left(px(2.))
+                                        .w(px(5.))
+                                        .h(px(5.))
+                                        .rounded(Radius::pill())
+                                        .bg(t.diff_add()),
                                 )
                             })
                             .when(has_unread, |el| {
