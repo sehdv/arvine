@@ -779,6 +779,7 @@ impl ArvineView {
                                 div()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .text_ellipsis_start()
                                     .text_size(px(10.))
                                     .text_color(t.text_muted())
                                     .child(path_str),

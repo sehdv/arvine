@@ -1395,7 +1395,7 @@ impl Render for ArvineView {
             root = root.child(self.render_palette_overlay(&workspaces, cx));
         }
         if self.show_menu {
-            root = root.child(self.render_menu_dropdown(cx));
+            root = root.child(self.render_menu_dropdown(window, cx));
         }
         if let Some(menu) = self.render_context_menu(cx) {
             root = root.child(menu);

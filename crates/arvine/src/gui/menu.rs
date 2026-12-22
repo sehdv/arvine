@@ -109,6 +109,13 @@ const SECTIONS: [(&str, &[Row]); 4] = [
     ("APP", &[(MenuItem::Quit, "✕", "Quit arvine", None)]),
 ];
 
+const MENU_TOP: f32 = 40.;
+
+/// Tallest the menu can be and still leave a small gap above the window's bottom edge.
+fn menu_max_height(viewport_h: f32) -> f32 {
+    (viewport_h - MENU_TOP - 8.).max(0.)
+}
+
 impl ArvineView {
     fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
@@ -482,7 +489,11 @@ impl ArvineView {
             .into_any_element()
     }
 
-    pub(super) fn render_menu_dropdown(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_menu_dropdown(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let t = self.theme;
         let mode_badge = if !t.frosted {
             "Solid".to_string()
@@ -495,8 +506,14 @@ impl ArvineView {
         let mut panel = div()
             .id("app-menu-dropdown")
             .absolute()
-            .top(px(40.))
+            .top(px(MENU_TOP))
             .left(Space::md())
+            .max_h(px(menu_max_height(f32::from(
+                window.viewport_size().height,
+            ))))
+            .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .occlude()
             .w(px(296.))
             .p(Space::sm())
             .rounded(Radius::lg())
@@ -548,7 +565,7 @@ impl ArvineView {
             );
         for (sec_idx, (title, items)) in SECTIONS.into_iter().enumerate() {
             if sec_idx > 0 {
-                panel = panel.child(div().h(px(1.)).my(px(4.)).bg(t.border()));
+                panel = panel.child(div().h(px(1.)).flex_shrink_0().my(px(4.)).bg(t.border()));
             }
             panel = panel.child(
                 div()
@@ -707,22 +724,38 @@ impl ArvineView {
                 )
                 .child(label)
         });
-        div().absolute().top(px(0.)).left(gpui::relative(1.)).child(
-            gpui::anchored().snap_to_window().child(
-                div()
-                    .id("menu-review-flyout")
-                    .occlude()
-                    .ml(Space::md())
-                    .w(px(160.))
-                    .p(Space::xs())
-                    .rounded(Radius::lg())
-                    .bg(t.bg_dropdown())
-                    .border_1()
-                    .border_color(t.border_focus())
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            ),
-        )
+        let flyout = div()
+            .id("menu-review-flyout")
+            .occlude()
+            .ml(Space::md())
+            .w(px(160.))
+            .p(Space::xs())
+            .rounded(Radius::lg())
+            .bg(t.bg_dropdown())
+            .border_1()
+            .border_color(t.border_focus())
+            .flex()
+            .flex_col()
+            .children(rows);
+        // Deferred so the menu's scroll area does not clip it.
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(gpui::relative(1.))
+            .child(gpui::deferred(
+                gpui::anchored().snap_to_window().child(flyout),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_height_stays_inside_the_window() {
+        assert_eq!(menu_max_height(600.), 552.);
+        assert!(MENU_TOP + menu_max_height(600.) < 600.);
+        assert_eq!(menu_max_height(20.), 0.);
     }
 }

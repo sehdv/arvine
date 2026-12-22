@@ -498,6 +498,7 @@ impl ArvineView {
                                             .min_w(px(0.))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
+                                            .text_ellipsis()
                                             .font_family("Consolas")
                                             .text_color(t.text_primary())
                                             .child(label),
