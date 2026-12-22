@@ -5,7 +5,7 @@ use arvine_mux::git::inspect_git;
 use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse};
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
 
-const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout] [--max-panes N] [--max-depth N] | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
+const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] [--allow <program>]... | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
 
 pub const AGENT_SKILL_MARKDOWN: &str = r#"---
 name: arvine-tools
@@ -21,7 +21,7 @@ Every pane spawned by `arvine` receives `ARVINE_HOME`, `ARVINE_WORKSPACE`, and `
 - Split active pane: `arvine split --right` or `arvine split --down`
 - Notify user with unread ring: `arvine notify --title Done "Tests passed"`
 - Inspect staged + unstaged git diff: `arvine diff`
-- Or use the arvine MCP tools (`arvine mcp`, optional `--tools base|read|layout` tiers) if your agent has them registered
+- Or use the arvine MCP tools (`arvine mcp`, optional `--tools base|read|layout|launch|all` tiers) if your agent has them registered
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -810,6 +810,18 @@ mod consistency_tests {
             p(&["hook", "--wait", "2m", "--gate", "--json", "--check", c]),
             g(true, Some(120000))
         );
+    }
+
+    #[test]
+    fn mcp_usage_lists_every_tier() {
+        let tiers = "base|read|layout|launch|all";
+        for tier in tiers.split('|') {
+            assert!(p(&["mcp", "--tools", tier]).is_ok(), "{tier}");
+        }
+        let readme = include_str!("../../../README.md");
+        for text in [USAGE, AGENT_SKILL_MARKDOWN, readme] {
+            assert!(text.contains(tiers));
+        }
     }
 
     #[test]

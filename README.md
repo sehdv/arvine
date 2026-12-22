@@ -100,7 +100,7 @@ arvine detach <ws> <pane> [--name <n>]                              # Move a pan
 arvine rename <ws> <name>                                           # Rename a workspace (trimmed, at most 48 characters)
 arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] <body>
 arvine hook --gate --check <command> [--wait N] [--json]          # Let a command allow or deny a tool call: it gets the hook JSON on stdin, exit 0 allows, any other exit denies with its output as the reason; a timeout or error allows
-arvine mcp [--tools base|read|layout] [--max-panes N] [--max-depth N] # Run a stdio MCP server exposing pane tools; --tools picks the tool tier; --allow lists a program an agent may launch (repeatable); --max-panes (default 8) and --max-depth (default 3) bound the panes an agent may spawn
+arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] # Run a stdio MCP server exposing pane tools; --tools picks the tool tier; --allow lists a program an agent may launch (repeatable); --max-panes (default 8) and --max-depth (default 3) bound the panes an agent may spawn
 arvine mcp --tools launch --allow <cmd> # Launch tier (also --tools all, which adds run and run_batch): --allow is repeatable and lists each program an agent may start; the GUI asks you before the first launch of each
 arvine diff [path]                                                  # Inspect git diff without requiring GUI
 arvine hook [--json]                                                # Agent hook: post a tool use from stdin to the barn (always exits 0; --json prints {})
