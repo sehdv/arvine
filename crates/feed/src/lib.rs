@@ -474,7 +474,7 @@ fn expr_end(c: &[char], v: usize) -> Option<usize> {
         }
         let x = c[i];
         if let Some(q) = quote {
-            if x == '\\' {
+            if x == '\\' && i + 1 < c.len() {
                 i += 1;
             } else if x == q {
                 quote = None;

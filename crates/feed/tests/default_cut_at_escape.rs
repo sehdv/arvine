@@ -45,3 +45,9 @@ fn a_hook_command_cut_at_its_size_limit_keeps_its_event() {
     let hook = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": command}});
     assert!(parse_hook(&hook.to_string()).is_some());
 }
+
+#[test]
+fn a_go_default_ending_in_a_backslash_does_not_panic() {
+    let out = redact(r#"var token string = load('x\"#);
+    assert!(out.starts_with("var token "), "{out:?}");
+}
