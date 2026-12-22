@@ -278,3 +278,105 @@ fn timeout_kills_the_whole_tree_on_unix() {
         assert!(!survives_timeout(script), "survived: {script}");
     }
 }
+
+// `rg` leaves out files it cannot search and still answers "no matches".
+
+fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+    let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+    units
+        .flat_map(|u| {
+            if big_endian {
+                u.to_be_bytes()
+            } else {
+                u.to_le_bytes()
+            }
+        })
+        .collect()
+}
+
+fn large_log() -> Vec<u8> {
+    let mut data = b"needle\n".to_vec();
+    data.resize(17 << 20, b'\n');
+    data
+}
+
+#[test]
+fn rg_does_not_report_no_match_for_a_large_file_that_matches() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("big.log"), large_log()).expect("write");
+    let cache = RamCache::new(1 << 20, LONG);
+    // A match, a notice or an error is honest; an empty success is not.
+    let shown = builtin(&cache, dir.path(), "rg", &["needle"]);
+    assert_ne!(shown, Ok(String::new()), "matching file left out silently");
+}
+
+#[test]
+fn rg_never_leaves_out_a_matching_text_file_silently() {
+    let files = [
+        ("large", large_log()),
+        ("utf-16le", utf16("a needle\r\n", false)),
+        ("utf-16be", utf16("a needle\r\n", true)),
+    ];
+    let mut silent = Vec::new();
+    for (label, data) in &files {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(dir.path().join("sub")).expect("mkdir");
+        fs::write(dir.path().join("sub/f.log"), data).expect("write");
+        let cache = RamCache::new(1 << 20, LONG);
+        let calls: [&[&str]; 4] = [
+            &["needle"],
+            &["-l", "needle"],
+            &["-i", "NEEDLE", "sub"],
+            &["needle", "sub/f.log"],
+        ];
+        for args in calls {
+            if builtin(&cache, dir.path(), "rg", args) == Ok(String::new()) {
+                silent.push(format!("{label} {args:?}"));
+            }
+        }
+    }
+    assert!(silent.is_empty(), "empty success: {silent:#?}");
+}
+
+// A program given with a folder but no extension is not found on Windows, unlike a bare name.
+
+#[cfg(windows)]
+#[test]
+fn a_local_shim_is_found_by_its_path_without_extension() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("node_modules/.bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    // npm writes both: a shell script without extension and the .cmd for Windows.
+    fs::write(bin.join("fzlint"), "#!/bin/sh\n").expect("write");
+    fs::write(bin.join("fzlint.cmd"), "@echo shim-ran\r\n").expect("write");
+    let out = exec::run(&list_job("./node_modules/.bin/fzlint", dir.path())).expect("starts");
+    assert!(String::from_utf8_lossy(&out.stdout.bytes).contains("shim-ran"));
+}
+
+#[cfg(windows)]
+#[test]
+fn every_path_spelling_without_extension_finds_the_script() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(dir.path().join("bin")).expect("mkdir");
+    for name in ["fzwrap.bat", "bin/fzone.cmd", "bin/fztwo.bat"] {
+        fs::write(dir.path().join(name), "@echo ran\r\n").expect("write");
+    }
+    let absolute = dir.path().join("bin").join("fzone");
+    let jobs: Vec<Job> = [
+        "./fzwrap",
+        r".\fzwrap",
+        "bin/fzone",
+        r"bin\fztwo",
+        absolute.to_str().expect("utf-8 path"),
+    ]
+    .iter()
+    .map(|p| list_job(p, dir.path()))
+    .collect();
+    let failed: Vec<_> = jobs
+        .iter()
+        .zip(exec::run_batch(&jobs))
+        .filter(|(_, r)| !r.as_ref().is_ok_and(|o| o.stdout.bytes.starts_with(b"ran")))
+        .map(|(j, r)| (j.program.clone(), r.map(|o| o.code)))
+        .collect();
+    assert!(failed.is_empty(), "not started: {failed:?}");
+}
