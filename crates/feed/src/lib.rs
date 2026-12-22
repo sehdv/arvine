@@ -294,13 +294,16 @@ impl<'a> Ends<'a> {
         }
     }
 
-    /// End (exclusive) of a value starting at `v`: quoted, bracketed or a bare word.
+    /// End (exclusive) of a value starting at `v`: quoted, bracketed or a bare word. An
+    /// unclosed one runs to the end of the text.
     fn value_range(&self, v: usize) -> (usize, usize) {
-        self.value_range_in(v, false)
+        self.value_range_in(v, false, false)
     }
 
     /// `escaped` means the text is itself inside a JSON string, so its own quotes appear as `\"`.
-    fn value_range_in(&self, v: usize, escaped: bool) -> (usize, usize) {
+    /// `limited` keeps a quoted or bracketed value inside its indented block; only layouts with
+    /// space before the separator and typed declarations may ask for it.
+    fn value_range_in(&self, v: usize, escaped: bool, limited: bool) -> (usize, usize) {
         let c = self.c;
         let Some(&first) = c.get(v) else {
             return (v, v);
@@ -313,8 +316,10 @@ impl<'a> Ends<'a> {
             } else {
                 self.quoted[q][v + 1]
             };
-            let end = if k >= c.len() {
+            let end = if k >= c.len() && limited {
                 self.blocks.end_of(v).max(v + 1)
+            } else if k >= c.len() {
+                c.len()
             } else {
                 k - usize::from(escaped)
             };
@@ -323,7 +328,7 @@ impl<'a> Ends<'a> {
         if first == '{' || first == '[' {
             let e = self.bracket[v];
             let closed = e > v && e <= c.len() && matches!(c[e - 1], '}' | ']');
-            if closed && self.blocks.holds(v, e - 1) {
+            if !limited || closed && self.blocks.holds(v, e - 1) {
                 return (v, e);
             }
             return (v, self.blocks.end_of(v));
@@ -349,11 +354,14 @@ fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
         }
         // Back over quotes, whitespace and escaped whitespace: `"name" = value`.
         let mut end = i;
+        let mut spaced = false;
         while end > 0 {
             let x = c[end - 1];
             if is_quote(x) || x == '\\' || x.is_whitespace() {
+                spaced |= x.is_whitespace();
                 end -= 1;
             } else if matches!(x, 'n' | 'r' | 't') && end >= 2 && c[end - 2] == '\\' {
+                spaced = true;
                 end -= 2;
             } else {
                 break;
@@ -394,12 +402,12 @@ fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
             v += 1;
             escaped = true;
         }
-        let (mut s, mut e) = ends.value_range_in(v, escaped);
+        let (mut s, mut e) = ends.value_range_in(v, escaped, spaced);
         if !is_quote(c.get(v).copied().unwrap_or(' ')) && e > s {
             for scheme in ["bearer", "basic", "token"] {
                 if word_eq(c, s, e, scheme) {
                     v = skip_ws_escapes(c, e);
-                    (s, e) = ends.value_range_in(v, escaped);
+                    (s, e) = ends.value_range_in(v, escaped, spaced);
                     break;
                 }
             }
@@ -410,22 +418,38 @@ fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// The value of `name: Type = value`, where `t` starts the type. A value that is not quoted or
-/// bracketed (`Some("x")`) goes with its whole block.
+/// Where a literal parameter default (`None`, `3`) ending in `,` or `)` stops.
+fn literal_end(c: &[char], v: usize) -> Option<usize> {
+    let e = v + c[v..].iter().position(|&x| !is_name(x))?;
+    let number = c[v..e].iter().find(|&&x| x != '-');
+    let literal = number.is_some_and(char::is_ascii_digit)
+        || ["none", "null", "nil", "undefined", "true", "false"]
+            .iter()
+            .any(|w| word_eq(c, v, e, w));
+    (literal && matches!(c.get(skip_spaces(c, e)), Some(',' | ')'))).then_some(e)
+}
+
+/// The value of `name: Type = value`, where `t` starts the type. The `=` is not the name's if an
+/// unbalanced `,` `)` or `;` comes first. A value that is not quoted, bracketed or a literal
+/// (`Some("x")`) goes with its whole block.
 fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
     let c = ends.c;
     // Bounded so repeated `key:` stays linear.
     let limit = c.len().min(t + 200);
-    let mut square = 0_usize;
+    let mut depth = 0_usize;
     while t < limit {
-        square += usize::from(c[t] == '[');
-        square = square.saturating_sub(usize::from(c[t] == ']'));
+        if matches!(c[t], ',' | ')') && depth == 0 {
+            return;
+        }
+        depth += usize::from(matches!(c[t], '(' | '[' | '<'));
+        depth = depth.saturating_sub(usize::from(matches!(c[t], ')' | ']' | '>')));
         match (c[t], c.get(t + 1)) {
+            // The arrow's `>` closes nothing.
             ('=', Some('>')) => t += 2,
             ('=', Some('=')) => return,
             ('=', _) => break,
             // `[u8; 32]`
-            (';', _) if square > 0 => t += 1,
+            (';', _) if depth > 0 => t += 1,
             (x, _) if x.is_alphanumeric() || " \t_.:<>[](),&'|?*".contains(x) => t += 1,
             _ => return,
         }
@@ -437,8 +461,11 @@ fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
     let (s, e) = match c.get(v) {
         // Go's `[]byte("x")`: the empty brackets are a type, not the value.
         Some('[') if c.get(v + 1) == Some(&']') => (v, ends.blocks.end_of(v)),
-        Some(&x) if is_quote(x) || x == '{' || x == '[' => ends.value_range(v),
-        Some(_) => (v, ends.blocks.end_of(v)),
+        Some(&x) if is_quote(x) || x == '{' || x == '[' => ends.value_range_in(v, false, true),
+        Some(_) => (
+            v,
+            literal_end(c, v).unwrap_or_else(|| ends.blocks.end_of(v)),
+        ),
         None => return,
     };
     if e > s {

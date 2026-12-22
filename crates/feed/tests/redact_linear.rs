@@ -1,6 +1,6 @@
 //! `redact` stays linear and gives the recorded results (the earlier quadratic version's, plus
 //! the secrets it missed when whitespace preceded the separator, and typed values). A missing closer
-//! now hides only the indented block, not the rest of the text.
+//! hides only the indented block in those newer layouts, and the rest of the text otherwise.
 
 use arvine_feed::redact;
 use std::time::{Duration, Instant};
@@ -76,7 +76,7 @@ fn results_match_the_previous_implementation() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    assert_eq!(hash, 1_314_384_894_245_926_015);
+    assert_eq!(hash, 8_428_047_834_945_448_842);
 }
 
 #[test]
