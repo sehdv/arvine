@@ -15,11 +15,17 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 ## What it does
 
 - **Workspaces and panes**: vertical workspaces in a sidebar, each with split panes. Split right adds a full-height column; split down stacks panes inside a column, at most 3 per column. Drag the dividers to resize (double-click a divider to reset it), zoom one pane to the full canvas, or hide everything else in zen mode.
-- **Overview panel**: a floating panel with sections for Git Diff, Worktrees, Pull Requests and the barn. Rest the pointer at the window's right edge to reveal it.
-- **Worktree manager**: create an isolated git worktree workspace, list the repository's worktrees, open one, remove one or prune stale entries.
+- **Overview panel**: a floating panel with sections for Git Diff, Worktrees, Pull Requests and the barn, and links to the Sessions and Context pages and any pending review. Rest the pointer at the window's right edge to reveal it.
+- **Worktree manager**: create an isolated git worktree workspace, list the repository's worktrees, open one, remove one or prune stale entries. Each pane is matched to the worktree its current directory is in, and the list shows which agents sit in each worktree.
 - **Pull requests**: the open pull requests of the active workspace's repository, each with its check state (passing, failing, pending or none) and draft flag; click one to open it in the browser. This needs GitHub's command-line tool installed and signed in.
 - **Git diff**: live branch and `+insertions / -deletions` counters in the sidebar, and a diff view of changed files with a button that opens a file in your system's default app for it. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the workspace and its git status in step with where the shell actually is.
 - **Agent activity**: a per-workspace barn, the hook-fed log of tool use. Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for the CLI.
+- **Sidebar status**: each workspace's ring shows, most urgent first, an unread notification, a pending review or streaming output, and the sidebar counts the agents running in it (claude, codex, agy).
+- **Pane pages**: when pane columns overflow the window, dots at the bottom of the canvas jump between pages.
+- **Sessions page**: past Claude, Codex, Antigravity and OpenCode sessions found under your home directory, with token totals on request and a button that resumes one in a pane.
+- **Context page**: the instruction files, memory, skills, rules, hooks and MCP servers that agents pick up for the project and globally, each with a button that opens it in your editor.
+- **Settings**: an overlay with sections for View, Review (see [Code Peek](#code-peek-review-gate)), Editor & Openers (system default, VS Code, Cursor or Zed) and Worktrees.
+- **Image paste**: pasting when the clipboard holds an image and no text saves it as a PNG in the system temp directory and types its path into the pane.
 - **Tool-use feed and gate**: an opt-in hook posts every tool call an agent makes to the barn, with credentials redacted (see [Tool-use feed](#tool-use-feed)), and `arvine hook --gate` lets your own command allow or deny a call (see [Gate](#gate)).
 - **Scriptable**: a loopback IPC server and the CLI below let any shell or agent create workspaces, split and close panes, rename workspaces and read pane output.
 - **Terminal comfort**: mouse selection with word and line clicks, wheel scrolling of pane history, a right-click menu, clickable links, bracketed paste, and broadcast input to every pane in a workspace.
@@ -37,7 +43,27 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 | Double-click a workspace in the sidebar | Rename it |
 | Drag a divider between panes | Resize the split |
 
+A clipboard image is pasted as a file path (see **Image paste** above).
+
 Pasting wraps the text in `ESC[200~ … ESC[201~` only in panes whose program turned on bracketed-paste mode, and strips any marker sequences from the pasted text first. Other panes receive the text unchanged.
+
+## Code Peek review gate
+
+Code Peek lets you look over an agent's commit or pull request merge before it runs. Pick the review mode under Settings, Review. It is off (No) by default.
+
+| Mode | Held for review |
+|---|---|
+| No | nothing |
+| Light | `gh pr merge` |
+| Heavy | `git commit` and `gh pr merge` |
+
+At start the app puts `git` and `gh` shims in `$ARVINE_HOME/shims` and puts that folder first on each pane's `PATH`. A held command prints `arvine: Review #N queued` and exits 0 **without having run**. Open the review from the Overview panel, look at each file's diff, and approve or deny each file.
+
+- Once every file is approved, the app runs the command with the real program. This is automatic unless you turn off "Auto-Execute on Full Approval". It runs whatever is staged at that moment, not a snapshot of what you reviewed.
+- If any file is denied, the command is not run and the reasons are typed into the pane that asked, without pressing Enter. "Require Deny Reason" is on by default.
+- The review queue is kept in memory only.
+
+**This is a workflow aid, not a security boundary.** Git and `gh` aliases (such as `git ci`) pass through, and so does anything that calls the real program by its full path or changes `PATH`. With the app not running, commands run as usual.
 
 ## Keyboard Shortcuts
 
