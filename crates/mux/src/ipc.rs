@@ -624,16 +624,19 @@ async fn shim(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> IpcRes
         let Some(queued) = classify(mgr.review_mode(), &program, &args, &cwd) else {
             return IpcResponse::PassThrough;
         };
-        if let Some(id) = mgr.pending_review(pane_id, &cwd, &argv) {
-            return IpcResponse::ReviewQueued { id };
-        }
         queued
     };
     let from = cwd.clone();
-    let listed = tokio::task::spawn_blocking(move || review_files(kind, &from, &dir, &args)).await;
-    let files = match listed {
-        Ok(Ok(files)) if files.is_empty() => return IpcResponse::PassThrough,
-        Ok(Ok(files)) => files,
+    let words = argv.clone();
+    let listed = tokio::task::spawn_blocking(move || {
+        // Snapshot first: anything that changes while listing then counts as moved.
+        let snapshot = WorkspaceManager::review_snapshot(kind, &from, &words)?;
+        Ok::<_, String>((review_files(kind, &from, &dir, &args)?, snapshot))
+    })
+    .await;
+    let (files, snapshot) = match listed {
+        Ok(Ok((files, _))) if files.is_empty() => return IpcResponse::PassThrough,
+        Ok(Ok(listed)) => listed,
         Ok(Err(message)) => return err(message),
         Err(e) => return err(format!("list review files: {e}")),
     };
@@ -648,6 +651,7 @@ async fn shim(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> IpcRes
             kind,
             argv,
             files,
+            snapshot,
             verdicts: BTreeMap::new(),
         });
     IpcResponse::ReviewQueued { id }

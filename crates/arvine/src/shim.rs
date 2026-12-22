@@ -16,6 +16,8 @@ pub const APPROVED_ENV: &str = "ARVINE_SHIM_APPROVED";
 const PROGRAMS: [&str; 2] = ["git", "gh"];
 /// Marks a shims directory, so one `ARVINE_HOME`'s shim never picks another's as the real program.
 const MARKER: &str = ".arvine-shims";
+/// Exit code of a held command (`EX_TEMPFAIL`): it has not run, so it must not read as success.
+const HELD_EXIT: i32 = 75;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// `git` or `gh` when this process was started under that name.
@@ -138,8 +140,11 @@ fn try_run(home: &Path, name: &str, args: Vec<OsString>) -> Result<i32, String> 
             match ask(home, &command)? {
                 None | Some(IpcResponse::PassThrough) => {}
                 Some(IpcResponse::ReviewQueued { id }) => {
-                    println!("arvine: Review #{id} queued — user is reviewing in Code Peek");
-                    return Ok(0);
+                    println!(
+                        "arvine: Review #{id} queued — user is reviewing in Code Peek. \
+                         The command was NOT executed yet."
+                    );
+                    return Ok(HELD_EXIT);
                 }
                 Some(other) => return Err(format!("unexpected answer: {other:?}")),
             }

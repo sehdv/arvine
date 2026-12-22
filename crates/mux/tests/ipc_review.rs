@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use arvine_mux::git::WorktreeInfo;
 use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use arvine_mux::review::{FileVerdict, ReviewMode};
+use arvine_mux::review::{FileVerdict, ReviewKind, ReviewMode};
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId, WorkspaceManager};
 use tempfile::{tempdir, TempDir};
 
@@ -137,6 +137,59 @@ async fn same_command_from_a_pane_keeps_one_review_until_removed() {
         assert!(mgr.remove_review(first).is_none());
     }
     assert_ne!(rig.queued("git commit -am x").await, first);
+}
+
+#[tokio::test]
+async fn snapshot_moves_only_with_what_the_command_would_land() {
+    let rig = rig().await;
+    let snap = |line: &str| {
+        let argv: Vec<String> = line.split(' ').map(String::from).collect();
+        WorkspaceManager::review_snapshot(ReviewKind::GitCommit, rig.dir.path(), &argv).unwrap()
+    };
+    let write = |name: &str, text: &str| std::fs::write(rig.dir.path().join(name), text).unwrap();
+    let lines = [
+        "git commit -m x",
+        "git commit -am x",
+        "git commit -m x a.txt",
+        "git commit --amend",
+    ];
+    write("a.txt", "staged");
+    git(rig.dir.path(), &["add", "a.txt"]);
+    let before = lines.map(snap);
+    assert_eq!(lines.map(snap), before);
+
+    // Unstaged edits of another file only reach `-a`.
+    write("b.txt", "unstaged");
+    let moved = |was: &[String; 4]| lines.iter().zip(was).map(|(l, w)| snap(l) != *w).collect();
+    let got: Vec<bool> = moved(&before);
+    assert_eq!(got, [false, true, false, false]);
+
+    // Editing a committed file reaches the worktree forms; staging it reaches all.
+    let before = lines.map(snap);
+    write("a.txt", "again");
+    let got: Vec<bool> = moved(&before);
+    assert_eq!(got, [false, true, true, false]);
+    let before = lines.map(snap);
+    git(rig.dir.path(), &["add", "a.txt"]);
+    assert!(snap(lines[0]) != before[0] && snap(lines[3]) != before[3]);
+
+    // Same content on another branch or HEAD is a different commit.
+    let before = lines.map(snap);
+    git(rig.dir.path(), &["switch", "-qc", "other"]);
+    let got: Vec<bool> = moved(&before);
+    assert_eq!(got, [true; 4]);
+}
+
+#[tokio::test]
+async fn rerun_after_the_content_moved_replaces_the_review() {
+    let rig = rig().await;
+    rig.change("a.txt");
+    let first = rig.queued("git commit -am x").await;
+    std::fs::write(rig.dir.path().join("a.txt"), "three").unwrap();
+    let second = rig.queued("git commit -am x").await;
+    assert_ne!(second, first);
+    let mgr = rig.mgr.lock().unwrap();
+    assert_eq!(mgr.reviews().map(|r| r.id).collect::<Vec<_>>(), [second]);
 }
 
 #[tokio::test]

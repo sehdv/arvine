@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use arvine_mux::git::repo_toplevel;
-use arvine_mux::review::{classify, FileVerdict, Outcome, PendingReview, ReviewKind, ReviewMode};
+use arvine_mux::review::{
+    classify, commit_takes, FileVerdict, Outcome, PendingReview, ReviewKind, ReviewMode,
+};
 use arvine_mux::workspace::{PaneId, WorkspaceManager};
 use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedString, Window};
 
@@ -22,6 +24,7 @@ const MAX_LINES: usize = 2000;
 pub(super) const PEEK_LINES: usize = 30;
 const MAX_REASON_CHARS: usize = 500;
 const RAIL_W_PX: f32 = 260.0;
+const MOVED: &str = "changes moved since review, run the command again";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
@@ -43,12 +46,15 @@ pub(super) enum Job {
         kind: ReviewKind,
         cwd: PathBuf,
         argv: Vec<String>,
+        snapshot: String,
     },
     Run {
         id: u64,
         pane: PaneId,
+        kind: ReviewKind,
         cwd: PathBuf,
         argv: Vec<String>,
+        snapshot: String,
         shims: PathBuf,
     },
     Jump {
@@ -119,6 +125,7 @@ impl CodePeekState {
             kind: review.kind,
             cwd: review.cwd.clone(),
             argv: review.argv.clone(),
+            snapshot: review.snapshot.clone(),
         }
     }
 
@@ -208,12 +215,13 @@ impl CodePeekState {
         }
         let review = mgr.remove_review(id)?;
         self.status = Some(format!("Review #{id} approved, running..."));
-        // shortcut: runs whatever is staged now, not a snapshot of what was reviewed.
         Some(Job::Run {
             id,
             pane: review.pane_id,
+            kind: review.kind,
             cwd: review.cwd,
             argv: review.argv,
+            snapshot: review.snapshot,
             shims: home.join("shims"),
         })
     }
@@ -264,19 +272,28 @@ pub(super) fn run_job(job: Job) -> Done {
             kind,
             cwd,
             argv,
+            snapshot,
         } => {
             let lines = load_diff(kind, &cwd, &argv, &path);
+            // Checked after loading, so a diff of moved content is never shown.
+            let lines = unmoved(kind, &cwd, &argv, &snapshot).and(lines);
             Done::Diff { id, path, lines }
         }
         Job::Run {
             id,
             pane,
+            kind,
             cwd,
             argv,
+            snapshot,
             shims,
         } => {
             let path = std::env::var_os("PATH").unwrap_or_default();
-            let text = one_line(&execute(id, &cwd, &argv, &path, &shims));
+            let text = match unmoved(kind, &cwd, &argv, &snapshot) {
+                Ok(()) => execute(id, &cwd, &argv, &path, &shims),
+                Err(why) => format!("arvine: Review #{id} approved but not run: {why}"),
+            };
+            let text = one_line(&text);
             Done::Tell { pane, text }
         }
         Job::Jump {
@@ -287,6 +304,15 @@ pub(super) fn run_job(job: Job) -> Done {
             line,
         } => Done::Jumped(open_in_ide(editor, &repo_root(&cwd, &argv), &path, line, 1)),
         Job::Tell { pane, text } => Done::Tell { pane, text },
+    }
+}
+
+/// Fails unless the command would still land what was queued for review.
+fn unmoved(kind: ReviewKind, cwd: &Path, argv: &[String], snapshot: &str) -> Result<(), String> {
+    if WorkspaceManager::review_snapshot(kind, cwd, argv)? == snapshot {
+        Ok(())
+    } else {
+        Err(MOVED.to_string())
     }
 }
 
@@ -376,27 +402,7 @@ fn load_diff(
 /// Full-file diff of what the commit would record: the index, or the worktree for
 /// `-a` and pathspec commits.
 fn commit_diff_args(argv: &[String], path: &str) -> Vec<String> {
-    let mut args = argv.iter().skip_while(|a| *a != "commit").skip(1);
-    let (mut worktree, mut amend) = (false, false);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--all" | "--include" | "--only" => worktree = true,
-            "--amend" => amend = true,
-            "--" => worktree |= args.next().is_some(),
-            "--message" | "--file" | "--author" | "--date" => {
-                args.next();
-            }
-            long if long.starts_with("--") => {}
-            flags if flags.starts_with('-') => {
-                let end = flags.find(['m', 'F', 'C', 'c', 't']);
-                worktree |= flags[..end.unwrap_or(flags.len())].contains(['a', 'i', 'o']);
-                if end == Some(flags.len() - 1) {
-                    args.next();
-                }
-            }
-            _ => worktree = true,
-        }
-    }
+    let (worktree, amend) = commit_takes(argv);
     let mut out: Vec<String> = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"]
         .map(String::from)
         .to_vec();
@@ -709,6 +715,7 @@ mod tests {
                     path: (*p).to_string(),
                 })
                 .collect(),
+            snapshot: String::new(),
             verdicts: BTreeMap::new(),
         });
         let mut state = CodePeekState::default();
@@ -833,6 +840,44 @@ mod tests {
         let said = execute(1, repo.path(), &argv, &path, Path::new("none"));
         assert!(said.contains("git ran"), "{said}");
         git("rev-parse HEAD");
+
+        std::fs::write(repo.path().join("a"), "two\n").unwrap();
+        git("add a");
+        let snapshot =
+            WorkspaceManager::review_snapshot(ReviewKind::GitCommit, repo.path(), &argv).unwrap();
+        let job = |job_snapshot: &str| Job::Run {
+            id: 3,
+            pane: 1,
+            kind: ReviewKind::GitCommit,
+            cwd: repo.path().to_path_buf(),
+            argv: argv.clone(),
+            snapshot: job_snapshot.to_string(),
+            shims: "none".into(),
+        };
+        std::fs::write(repo.path().join("a"), "three\n").unwrap();
+        git("add a");
+        let Done::Tell { text, .. } = run_job(job(&snapshot)) else {
+            panic!("expected a message");
+        };
+        assert!(text.contains(MOVED), "{text}");
+        let Done::Diff { lines, .. } = run_job(Job::Diff {
+            id: 3,
+            path: "a".into(),
+            kind: ReviewKind::GitCommit,
+            cwd: repo.path().to_path_buf(),
+            argv: argv.clone(),
+            snapshot: snapshot.clone(),
+        }) else {
+            panic!("expected a diff");
+        };
+        assert_eq!(lines.unwrap_err(), MOVED);
+        let now =
+            WorkspaceManager::review_snapshot(ReviewKind::GitCommit, repo.path(), &argv).unwrap();
+        let Done::Tell { text, .. } = run_job(job(&now)) else {
+            panic!("expected a message");
+        };
+        assert!(text.contains("git ran"), "{text}");
+
         let refused = execute(2, repo.path(), &words("sh -c x"), &path, Path::new("none"));
         assert!(refused.contains("not run"), "{refused}");
     }

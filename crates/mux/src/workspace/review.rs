@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use super::{PaneId, WorkspaceId, WorkspaceManager};
 use crate::git::WorktreeInfo;
-use crate::review::{FileVerdict, PendingReview, ReviewFile, ReviewKind, ReviewMode, VerdictError};
+use crate::review::{
+    commit_takes, FileVerdict, PendingReview, ReviewFile, ReviewKind, ReviewMode, VerdictError,
+};
 
 impl WorkspaceManager {
     pub fn review_mode(&self) -> ReviewMode {
@@ -33,11 +35,17 @@ impl WorkspaceManager {
             .map(|r| r.id)
     }
 
-    /// Queues `review` unless the same pane and directory already wait on the same argv;
-    /// returns the id.
+    /// Queues `review` unless the same pane and directory already wait on the same argv and
+    /// content; a review of content that has since moved is replaced. Returns the id.
     pub fn queue_review(&mut self, review: PendingReview) -> u64 {
         if let Some(id) = self.pending_review(review.pane_id, &review.cwd, &review.argv) {
-            return id;
+            if self
+                .review(id)
+                .is_some_and(|r| r.snapshot == review.snapshot)
+            {
+                return id;
+            }
+            self.review_queue.remove(id);
         }
         let id = self.review_queue.push(review);
         self.bump();
@@ -63,6 +71,20 @@ impl WorkspaceManager {
             self.bump();
         }
         removed
+    }
+
+    /// Identifies what `argv` (program first) would land right now: branch, HEAD and the diff
+    /// for a commit, the PR head for a merge. Blocks on git or gh: call off the lock.
+    pub fn review_snapshot(
+        kind: ReviewKind,
+        cwd: &Path,
+        argv: &[String],
+    ) -> Result<String, String> {
+        let args = argv.get(1..).unwrap_or_default();
+        match kind {
+            ReviewKind::GitCommit => commit_snapshot(cwd, args),
+            ReviewKind::GhPrMerge => merge_snapshot(cwd, args),
+        }
     }
 
     /// The workspace's worktree list no longer matches the disk; wakes the UI.
@@ -105,14 +127,62 @@ pub(crate) fn review_files(
     args: &[String],
 ) -> Result<Vec<ReviewFile>, String> {
     let paths = match kind {
-        ReviewKind::GitCommit => commit_files(cwd, args)?,
+        ReviewKind::GitCommit => commit_files(cwd, args)?.0,
         ReviewKind::GhPrMerge => merge_files(dir, args)?,
     };
     Ok(paths.into_iter().map(|path| ReviewFile { path }).collect())
 }
 
+fn commit_snapshot(cwd: &Path, args: &[String]) -> Result<String, String> {
+    let (_, paths) = commit_files(cwd, args)?;
+    let (worktree, _) = commit_takes(args);
+    let at = args
+        .iter()
+        .position(|a| a == "commit")
+        .ok_or("not a git commit")?;
+    let globals: Vec<&str> = args[..at].iter().map(String::as_str).collect();
+    let run = |rest: &[&str]| git(cwd, &[&globals[..], rest].concat());
+    let text = |out: std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    // Both are empty, not errors, on an unborn or detached HEAD.
+    let mut snapshot = text(run(&["symbolic-ref", "-q", "HEAD"])?);
+    snapshot += &text(run(&["rev-parse", "-q", "--verify", "HEAD"])?);
+    // `--full-index` names the content of binary and worktree files too.
+    let base = ["diff", "--no-ext-diff", "--no-textconv", "--full-index"];
+    let specs: Vec<String> = paths.iter().map(|p| format!(":(top,literal){p}")).collect();
+    let mut diffs = vec![[&base[..], &["--cached"]].concat()];
+    if worktree || interactive(&args[at + 1..]) {
+        diffs.push(base.to_vec());
+    }
+    for mut diff in diffs {
+        if worktree && !specs.is_empty() {
+            diff.push("--");
+            diff.extend(specs.iter().map(String::as_str));
+        }
+        let out = run(&diff)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("cannot snapshot the commit: {}", stderr.trim()));
+        }
+        snapshot += &text(out);
+    }
+    Ok(snapshot)
+}
+
+/// The PR head as `gh` reports it, else the local HEAD the file list then came from.
+fn merge_snapshot(dir: &Path, args: &[String]) -> Result<String, String> {
+    let diff = pr_diff_args(args)?;
+    let mut view = vec!["pr", "view", "--json", "headRefOid", "--jq", ".headRefOid"];
+    view.extend(&diff[3..]);
+    if let Some(oid) = gh_files(dir, &view).first() {
+        return Ok(format!("pr {oid}"));
+    }
+    let head = git(dir, &["rev-parse", "-q", "--verify", "HEAD"])?;
+    Ok(format!("local {}", String::from_utf8_lossy(&head.stdout)))
+}
+
 /// Asks git itself, so `-a`, pathspecs and `--amend` count exactly as in the real commit.
-fn commit_files(cwd: &Path, args: &[String]) -> Result<Vec<String>, String> {
+/// Returns the files and every path they touch (renames add the old name).
+fn commit_files(cwd: &Path, args: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
     // These would turn the listing below into a real commit.
     if args
         .iter()
@@ -126,7 +196,7 @@ fn commit_files(cwd: &Path, args: &[String]) -> Result<Vec<String>, String> {
         .ok_or("not a git commit")?;
     // A dry run cannot tell what an interactive commit will pick.
     if interactive(&args[at + 1..]) {
-        return Ok(vec!["(interactive)".to_owned()]);
+        return Ok((vec!["(interactive)".to_owned()], Vec::new()));
     }
     let mut list: Vec<&str> = args.iter().map(String::as_str).collect();
     // `--dry-run` comes first so a shimmed git (nested app) passes it through.
@@ -139,19 +209,20 @@ fn commit_files(cwd: &Path, args: &[String]) -> Result<Vec<String>, String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let mut records = text.split('\0');
-    let mut files = Vec::new();
+    let (mut files, mut old) = (Vec::new(), Vec::new());
     while let Some(record) = records.next() {
         let (Some(status), Some(path)) = (record.get(..2), record.get(3..)) else {
             continue;
         };
         if status.starts_with(['R', 'C']) {
-            records.next(); // the old name
+            old.extend(records.next().map(str::to_owned));
         }
         if !status.starts_with([' ', '?', '!']) {
             files.push(path.to_owned());
         }
     }
-    Ok(files)
+    let paths = [&files[..], &old[..]].concat();
+    Ok((files, paths))
 }
 
 /// `-p`, `--patch` or `--interactive` among the arguments after `commit`.
@@ -240,15 +311,22 @@ fn pr_diff_args(args: &[String]) -> Result<Vec<&str>, String> {
 }
 
 /// Runs `gh` for at most ten seconds; empty when it is missing, fails or stalls.
-/// Call from a blocking thread of the runtime.
+/// Blocks: call from a plain or `spawn_blocking` thread.
 fn gh_files(dir: &Path, args: &[&str]) -> Vec<String> {
     let mut gh = tokio::process::Command::new("gh");
     gh.current_dir(dir)
         .args(args)
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    // Its own runtime: the app's threads that recheck a snapshot have none.
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return Vec::new();
+    };
     let run = async { tokio::time::timeout(Duration::from_secs(10), gh.output()).await };
-    match tokio::runtime::Handle::current().block_on(run) {
+    match runtime.block_on(run) {
         Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter(|p| !p.is_empty())

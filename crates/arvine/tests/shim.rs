@@ -156,11 +156,10 @@ async fn a_gated_commit_waits_for_review_until_the_app_approves_it() {
     let rig = Rig::new();
     let (_server, pane) = rig.serve().await;
     let queued = rig.shim(&["commit", "-qm", "x"], Some(pane), &[]);
-    assert!(queued.status.success(), "{queued:?}");
-    assert!(
-        text(&queued.stdout).contains("Review #1 queued"),
-        "{queued:?}"
-    );
+    assert_eq!(queued.status.code(), Some(75), "{queued:?}");
+    let said = text(&queued.stdout);
+    assert!(said.contains("Review #1 queued"), "{queued:?}");
+    assert!(said.contains("NOT executed"), "{queued:?}");
     assert!(!rig.committed());
 
     let refused = rig.shim(&["commit", "-qm", "x"], Some((pane.0, 999)), &[]);

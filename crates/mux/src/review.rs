@@ -45,6 +45,8 @@ pub struct PendingReview {
     pub kind: ReviewKind,
     pub argv: Vec<String>,
     pub files: Vec<ReviewFile>,
+    /// What the command would land when it was queued; it only runs while this still holds.
+    pub snapshot: String,
     pub verdicts: BTreeMap<String, FileVerdict>,
 }
 
@@ -228,6 +230,33 @@ pub fn classify(
     }
 }
 
+/// `(worktree, amend)` of a `git commit` argv: whether it takes worktree content (`-a`,
+/// pathspecs) rather than only the index, and whether it amends.
+pub fn commit_takes(argv: &[String]) -> (bool, bool) {
+    let mut args = argv.iter().skip_while(|a| *a != "commit").skip(1);
+    let (mut worktree, mut amend) = (false, false);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--all" | "--include" | "--only" => worktree = true,
+            "--amend" => amend = true,
+            "--" => worktree |= args.next().is_some(),
+            "--message" | "--file" | "--author" | "--date" => {
+                args.next();
+            }
+            long if long.starts_with("--") => {}
+            flags if flags.starts_with('-') => {
+                let end = flags.find(['m', 'F', 'C', 'c', 't']);
+                worktree |= flags[..end.unwrap_or(flags.len())].contains(['a', 'i', 'o']);
+                if end == Some(flags.len() - 1) {
+                    args.next();
+                }
+            }
+            _ => worktree = true,
+        }
+    }
+    (worktree, amend)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +280,7 @@ mod tests {
                 .iter()
                 .map(|p| ReviewFile { path: (*p).into() })
                 .collect(),
+            snapshot: String::new(),
             verdicts: BTreeMap::new(),
         }
     }
