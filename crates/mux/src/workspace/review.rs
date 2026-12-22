@@ -274,10 +274,10 @@ fn pr_diff_args(args: &[String]) -> Result<Vec<&str>, String> {
             };
             match name {
                 "repo" => repo = value.or_else(|| args.next()),
-                "body" | "body-file" | "subject" | "author-email" | "match-head-commit" => {
-                    if value.is_none() {
-                        args.next();
-                    }
+                "body" | "body-file" | "subject" | "author-email" | "match-head-commit"
+                    if value.is_none() =>
+                {
+                    args.next();
                 }
                 _ => {}
             }

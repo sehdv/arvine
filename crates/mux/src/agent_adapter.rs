@@ -91,7 +91,7 @@ pub fn discover_sessions(home: &Path) -> Vec<AgentSession> {
         .into_iter()
         .flat_map(|kind| adapter(kind).sessions(home))
         .collect();
-    all.sort_by(|a, b| b.updated.cmp(&a.updated));
+    all.sort_by_key(|s| std::cmp::Reverse(s.updated));
     all
 }
 
@@ -574,6 +574,18 @@ mod tests {
         ] {
             assert_eq!(ClaudeAdapter.resume_argv(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn discovery_sorts_across_adapters() {
+        let home = TempDir::new().unwrap();
+        let older = [claude_user(json!("a"))];
+        let newer = [json!({"type": "session_meta", "payload": {"id": "cx"}})];
+        put(home.path(), ".claude/projects/p/cl.jsonl", &older, 1);
+        put(home.path(), ".codex/sessions/1/1/1/a.jsonl", &newer, 2);
+        let found = discover_sessions(home.path());
+        let ids: Vec<_> = found.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["cx", "cl"]);
     }
 
     #[test]
