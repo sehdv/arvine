@@ -1,5 +1,7 @@
 //! Pure text-selection model over a terminal snapshot. Columns are char indices into a row.
 
+use unicode_width::UnicodeWidthChar;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pos {
     pub row: usize,
@@ -104,21 +106,10 @@ pub fn select_all(lines: &[String]) -> Option<Selection> {
     ))
 }
 
-/// Terminal cell width of a char: 2 for common wide (CJK, emoji) ranges, else 1.
+/// Cells the emulator gives a char: the same crate and clamp as `vt100`, so paint and
+/// selection stay on its grid. Combining marks take 0.
 pub fn cell_width(ch: char) -> usize {
-    match ch as u32 {
-        0x1100..=0x115F
-        | 0x2E80..=0xA4CF
-        | 0xAC00..=0xD7A3
-        | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE6F
-        | 0xFF00..=0xFF60
-        | 0xFFE0..=0xFFE6
-        | 0x1F300..=0x1F64F
-        | 0x1F900..=0x1F9FF
-        | 0x20000..=0x3FFFD => 2,
-        _ => 1,
-    }
+    ch.width().unwrap_or(1).min(2)
 }
 
 /// Char index under terminal cell column `col`; past the end gives the char count.
@@ -159,6 +150,24 @@ pub fn word_range(line: &str, idx: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_width_matches_the_emulator() {
+        for (ch, width) in [
+            ('a', 1),
+            ('é', 1),
+            ('\u{301}', 0),
+            ('\u{fe0f}', 0),
+            ('界', 2),
+            ('\u{1F680}', 2),
+            ('\u{2705}', 2),
+            ('\u{2B50}', 2),
+        ] {
+            assert_eq!(cell_width(ch), width, "{ch:?}");
+        }
+        // Rocket, check, star and CJK before the pipe: it sits in column 8.
+        assert_eq!(char_at_col("\u{1F680}\u{2705}\u{2B50}界|", 8), 4);
+    }
 
     fn p(row: usize, col: usize) -> Pos {
         Pos { row, col }

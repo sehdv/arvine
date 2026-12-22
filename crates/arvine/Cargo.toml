@@ -15,6 +15,8 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "gif
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+# The version `vt100` measures cells with.
+unicode-width = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

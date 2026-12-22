@@ -458,7 +458,13 @@ mod tests {
     fn one_char_per_cell() {
         let t = theme();
         let base = gpui::TextStyle::default().to_run(0);
-        for line in ["ab|", "界面|", "a🎉b漢|", "─é|"] {
+        for line in [
+            "ab|",
+            "界面|",
+            "a🎉b漢|",
+            "─é|",
+            "\u{1F680}\u{2705}\u{2B50}|",
+        ] {
             let segment = Segment::plain(line.into(), t.text_primary());
             let (text, runs) = shaping_input(&[segment], &base);
             let cells: usize = line.chars().map(cell_width).sum();
