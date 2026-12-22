@@ -27,11 +27,10 @@ pub fn validate_http_url(raw: &str) -> Option<&str> {
 /// Resolve `rel_path` inside `repo_root`, rejecting absolute paths, `..` traversal,
 /// NUL bytes, and symlinks/targets that escape `repo_root`.
 pub fn resolve_repo_file(repo_root: &Path, rel_path: &str) -> Option<PathBuf> {
-    let trimmed = rel_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if rel_path.is_empty() || rel_path.contains('\0') {
         return None;
     }
-    let rel = Path::new(trimmed);
+    let rel = Path::new(rel_path);
     if rel.is_absolute() {
         return None;
     }

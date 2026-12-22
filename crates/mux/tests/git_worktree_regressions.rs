@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use arvine_mux::git::{
-    allocate_worktree, parse_pull_requests_json, remove_worktree, CheckState, WorktreeAllocation,
+    allocate_worktree, inspect_git, parse_pull_requests_json, remove_worktree, CheckState,
+    WorktreeAllocation,
 };
 
 fn git(cwd: &Path, args: &[&str]) -> String {
@@ -302,4 +303,32 @@ fn removal_is_all_or_nothing_wherever_the_pane_or_caller_is() {
         bad.extend(removal_problem(&caller, &wt, &wt.join(sub)));
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn inspect_git_ignores_repo_diff_settings_and_textconv() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = demo_repo(dir.path());
+    let write = |rel: &str, text: &str| std::fs::write(repo.join(rel), text).expect("write");
+    write("old.txt", "one\ntwo\nthree\nfour\nfive\n");
+    write("gap.txt", "a\n\nb\n");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    git(&repo, &["mv", "old.txt", "new.txt"]);
+    write("gap.txt", "a\n\nc\n");
+
+    git(&repo, &["config", "diff.renames", "false"]);
+    git(&repo, &["config", "diff.suppressBlankEmpty", "true"]);
+    git(&repo, &["config", "diff.up.textconv", "sed s/^/CONV:/"]);
+    write(".git/info/attributes", "*.txt diff=up\n");
+    let got = inspect_git(&repo).expect("inspect");
+
+    let mut paths: Vec<&str> = got.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["gap.txt", "new.txt"]);
+    assert_eq!((got.insertions, got.deletions), (1, 1));
+    let diff = &got.unified_diff;
+    assert!(diff.contains("rename from old.txt"), "{diff}");
+    assert!(diff.contains("\n \n-b\n+c"), "{diff}");
+    assert!(!diff.contains("CONV:"), "{diff}");
 }
