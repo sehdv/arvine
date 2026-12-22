@@ -162,33 +162,15 @@ fn link(id: &str, end: &str) -> String {
 }
 
 #[test]
-fn pull_requests_header_opens_the_pull_requests_tab() {
-    assert!(
-        link("ov-open-prs", ".when(prs.is_empty()").contains("PullRequests"),
-        "the Pull Requests header opens the Diff page on whatever tab was last used"
-    );
-}
-
-#[test]
-fn overview_home_links_choose_the_matching_diff_tab() {
-    let changes = ["DiffTab::Changes", "DiffTab::default()"];
-    let links = [
-        ("ov-open-prs", ".when(prs.is_empty()", &["PullRequests"][..]),
-        ("ov-diff-file", ".child(f.path.clone())", &changes),
-    ];
-    let bad: Vec<&str> = links
-        .iter()
-        .filter(|(id, end, want)| !any(&link(id, end), want))
-        .map(|(id, _, _)| *id)
-        .collect();
-    assert!(bad.is_empty(), "links that keep a stale tab: {bad:?}");
+fn pull_requests_header_expands_in_place() {
+    let header = link("ov-open-prs", ".when(prs.is_empty()");
+    assert!(header.contains("Section::Prs") && !header.contains("overview_page"));
 }
 
 #[test]
 fn show_all_expands_in_place_and_keeps_every_action_reachable() {
     let ov = read(OVERVIEW);
     let order = [
-        "id: \"ov-open-diff\"",
         "id: \"ov-open-worktrees\"",
         "id: \"ov-open-prs\"",
         "id: \"ov-open-barn\"",
@@ -196,6 +178,7 @@ fn show_all_expands_in_place_and_keeps_every_action_reachable() {
     ]
     .map(|m| ov.find(m).unwrap_or_else(|| panic!("missing {m}")));
     assert!(order.is_sorted(), "section order: {order:?}");
+    assert!(!ov.contains("ov-open-diff"), "the Git Diff section is back");
     for token in [
         "render_worktrees_drawer(",
         "render_barn_drawer(",

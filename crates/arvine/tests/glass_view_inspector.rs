@@ -259,7 +259,7 @@ fn revamped_drawers_and_settings_menus_wire_all_controls() {
         "floating-overview",
         "overview-back",
         "overview-close",
-        "ov-open-diff",
+        "ov-open-prs",
         "ov-open-barn",
         "render_diff_drawer",
         "render_barn_drawer",

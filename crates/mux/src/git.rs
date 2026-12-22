@@ -452,6 +452,8 @@ pub struct PullRequestInfo {
     pub state: String,
     pub url: String,
     pub head_ref: String,
+    /// Head commit, empty when gh does not say.
+    pub head_oid: String,
     pub is_draft: bool,
     pub review_decision: Option<String>,
     pub checks_state: CheckState,
@@ -465,6 +467,8 @@ struct GhPrRow {
     state: String,
     url: String,
     head_ref_name: String,
+    #[serde(default)]
+    head_ref_oid: String,
     #[serde(default)]
     is_draft: bool,
     #[serde(default)]
@@ -513,6 +517,7 @@ pub fn parse_pull_requests_json(raw: &str) -> Result<Vec<PullRequestInfo>, Strin
                 state: r.state,
                 url: r.url,
                 head_ref: r.head_ref_name,
+                head_oid: r.head_ref_oid,
                 is_draft: r.is_draft,
                 review_decision: r.review_decision.filter(|s| !s.is_empty()),
                 checks_state,
@@ -523,12 +528,19 @@ pub fn parse_pull_requests_json(raw: &str) -> Result<Vec<PullRequestInfo>, Strin
 
 /// `Command::output` that kills and reaps the child once `limit` has passed.
 fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
+    output_capped(cmd, limit, u64::MAX)
+}
+
+/// As above, keeping at most `cap` bytes of each pipe; the rest is read and thrown away.
+fn output_capped(cmd: &mut Command, limit: Duration, cap: u64) -> io::Result<Output> {
     // Pipes are drained on threads so a full pipe cannot stall the child.
-    fn drain(mut pipe: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
+    fn drain(mut pipe: impl Read + Send + 'static, cap: u64) -> Receiver<io::Result<Vec<u8>>> {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = tx.send(pipe.read_to_end(&mut buf).map(|_| buf));
+            let read = (&mut pipe).take(cap).read_to_end(&mut buf);
+            let rest = io::copy(&mut pipe, &mut io::sink());
+            let _ = tx.send(read.and(rest).map(|_| buf));
         });
         rx
     }
@@ -539,8 +551,8 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Output>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let stdout = child.stdout.take().map(drain);
-    let stderr = child.stderr.take().map(drain);
+    let stdout = child.stdout.take().map(|p| drain(p, cap));
+    let stderr = child.stderr.take().map(|p| drain(p, cap));
     let mut nap = Duration::from_millis(1);
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -576,7 +588,7 @@ pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
         "--limit",
         "20",
         "--json",
-        "number,title,state,url,headRefName,isDraft,reviewDecision,statusCheckRollup",
+        "number,title,state,url,headRefName,headRefOid,isDraft,reviewDecision,statusCheckRollup",
     ]);
     let out = match output_with_timeout(&mut gh, Duration::from_secs(20)) {
         Ok(o) => o,
@@ -593,6 +605,31 @@ pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_pull_requests_json(&stdout)
+}
+
+/// Largest pull request diff worth previewing.
+const MAX_PR_DIFF_BYTES: usize = 2 * 1024 * 1024;
+
+/// `gh pr diff` of pull request `number` in the repository at `cwd`.
+pub fn pull_request_diff(cwd: &Path, number: u64) -> Result<String, String> {
+    let mut gh = Command::new("gh");
+    gh.current_dir(cwd)
+        .args(["pr", "diff", "--color=never", &number.to_string()]);
+    let cap = MAX_PR_DIFF_BYTES as u64 + 1;
+    let out = output_capped(&mut gh, Duration::from_secs(20), cap)
+        .map_err(|e| format!("failed to run gh: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("gh pr diff exited with {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    if out.stdout.len() > MAX_PR_DIFF_BYTES {
+        return Err("Diff too large to preview".to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
@@ -730,6 +767,28 @@ prunable gitdir file points to non-existent location\r\n\
         assert!(list[2].detached);
         assert!(list[2].prunable);
         assert_eq!(list[2].branch, None);
+    }
+
+    #[test]
+    fn capped_output_keeps_only_the_first_bytes() {
+        let mut git = Command::new("git");
+        git.arg("--version");
+        let out = output_capped(&mut git, Duration::from_secs(20), 3).expect("run git");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"git");
+    }
+
+    #[test]
+    fn head_oid_is_read_and_optional() {
+        let prs = parse_pull_requests_json(
+            r#"[{"number":1,"title":"t","state":"OPEN","url":"u","headRefName":"b","headRefOid":"abc"},
+                {"number":2,"title":"t","state":"OPEN","url":"u","headRefName":"b"}]"#,
+        )
+        .expect("parse prs");
+        assert_eq!(
+            (prs[0].head_oid.as_str(), prs[1].head_oid.as_str()),
+            ("abc", "")
+        );
     }
 
     #[test]

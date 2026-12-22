@@ -1,0 +1,543 @@
+//! Changed files under each pull request of the Overview panel, and the diff peek beside it.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arvine_mux::git::{pull_request_diff, PullRequestInfo};
+use arvine_mux::workspace::Workspace;
+use gpui::{
+    div, percentage, prelude::*, px, Context, MouseButton, MouseMoveEvent, SharedString,
+    Transformation, Window,
+};
+
+use super::diff_view::{
+    parse_unified_diff, pr_color, render_diff_line, DiffLineKind, ParsedDiffLine,
+};
+use super::icons;
+use super::overview::{
+    overview_panel_width, overview_visible, rows_shown, OverviewPage, Section, PANEL_BOTTOM_PX,
+    PANEL_RIGHT_PX, PANEL_TOP_PX, PR_PREVIEW,
+};
+use super::ArvineView;
+use crate::theme::{Radius, Space};
+
+/// Space between the overview card and the peek.
+const PEEK_GAP_PX: f32 = 10.0;
+/// Left strip of the card the pointer crosses on its way to the peek.
+const CORRIDOR_PX: f32 = 16.0;
+const MAX_FILES: usize = 100;
+const MAX_PEEK_LINES: usize = 500;
+const MAX_PEEK_COLUMNS: usize = 400;
+
+pub(super) struct FileDiff {
+    path: String,
+    added: usize,
+    removed: usize,
+    lines: Vec<ParsedDiffLine>,
+}
+
+fn split_files(raw: &str) -> Vec<FileDiff> {
+    parse_unified_diff(raw)
+        .into_iter()
+        .map(|s| {
+            let count = |kind| s.lines.iter().filter(|l| l.kind == kind).count();
+            FileDiff {
+                added: count(DiffLineKind::Added),
+                removed: count(DiffLineKind::Removed),
+                path: s.path,
+                lines: s.lines,
+            }
+        })
+        .collect()
+}
+
+/// Repository directory, PR number, head commit.
+type Key = (PathBuf, u64, String);
+/// PR number and file path.
+type FileId = (u64, String);
+
+enum Entry {
+    Loading,
+    Ready(Arc<Vec<FileDiff>>),
+    Failed(String),
+}
+
+/// In memory only.
+#[derive(Default)]
+pub(super) struct PrDiffs {
+    cache: HashMap<Key, Entry>,
+    /// Dropdowns are open unless closed here.
+    collapsed: HashSet<(PathBuf, u64)>,
+    peek: Option<FileId>,
+    /// File row under the pointer, handed from the row's mouse move to the card's.
+    over_row: Option<FileId>,
+}
+
+impl PrDiffs {
+    /// Forgets closed PRs, old heads and other repositories.
+    fn retain(&mut self, repo: &Path, prs: &[PullRequestInfo]) {
+        self.cache.retain(|(r, number, head), _| {
+            r == repo
+                && prs
+                    .iter()
+                    .any(|p| p.number == *number && p.head_oid == *head)
+        });
+        self.peek = self
+            .peek
+            .take()
+            .filter(|(number, _)| prs.iter().any(|p| p.number == *number));
+    }
+
+    /// Marks the open, not yet cached ones as loading and returns them for fetching.
+    fn claim(&mut self, repo: &Path, shown: &[PullRequestInfo]) -> Vec<Key> {
+        let mut wanted = Vec::new();
+        for pr in shown {
+            let key = (repo.to_path_buf(), pr.number, pr.head_oid.clone());
+            if !self.collapsed.contains(&(key.0.clone(), pr.number))
+                && !self.cache.contains_key(&key)
+            {
+                self.cache.insert(key.clone(), Entry::Loading);
+                wanted.push(key);
+            }
+        }
+        wanted
+    }
+
+    /// A result for an entry dropped meanwhile is ignored.
+    fn finish(&mut self, key: &Key, result: Result<Vec<FileDiff>, String>) {
+        if let Some(entry) = self.cache.get_mut(key) {
+            *entry = match result {
+                Ok(files) => Entry::Ready(Arc::new(files)),
+                Err(err) => Entry::Failed(err),
+            };
+        }
+    }
+
+    /// Failures stay until the next git refresh, so an error never loops.
+    pub(super) fn retry_failed(&mut self) -> bool {
+        let before = self.cache.len();
+        self.cache.retain(|_, e| !matches!(e, Entry::Failed(_)));
+        self.cache.len() != before
+    }
+
+    pub(super) fn close_peek(&mut self) -> bool {
+        self.peek.take().is_some()
+    }
+
+    pub(super) fn peek_open(&self) -> bool {
+        self.peek.is_some()
+    }
+
+    /// Pointer moved outside the card and the peek: only the gap between them keeps the peek.
+    pub(super) fn move_outside(&mut self, from_right: Option<f32>) -> bool {
+        let edge = PANEL_RIGHT_PX + overview_panel_width(OverviewPage::Home);
+        let in_gap =
+            from_right.is_some_and(|d| (edge - 1.0..=edge + PEEK_GAP_PX + 1.0).contains(&d));
+        self.set_peek(peek_after_move(self.peek.clone(), None, in_gap))
+    }
+
+    fn set_peek(&mut self, next: Option<FileId>) -> bool {
+        let changed = self.peek != next;
+        self.peek = next;
+        changed
+    }
+}
+
+/// A hovered file wins; otherwise the peek stays only on the way to it.
+fn peek_after_move(open: Option<FileId>, row: Option<FileId>, on_way: bool) -> Option<FileId> {
+    row.or(open.filter(|_| on_way))
+}
+
+/// The card's width, or what is left of a narrow window.
+pub(super) fn peek_width(viewport_w: f32) -> f32 {
+    let card = overview_panel_width(OverviewPage::Home);
+    (viewport_w - PANEL_RIGHT_PX - card - 2.0 * PEEK_GAP_PX).clamp(0.0, card)
+}
+
+/// How much further left the pointer may go while the peek is open.
+pub(super) fn peek_reach(viewport_w: f32) -> f32 {
+    PEEK_GAP_PX + peek_width(viewport_w)
+}
+
+/// Diff paths and `gh` messages are untrusted: keep them on one line.
+fn one_line(text: &str) -> String {
+    text.replace(|c: char| c.is_control(), " ")
+}
+
+impl ArvineView {
+    /// Called from render: fetches what is on screen and drops what is stale.
+    pub(super) fn sync_pr_diffs(&mut self, ws: Option<&Workspace>, cx: &mut Context<Self>) {
+        let visible = overview_visible(self.overview_mode, self.overview_hover)
+            && self.overview_page == OverviewPage::Home;
+        if !visible {
+            self.pr_diffs.peek = None;
+        }
+        let Some(ws) = ws else { return };
+        self.pr_diffs.retain(&ws.cwd, &ws.prs);
+        if !visible {
+            return;
+        }
+        let limit = rows_shown(PR_PREVIEW, self.overview_expanded.contains(&Section::Prs));
+        let shown = &ws.prs[..ws.prs.len().min(limit)];
+        for key in self.pr_diffs.claim(&ws.cwd, shown) {
+            let job = key.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { pull_request_diff(&job.0, job.1).map(|d| split_files(&d)) });
+            cx.spawn(async move |view, cx| {
+                let result = task.await;
+                let _ = view.update(cx, |this, cx| {
+                    this.pr_diffs.finish(&key, result);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn peek_card_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let left = f32::from(window.viewport_size().width)
+            - PANEL_RIGHT_PX
+            - overview_panel_width(OverviewPage::Home);
+        let on_way = f32::from(ev.position.x) - left <= CORRIDOR_PX;
+        let row = self.pr_diffs.over_row.take();
+        let next = peek_after_move(self.pr_diffs.peek.clone(), row, on_way);
+        if self.pr_diffs.set_peek(next) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_pr_rows(
+        &self,
+        ws: Option<&Workspace>,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let t = self.theme;
+        let Some(ws) = ws else { return Vec::new() };
+        let mut rows = Vec::new();
+        for (i, pr) in ws
+            .prs
+            .iter()
+            .take(rows_shown(PR_PREVIEW, expanded))
+            .enumerate()
+        {
+            let url = pr.url.clone();
+            let toggle = (ws.cwd.clone(), pr.number);
+            let open = !self.pr_diffs.collapsed.contains(&toggle);
+            let turn = if open { 0.25 } else { 0.0 };
+            let header = div()
+                .id(("ov-pr-item", i))
+                .px(Space::xs())
+                .py(px(3.))
+                .rounded(Radius::sm())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(Space::xs())
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_card_active()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if !this.pr_diffs.collapsed.remove(&toggle) {
+                            this.pr_diffs.collapsed.insert(toggle.clone());
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    icons::icon(icons::CHEVRON_RIGHT, 10., t.text_muted())
+                        .with_transformation(Transformation::rotate(percentage(turn))),
+                )
+                .child(icons::icon(
+                    icons::PULL_REQUEST,
+                    12.,
+                    pr_color(t, pr.checks_state),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(t.text_primary())
+                        .child(format!("#{} {}", pr.number, pr.title)),
+                )
+                .child(
+                    div()
+                        .id(("ov-pr-open", i))
+                        .p(px(2.))
+                        .rounded(Radius::sm())
+                        .hover(|s| s.bg(t.bg_base()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(valid) = crate::opener::validate_http_url(&url) {
+                                    cx.open_url(valid);
+                                }
+                            }),
+                        )
+                        .child(icons::icon(icons::EXTERNAL, 12., t.text_muted())),
+                );
+            rows.push(header.into_any_element());
+            if !open {
+                continue;
+            }
+            let note = |text: String| {
+                div()
+                    .pl(Space::md())
+                    .py(px(3.))
+                    .truncate()
+                    .text_color(t.text_muted())
+                    .child(text)
+                    .into_any_element()
+            };
+            let key = (ws.cwd.clone(), pr.number, pr.head_oid.clone());
+            match self.pr_diffs.cache.get(&key) {
+                None | Some(Entry::Loading) => rows.push(note("Loading diff...".into())),
+                Some(Entry::Failed(err)) => rows.push(note(one_line(err))),
+                Some(Entry::Ready(files)) => {
+                    for (n, file) in files.iter().take(MAX_FILES).enumerate() {
+                        rows.push(self.render_pr_file(pr.number, n, file, cx));
+                    }
+                    if files.len() > MAX_FILES {
+                        rows.push(note(format!("{} more files", files.len() - MAX_FILES)));
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn render_pr_file(
+        &self,
+        number: u64,
+        n: usize,
+        file: &FileDiff,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = self.theme;
+        let id: FileId = (number, file.path.clone());
+        let active = self.pr_diffs.peek.as_ref() == Some(&id);
+        let path = one_line(&file.path);
+        div()
+            .id(SharedString::from(format!("ov-pr-file-{number}-{n}")))
+            .pl(Space::md())
+            .pr(Space::xs())
+            .py(px(2.))
+            .rounded(Radius::sm())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(Space::xs())
+            .when(active, |el| el.bg(t.bg_card_active()))
+            .hover(|s| s.bg(t.bg_card_active()))
+            .on_mouse_move(cx.listener(move |this, _, _, _| {
+                this.pr_diffs.over_row = Some(id.clone());
+            }))
+            .child(icons::file_icon(t, &file.path))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
+                    .font_family("Consolas")
+                    .text_color(t.text_primary())
+                    .child(path),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.))
+                    .font_family("Consolas")
+                    .child(
+                        div()
+                            .text_color(t.diff_add())
+                            .child(format!("+{}", file.added)),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.diff_del())
+                            .child(format!("-{}", file.removed)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Read-only diff of the hovered file, left of the card.
+    pub(super) fn render_pr_peek(
+        &self,
+        ws: Option<&Workspace>,
+        viewport_w: f32,
+    ) -> Option<gpui::AnyElement> {
+        let t = self.theme;
+        let ws = ws?;
+        let (number, path) = self.pr_diffs.peek.as_ref()?;
+        let pr = ws.prs.iter().find(|p| p.number == *number)?;
+        let key = (ws.cwd.clone(), *number, pr.head_oid.clone());
+        let Some(Entry::Ready(files)) = self.pr_diffs.cache.get(&key) else {
+            return None;
+        };
+        let file = files.iter().find(|f| f.path == *path)?;
+        let width = peek_width(viewport_w);
+        let lines: Vec<ParsedDiffLine> = file
+            .lines
+            .iter()
+            .take(MAX_PEEK_LINES)
+            .map(|l| ParsedDiffLine {
+                text: l.text.chars().take(MAX_PEEK_COLUMNS).collect(),
+                ..l.clone()
+            })
+            .collect();
+        // Rows clip their text, so the scrolled content is sized to the longest one.
+        let columns = lines.iter().map(|l| l.text.chars().count()).max();
+        let content_w = (columns.unwrap_or(0) as f32 * 7.0 + 90.0).max(width - 2.0);
+        let card = overview_panel_width(OverviewPage::Home);
+        Some(
+            div()
+                .id("pr-peek")
+                .occlude()
+                .absolute()
+                .top(px(PANEL_TOP_PX))
+                .right(px(PANEL_RIGHT_PX + card + PEEK_GAP_PX))
+                .bottom(px(PANEL_BOTTOM_PX))
+                .w(px(width))
+                .rounded(Radius::lg())
+                .bg(t.bg_floating())
+                .shadow_lg()
+                .border_1()
+                .border_color(t.border_focus())
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .text_xs()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px(Space::md())
+                        .py(Space::sm())
+                        .border_b_1()
+                        .border_color(t.border())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_start()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(t.text_primary())
+                        .child(one_line(path)),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("pr-peek-{number}-{path}")))
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_scroll()
+                        .child(
+                            div()
+                                .w(px(content_w))
+                                .flex()
+                                .flex_col()
+                                .children(lines.into_iter().map(|l| render_diff_line(t, l))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+        @@ -1,2 +1,3 @@\n keep\n-old\n+new\n+more\n\
+        diff --git a/b.md b/b.md\n--- a/b.md\n+++ b/b.md\n@@ -1 +0,0 @@\n-gone\n";
+
+    fn pr(number: u64, head: &str) -> PullRequestInfo {
+        PullRequestInfo {
+            number,
+            title: String::new(),
+            state: "OPEN".into(),
+            url: String::new(),
+            head_ref: String::new(),
+            head_oid: head.into(),
+            is_draft: false,
+            review_decision: None,
+            checks_state: Default::default(),
+        }
+    }
+
+    #[test]
+    fn splits_a_pr_diff_into_files_with_counts() {
+        let got: Vec<_> = split_files(DIFF)
+            .into_iter()
+            .map(|f| (f.path, f.added, f.removed))
+            .collect();
+        assert_eq!(got, [("src/a.rs".into(), 2, 1), ("b.md".to_string(), 0, 1)]);
+    }
+
+    #[test]
+    fn cache_is_keyed_by_repo_number_and_head() {
+        let (repo, other) = (Path::new("one"), Path::new("two"));
+        let mut d = PrDiffs::default();
+        d.collapsed.insert((repo.into(), 2));
+        let open = [pr(1, "a"), pr(2, "b")];
+        let first = d.claim(repo, &open);
+        assert_eq!(first, [(repo.into(), 1, "a".to_string())]);
+        assert!(d.claim(repo, &open).is_empty(), "fetched twice");
+
+        d.finish(&first[0], Err("boom".into()));
+        assert!(d.claim(repo, &open).is_empty(), "refetched after an error");
+        d.retry_failed();
+        assert_eq!(d.claim(repo, &open), first);
+
+        d.retain(repo, &[pr(1, "new head")]);
+        assert!(d.cache.is_empty());
+        d.finish(&first[0], Ok(Vec::new()));
+        assert!(d.cache.is_empty(), "a late result came back");
+
+        d.claim(repo, &open);
+        d.retain(other, &open);
+        assert!(d.cache.is_empty());
+    }
+
+    #[test]
+    fn peek_follows_the_pointer() {
+        let a: Option<FileId> = Some((1, "a".into()));
+        let b: Option<FileId> = Some((1, "b".into()));
+        assert_eq!(peek_after_move(None, a.clone(), false), a);
+        assert_eq!(peek_after_move(a.clone(), b.clone(), false), b);
+        assert_eq!(peek_after_move(a.clone(), None, true), a);
+        assert_eq!(peek_after_move(a.clone(), None, false), None);
+        assert_eq!(peek_after_move(None, None, true), None);
+
+        let edge = PANEL_RIGHT_PX + overview_panel_width(OverviewPage::Home);
+        let mut d = PrDiffs {
+            peek: a.clone(),
+            ..Default::default()
+        };
+        assert!(!d.move_outside(Some(edge + PEEK_GAP_PX / 2.0)));
+        assert!(d.move_outside(Some(edge + 200.0)) && !d.peek_open());
+    }
+
+    #[test]
+    fn peek_stays_inside_the_window() {
+        let card = overview_panel_width(OverviewPage::Home);
+        assert_eq!(peek_width(1400.0), card);
+        for vp in [200.0, 500.0, 660.0] {
+            let w = peek_width(vp);
+            assert!(w <= card && (w == 0.0 || PANEL_RIGHT_PX + card + PEEK_GAP_PX + w <= vp));
+        }
+    }
+}

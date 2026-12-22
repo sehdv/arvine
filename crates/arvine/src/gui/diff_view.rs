@@ -229,7 +229,7 @@ pub(super) fn pr_color(t: Theme, state: CheckState) -> gpui::Rgba {
     }
 }
 
-fn render_diff_line(t: Theme, line: ParsedDiffLine) -> gpui::AnyElement {
+pub(super) fn render_diff_line(t: Theme, line: ParsedDiffLine) -> gpui::AnyElement {
     let (bg, fg) = match line.kind {
         DiffLineKind::Added => (Some(t.diff_add_bg()), t.diff_add()),
         DiffLineKind::Removed => (Some(t.diff_del_bg()), t.diff_del()),

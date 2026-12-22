@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use arvine_mux::workspace::{AgentKind, Workspace};
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 
-use super::diff_view::{pr_color, DiffTab};
 use super::feed_view::{self, parse_feed_entries};
 use super::icons;
 use super::pane_header::HEADER_PX;
@@ -34,7 +33,6 @@ pub enum OverviewPage {
 /// Home sections that can be expanded in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
-    Diff,
     Worktrees,
     Prs,
     Barn,
@@ -44,10 +42,9 @@ impl Section {
     /// Index among the Home scroll area's direct children, dividers included.
     pub(super) fn home_child(self) -> usize {
         match self {
-            Self::Diff => 0,
-            Self::Worktrees => 2,
-            Self::Prs => 4,
-            Self::Barn => 6,
+            Self::Worktrees => 0,
+            Self::Prs => 2,
+            Self::Barn => 4,
         }
     }
 }
@@ -55,11 +52,15 @@ impl Section {
 /// Every right-side panel starts below the pane headers (1px pane border + header), leaving
 /// them the same gap it leaves to the status bar.
 const PANEL_GAP_PX: f32 = 10.0;
-const PANEL_TOP_PX: f32 = MENUBAR_PX + 1.0 + HEADER_PX + PANEL_GAP_PX;
-const PANEL_BOTTOM_PX: f32 = STATUS_BAR_PX + PANEL_GAP_PX;
+pub(super) const PANEL_TOP_PX: f32 = MENUBAR_PX + 1.0 + HEADER_PX + PANEL_GAP_PX;
+pub(super) const PANEL_BOTTOM_PX: f32 = STATUS_BAR_PX + PANEL_GAP_PX;
+
+pub(super) const PANEL_RIGHT_PX: f32 = 12.0;
+/// Pull requests listed before "Show all".
+pub(super) const PR_PREVIEW: usize = 3;
 
 /// Rows a section lists: all when expanded, else the first `preview`.
-fn rows_shown(preview: usize, expanded: bool) -> usize {
+pub(super) fn rows_shown(preview: usize, expanded: bool) -> usize {
     if expanded {
         usize::MAX
     } else {
@@ -127,13 +128,6 @@ fn count_label(t: Theme, count: usize, highlight: bool) -> gpui::AnyElement {
         .into_any_element()
 }
 
-#[derive(Clone, Copy)]
-enum HeaderClick {
-    /// Opens the Diff page on this tab.
-    Diff(DiffTab),
-    Toggle(Section),
-}
-
 struct SectionHeaderSpec {
     id: &'static str,
     title: &'static str,
@@ -141,7 +135,7 @@ struct SectionHeaderSpec {
     count: usize,
     highlight: bool,
     shortcut: Option<String>,
-    click: HeaderClick,
+    section: Section,
 }
 
 fn clickable_section_header(
@@ -149,7 +143,7 @@ fn clickable_section_header(
     spec: SectionHeaderSpec,
     cx: &mut Context<ArvineView>,
 ) -> gpui::AnyElement {
-    let click = spec.click;
+    let section = spec.section;
     div()
         .id(spec.id)
         .px(Space::xs())
@@ -164,13 +158,7 @@ fn clickable_section_header(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
-                match click {
-                    HeaderClick::Diff(tab) => {
-                        this.diff_tab = tab;
-                        this.overview_page = OverviewPage::Diff;
-                    }
-                    HeaderClick::Toggle(section) => this.toggle_section(section),
-                }
+                this.toggle_section(section);
                 cx.notify();
             }),
         )
@@ -294,8 +282,6 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let git = active_ws.and_then(|w| w.git.as_ref());
-        let git_files = git.map(|g| g.files.clone()).unwrap_or_default();
         let worktrees = active_ws.map(|w| w.worktrees.clone()).unwrap_or_default();
         let prs = active_ws.map(|w| w.prs.clone()).unwrap_or_default();
 
@@ -305,7 +291,6 @@ impl ArvineView {
         let feed_rows = parse_feed_entries(&barn_entries);
         let barn_total = barn_entries.len();
         let open: HashSet<Section> = self.overview_expanded.clone();
-        let diff_open = open.contains(&Section::Diff);
         let wt_open = open.contains(&Section::Worktrees);
         let prs_open = open.contains(&Section::Prs);
         let barn_open = open.contains(&Section::Barn);
@@ -354,104 +339,13 @@ impl ArvineView {
                     .child(clickable_section_header(
                         t,
                         SectionHeaderSpec {
-                            id: "ov-open-diff",
-                            title: "Git Diff",
-                            icon: icons::DIFF,
-                            count: git_files.len(),
-                            highlight: false,
-                            shortcut: long_label(AppShortcut::ToggleDiff),
-                            click: HeaderClick::Diff(DiffTab::Changes),
-                        },
-                        cx,
-                    ))
-                    .when(git_files.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px(Space::xs())
-                                .py(px(3.))
-                                .text_color(t.text_muted())
-                                .child("Working tree clean"),
-                        )
-                    })
-                    .children(
-                        git_files
-                            .iter()
-                            .take(rows_shown(4, diff_open))
-                            .enumerate()
-                            .map(|(i, f)| {
-                                let click_path = f.path.clone();
-                                div()
-                                    .id(("ov-diff-file", i))
-                                    .px(Space::xs())
-                                    .py(px(4.))
-                                    .rounded(Radius::sm())
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(Space::xs())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.bg_card_active()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.selected_diff_file = Some(click_path.clone());
-                                            this.diff_tab = DiffTab::Changes;
-                                            this.overview_page = OverviewPage::Diff;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(icons::file_icon(t, &f.path))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .truncate()
-                                            .font_family("Consolas")
-                                            .text_color(t.text_primary())
-                                            .child(f.path.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(px(4.))
-                                            .font_family("Consolas")
-                                            .child(
-                                                div()
-                                                    .text_color(t.diff_add())
-                                                    .child(format!("+{}", f.insertions)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(t.diff_del())
-                                                    .child(format!("-{}", f.deletions)),
-                                            ),
-                                    )
-                            }),
-                    )
-                    .when(has_more(git_files.len(), 4), |el| {
-                        el.child(see_all_link(t, "ov-see-diff", Section::Diff, diff_open, cx))
-                    }),
-            )
-            .child(div().h(px(1.)).w_full().bg(t.border()))
-            .child(
-                div()
-                    .p(Space::md())
-                    .flex()
-                    .flex_col()
-                    .gap(Space::xs())
-                    .child(clickable_section_header(
-                        t,
-                        SectionHeaderSpec {
                             id: "ov-open-worktrees",
                             title: "Worktrees",
                             icon: icons::BRANCH,
                             count: worktrees.len(),
                             highlight: false,
                             shortcut: None,
-                            click: HeaderClick::Toggle(Section::Worktrees),
+                            section: Section::Worktrees,
                         },
                         cx,
                     ))
@@ -545,7 +439,7 @@ impl ArvineView {
                             count: prs.len(),
                             highlight: false,
                             shortcut: None,
-                            click: HeaderClick::Diff(DiffTab::PullRequests),
+                            section: Section::Prs,
                         },
                         cx,
                     ))
@@ -558,47 +452,8 @@ impl ArvineView {
                                 .child("No open pull requests"),
                         )
                     })
-                    .children(prs.iter().take(rows_shown(3, prs_open)).enumerate().map(
-                        |(i, pr)| {
-                            let url = pr.url.clone();
-                            div()
-                                .id(("ov-pr-item", i))
-                                .px(Space::xs())
-                                .py(px(3.))
-                                .rounded(Radius::sm())
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(Space::xs())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.bg_card_active()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |_, _, _, cx| {
-                                        if let Some(valid) = crate::opener::validate_http_url(&url)
-                                        {
-                                            cx.open_url(valid);
-                                        }
-                                    }),
-                                )
-                                .child(icons::icon(
-                                    icons::PULL_REQUEST,
-                                    12.,
-                                    pr_color(t, pr.checks_state),
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .truncate()
-                                        .text_color(t.text_primary())
-                                        .child(format!("#{} {}", pr.number, pr.title)),
-                                )
-                                .child(icons::icon(icons::EXTERNAL, 12., t.text_muted()))
-                        },
-                    ))
-                    .when(has_more(prs.len(), 3), |el| {
+                    .children(self.render_pr_rows(active_ws, prs_open, cx))
+                    .when(has_more(prs.len(), PR_PREVIEW), |el| {
                         el.child(see_all_link(t, "ov-see-prs", Section::Prs, prs_open, cx))
                     }),
             )
@@ -618,7 +473,7 @@ impl ArvineView {
                             count: barn_total,
                             highlight: false,
                             shortcut: long_label(AppShortcut::ToggleBarn),
-                            click: HeaderClick::Toggle(Section::Barn),
+                            section: Section::Barn,
                         },
                         cx,
                     ))
@@ -808,7 +663,7 @@ impl ArvineView {
             .occlude()
             .absolute()
             .top(px(PANEL_TOP_PX))
-            .right(px(12.0))
+            .right(px(PANEL_RIGHT_PX))
             .bottom(px(PANEL_BOTTOM_PX))
             .w(px(width))
             .rounded(Radius::lg())
@@ -820,6 +675,7 @@ impl ArvineView {
             .flex_col()
             .overflow_hidden()
             .text_xs()
+            .on_mouse_move(cx.listener(Self::peek_card_move))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
@@ -961,13 +817,8 @@ mod tests {
 
     #[test]
     fn sections_map_to_every_other_home_child_in_order() {
-        let sections = [
-            Section::Diff,
-            Section::Worktrees,
-            Section::Prs,
-            Section::Barn,
-        ];
-        assert_eq!(sections.map(Section::home_child), [0, 2, 4, 6]);
+        let sections = [Section::Worktrees, Section::Prs, Section::Barn];
+        assert_eq!(sections.map(Section::home_child), [0, 2, 4]);
     }
 
     #[test]
