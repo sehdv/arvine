@@ -1,5 +1,8 @@
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,30 +69,81 @@ pub fn sanitize_slug(raw: &str) -> String {
     }
 }
 
+pub fn repo_toplevel(cwd: &Path) -> Option<PathBuf> {
+    run_git(cwd, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(PathBuf::from)
+}
+
+/// Absolute `(git dir, common git dir)`; they differ only inside a linked worktree.
+fn git_dirs(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+    ];
+    let out = run_git(cwd, &args).ok()?;
+    let (dir, common) = out.split_once('\n')?;
+    Some((PathBuf::from(dir), PathBuf::from(common)))
+}
+
+/// The main checkout, or the git directory itself where there is none to find (bare, or a
+/// linked worktree of a separate git dir).
+pub fn primary_repo_root(cwd: &Path) -> Option<PathBuf> {
+    let (dir, common) = git_dirs(cwd)?;
+    if common.ends_with(".git") {
+        return common.parent().map(Path::to_path_buf);
+    }
+    // `worktree list` reports a separate git dir, not its checkout, as the main entry.
+    if dir == common {
+        if let Some(top) = repo_toplevel(cwd) {
+            return Some(top);
+        }
+    }
+    list_worktrees(cwd).ok()?.into_iter().next().map(|w| w.path)
+}
+
 pub fn allocate_worktree(repo_dir: &Path, slug: &str) -> Result<WorktreeAllocation, String> {
-    let Ok(top) = run_git(repo_dir, &["rev-parse", "--show-toplevel"]) else {
+    let Some(root) = primary_repo_root(repo_dir) else {
         return Ok(WorktreeAllocation {
             path: repo_dir.to_path_buf(),
             branch: None,
             isolated: false,
         });
     };
-    let root = PathBuf::from(top);
     let repo_name = root.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
     let parent = root.parent().unwrap_or(&root);
     let clean = sanitize_slug(slug);
     // legacy wire name: shared with out-of-repo plugin (existing worktrees keep this prefix)
-    let branch = format!("zmux/{clean}");
+    let branch = format!("arvine/{clean}");
     let wt_dir = parent
         .join(format!("{repo_name}-wt"))
-        .join(format!("zmux-{clean}"));
+        .join(format!("arvine-{clean}"));
+
+    if wt_dir.exists() {
+        return Err(format!(
+            "worktree directory already exists: {}",
+            wt_dir.display()
+        ));
+    }
+    let ref_name = format!("refs/heads/{branch}");
+    if run_git(&root, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok() {
+        return Err(format!(
+            "branch '{branch}' already exists; pick another name"
+        ));
+    }
 
     if let Some(p) = wt_dir.parent() {
         std::fs::create_dir_all(p)
             .map_err(|e| format!("create worktree dir {}: {e}", p.display()))?;
     }
     let wt_str = wt_dir.to_string_lossy().to_string();
-    run_git(&root, &["worktree", "add", "-b", &branch, &wt_str, "HEAD"])?;
+    // Run from the caller's directory so HEAD is the caller's, not the main checkout's.
+    run_git(
+        repo_dir,
+        &["worktree", "add", "-b", &branch, &wt_str, "HEAD"],
+    )?;
     Ok(WorktreeAllocation {
         path: wt_dir,
         branch: Some(branch),
@@ -97,44 +151,315 @@ pub fn allocate_worktree(repo_dir: &Path, slug: &str) -> Result<WorktreeAllocati
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub bare: bool,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    pub is_main: bool,
+}
+
+pub fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeInfo> {
+    let mut out = Vec::new();
+    let normalized = raw.replace("\r\n", "\n");
+    for block in normalized.split("\n\n") {
+        let block = block.trim();
+        if block.is_empty() {
+            continue;
+        }
+        let mut path: Option<PathBuf> = None;
+        let mut head: Option<String> = None;
+        let mut branch: Option<String> = None;
+        let mut bare = false;
+        let mut detached = false;
+        let mut locked = false;
+        let mut prunable = false;
+        for line in block.lines() {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(p.trim()));
+            } else if let Some(h) = line.strip_prefix("HEAD ") {
+                head = Some(h.trim().to_string());
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                let b = b.trim();
+                branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+            } else if line == "bare" {
+                bare = true;
+            } else if line == "detached" {
+                detached = true;
+            } else if line == "locked" || line.starts_with("locked ") {
+                locked = true;
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                prunable = true;
+            }
+        }
+        if let Some(path) = path {
+            let is_main = out.is_empty();
+            out.push(WorktreeInfo {
+                path,
+                head,
+                branch,
+                bare,
+                detached,
+                locked,
+                prunable,
+                is_main,
+            });
+        }
+    }
+    out
+}
+
+pub fn list_worktrees(cwd: &Path) -> Result<Vec<WorktreeInfo>, String> {
+    let out = run_git(cwd, &["worktree", "list", "--porcelain"])?;
+    Ok(parse_worktree_porcelain(&out))
+}
+
+pub fn remove_worktree(cwd: &Path, target: &Path, force: bool) -> Result<(), String> {
+    let root = primary_repo_root(cwd).ok_or_else(|| "not inside a git repository".to_string())?;
+    if git_dirs(target).is_some_and(|(dir, common)| dir == common) {
+        return Err("cannot remove main worktree".to_string());
+    }
+    ensure_not_in_use(target)?;
+    let target_str = target.to_string_lossy().to_string();
+    if force {
+        run_git(&root, &["worktree", "remove", "--force", &target_str])?;
+    } else {
+        run_git(&root, &["worktree", "remove", &target_str])?;
+    }
+    Ok(())
+}
+
+/// `git worktree remove` deletes the files before it fails on a directory Windows holds open, so
+/// first prove the directory can be renamed, which Windows refuses while anything is inside it.
+fn ensure_not_in_use(target: &Path) -> Result<(), String> {
+    // A worktree already gone from disk is git's to report.
+    let Some(name) = target.file_name().filter(|_| target.is_dir()) else {
+        return Ok(());
+    };
+    let mut probe_name = name.to_os_string();
+    probe_name.push(format!(".arvine-probe-{}", std::process::id()));
+    let probe = target.with_file_name(probe_name);
+    std::fs::rename(target, &probe)
+        .map_err(|e| format!("worktree is open in a pane or program: {e}"))?;
+    std::fs::rename(&probe, target).map_err(|e| {
+        format!(
+            "could not move the worktree back, it is now at {}: {e}",
+            probe.display()
+        )
+    })
+}
+
+pub fn prune_worktrees(cwd: &Path) -> Result<(), String> {
+    let root = primary_repo_root(cwd).ok_or_else(|| "not inside a git repository".to_string())?;
+    run_git(&root, &["worktree", "prune"])?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckState {
+    #[default]
+    None,
+    Pending,
+    Passing,
+    Failing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestInfo {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    pub head_ref: String,
+    pub is_draft: bool,
+    pub review_decision: Option<String>,
+    pub checks_state: CheckState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhPrRow {
+    number: u64,
+    title: String,
+    state: String,
+    url: String,
+    head_ref_name: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    review_decision: Option<String>,
+    #[serde(default)]
+    status_check_rollup: Option<Vec<GhCheckRow>>,
+}
+
+#[derive(Deserialize)]
+struct GhCheckRow {
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+pub fn parse_pull_requests_json(raw: &str) -> Result<Vec<PullRequestInfo>, String> {
+    let rows: Vec<GhPrRow> =
+        serde_json::from_str(raw).map_err(|e| format!("parse gh pr json: {e}"))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let checks = r.status_check_rollup.unwrap_or_default();
+            // Check runs carry `conclusion` (empty until done), commit statuses carry `state`.
+            let results: Vec<&str> = checks
+                .iter()
+                .map(|c| {
+                    let done = c.conclusion.as_deref().filter(|s| !s.is_empty());
+                    done.or(c.state.as_deref()).unwrap_or("")
+                })
+                .collect();
+            let passed = |s: &&str| matches!(*s, "SUCCESS" | "NEUTRAL" | "SKIPPED");
+            let waiting = |s: &&str| matches!(*s, "" | "PENDING" | "EXPECTED");
+            let checks_state = if results.is_empty() {
+                CheckState::None
+            } else if results.iter().any(|s| !passed(s) && !waiting(s)) {
+                CheckState::Failing
+            } else if results.iter().all(passed) {
+                CheckState::Passing
+            } else {
+                CheckState::Pending
+            };
+            PullRequestInfo {
+                number: r.number,
+                title: r.title,
+                state: r.state,
+                url: r.url,
+                head_ref: r.head_ref_name,
+                is_draft: r.is_draft,
+                review_decision: r.review_decision.filter(|s| !s.is_empty()),
+                checks_state,
+            }
+        })
+        .collect())
+}
+
+/// `Command::output` that kills and reaps the child once `limit` has passed.
+fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
+    // Pipes are drained on threads so a full pipe cannot stall the child.
+    fn drain(mut pipe: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = tx.send(pipe.read_to_end(&mut buf).map(|_| buf));
+        });
+        rx
+    }
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "timed out");
+    let deadline = Instant::now() + limit;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(timed_out());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // A grandchild can keep a pipe open after the child exits, so this wait is bounded too.
+    let collect = |rx: Option<Receiver<io::Result<Vec<u8>>>>| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        rx.ok_or_else(timed_out)?
+            .recv_timeout(left.max(Duration::from_secs(1)))
+            .map_err(|_| timed_out())?
+    };
+    Ok(Output {
+        status,
+        stdout: collect(stdout)?,
+        stderr: collect(stderr)?,
+    })
+}
+
+pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
+    let mut gh = Command::new("gh");
+    gh.current_dir(cwd).args([
+        "pr",
+        "list",
+        "--limit",
+        "20",
+        "--json",
+        "number,title,state,url,headRefName,isDraft,reviewDecision,statusCheckRollup",
+    ]);
+    let out = match output_with_timeout(&mut gh, Duration::from_secs(20)) {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("failed to run gh: {e}")),
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("gh pr list exited with {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_pull_requests_json(&stdout)
+}
+
 pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
     let branch = run_git(cwd, &["branch", "--show-current"])
         .ok()
         .filter(|b| !b.is_empty());
     let has_head = run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok();
-    let numstat = if has_head {
-        run_git(cwd, &["diff", "HEAD", "--numstat"]).unwrap_or_default()
-    } else {
-        run_git(cwd, &["diff", "--cached", "--numstat"]).unwrap_or_default()
+    // Pin every option the parsers depend on, so user config cannot change the output shape.
+    let diff = |format: &[&str]| {
+        let mut args = vec!["-c", "core.quotepath=false", "-c", "diff.renames=true"];
+        args.extend(["-c", "diff.suppressBlankEmpty=false", "diff"]);
+        args.push(if has_head { "HEAD" } else { "--cached" });
+        args.extend(["--no-color", "--no-ext-diff", "--no-relative"]);
+        args.extend(["--no-textconv", "--submodule=short"]);
+        args.extend(format);
+        run_git(cwd, &args).unwrap_or_default()
     };
+    let numstat = diff(&["--numstat", "-z"]);
     let mut files = Vec::new();
     let mut insertions = 0usize;
     let mut deletions = 0usize;
-    for line in numstat.lines() {
-        let mut parts = line.split('\t');
-        let ins = parts
-            .next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        let del = parts
-            .next()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        if let Some(path) = parts.next() {
-            insertions += ins;
-            deletions += del;
-            files.push(FileDiffStat {
-                path: path.to_string(),
-                insertions: ins,
-                deletions: del,
-            });
+    let mut records = numstat.split('\0');
+    while let Some(record) = records.next() {
+        let mut parts = record.splitn(3, '\t');
+        let mut count = || parts.next().and_then(|s| s.parse::<usize>().ok());
+        let ins = count().unwrap_or(0);
+        let del = count().unwrap_or(0);
+        let Some(mut path) = parts.next() else {
+            continue;
+        };
+        // A rename has an empty path here, followed by the old and new names.
+        if path.is_empty() {
+            let Some(new) = records.nth(1) else {
+                break;
+            };
+            path = new;
         }
+        insertions += ins;
+        deletions += del;
+        files.push(FileDiffStat {
+            path: path.to_string(),
+            insertions: ins,
+            deletions: del,
+        });
     }
-    let unified_diff = if has_head {
-        run_git(cwd, &["diff", "HEAD"]).unwrap_or_default()
-    } else {
-        run_git(cwd, &["diff", "--cached"]).unwrap_or_default()
-    };
+    let unified_diff = diff(&["--src-prefix=a/", "--dst-prefix=b/"]);
     Ok(GitSummary {
         branch,
         insertions,
@@ -142,4 +467,194 @@ pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
         files,
         unified_diff,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str) -> Command {
+        let (sh, flag) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        let mut cmd = Command::new(sh);
+        cmd.args([flag, script]);
+        cmd
+    }
+
+    #[test]
+    fn output_with_timeout_returns_large_output_and_status() {
+        // Far more than a pipe buffer holds.
+        let script = if cfg!(windows) {
+            "for /L %i in (1,1,20000) do @echo 0123456789"
+        } else {
+            "i=0; while [ $i -lt 20000 ]; do echo 0123456789; i=$((i+1)); done"
+        };
+        let out = output_with_timeout(&mut shell(script), Duration::from_secs(60)).expect("run");
+        assert!(out.status.success());
+        assert!(out.stdout.len() >= 200_000);
+    }
+
+    #[test]
+    fn output_with_timeout_gives_up_while_a_grandchild_holds_the_pipes() {
+        let script = if cfg!(windows) {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30; :"
+        };
+        let start = Instant::now();
+        let err = output_with_timeout(&mut shell(script), Duration::from_millis(200));
+        assert_eq!(err.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn output_with_timeout_bounds_pipes_left_open_after_the_child_exits() {
+        let script = if cfg!(windows) {
+            "start /b ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30 &"
+        };
+        let start = Instant::now();
+        let err = output_with_timeout(&mut shell(script), Duration::from_millis(200));
+        assert_eq!(err.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn parse_worktree_porcelain_handles_main_linked_detached_and_prunable() {
+        let raw = "\
+worktree C:/repo/app\r\n\
+HEAD 1111111111111111111111111111111111111111\r\n\
+branch refs/heads/main\r\n\
+\r\n\
+worktree C:/repo/app-wt/arvine-feat\r\n\
+HEAD 2222222222222222222222222222222222222222\r\n\
+branch refs/heads/arvine/feat\r\n\
+locked\r\n\
+\r\n\
+worktree C:/repo/app-wt/detached\r\n\
+HEAD 3333333333333333333333333333333333333333\r\n\
+detached\r\n\
+prunable gitdir file points to non-existent location\r\n\
+";
+        let list = parse_worktree_porcelain(raw);
+        assert_eq!(list.len(), 3);
+        assert!(list[0].is_main);
+        assert_eq!(list[0].branch.as_deref(), Some("main"));
+        assert!(!list[1].is_main);
+        assert_eq!(list[1].branch.as_deref(), Some("arvine/feat"));
+        assert!(list[1].locked);
+        assert!(!list[2].is_main);
+        assert!(list[2].detached);
+        assert!(list[2].prunable);
+        assert_eq!(list[2].branch, None);
+    }
+
+    #[test]
+    fn parse_pull_requests_json_extracts_fields_and_rollup_state() {
+        let json = r#"[
+            {
+                "number": 42,
+                "title": "Add worktree manager",
+                "state": "OPEN",
+                "url": "https://github.com/sehdv/arvine/pull/42",
+                "headRefName": "feat/worktrees",
+                "isDraft": false,
+                "reviewDecision": "APPROVED",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]
+            },
+            {
+                "number": 43,
+                "title": "WIP glass",
+                "state": "OPEN",
+                "url": "https://github.com/sehdv/arvine/pull/43",
+                "headRefName": "wip/glass",
+                "isDraft": true,
+                "reviewDecision": "",
+                "statusCheckRollup": [{"status": "IN_PROGRESS", "conclusion": ""}]
+            },
+            {
+                "number": 44,
+                "title": "Broken CI",
+                "state": "OPEN",
+                "url": "https://github.com/sehdv/arvine/pull/44",
+                "headRefName": "fix/ci",
+                "isDraft": false,
+                "reviewDecision": null,
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]
+            }
+        ]"#;
+        let prs = parse_pull_requests_json(json).expect("parse prs");
+        assert_eq!(prs.len(), 3);
+        assert_eq!(prs[0].number, 42);
+        assert_eq!(prs[0].checks_state, CheckState::Passing);
+        assert_eq!(prs[0].review_decision.as_deref(), Some("APPROVED"));
+        assert!(prs[1].is_draft);
+        assert_eq!(prs[1].review_decision, None);
+        assert_eq!(prs[1].checks_state, CheckState::Pending);
+        assert_eq!(prs[2].checks_state, CheckState::Failing);
+    }
+
+    #[test]
+    fn separate_git_dir_checkout_is_its_own_root_and_cannot_be_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("split");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        let meta = dir.path().join("meta").to_string_lossy().to_string();
+        run_git(&repo, &["init", "--separate-git-dir", &meta]).expect("git init");
+
+        let root = primary_repo_root(&repo).expect("root");
+        assert_eq!(
+            std::fs::canonicalize(root).expect("canon root"),
+            std::fs::canonicalize(&repo).expect("canon repo")
+        );
+        assert_eq!(
+            remove_worktree(&repo, &repo, false),
+            Err("cannot remove main worktree".to_string())
+        );
+    }
+
+    #[test]
+    fn worktree_lifecycle_in_temp_repo_resolves_primary_root_lists_and_removes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("demo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        run_git(&repo, &["init"]).expect("git init");
+        run_git(&repo, &["config", "user.email", "t@example.com"]).expect("email");
+        run_git(&repo, &["config", "user.name", "Tester"]).expect("name");
+        std::fs::write(repo.join("README.md"), "hi\n").expect("write");
+        run_git(&repo, &["add", "README.md"]).expect("add");
+        run_git(&repo, &["commit", "-m", "init"]).expect("commit");
+
+        let alloc = allocate_worktree(&repo, "alpha").expect("alloc");
+        assert!(alloc.isolated);
+        assert_eq!(alloc.branch.as_deref(), Some("arvine/alpha"));
+        assert!(alloc.path.exists());
+
+        // From inside the linked worktree, primary_repo_root must resolve to `repo`, not `alloc.path`.
+        let resolved = primary_repo_root(&alloc.path).expect("primary root");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).expect("canon resolved"),
+            std::fs::canonicalize(&repo).expect("canon repo")
+        );
+
+        let list = list_worktrees(&repo).expect("list");
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_main);
+        assert!(!list[1].is_main);
+
+        // Duplicate slug fails cleanly.
+        assert!(allocate_worktree(&repo, "alpha").is_err());
+
+        // Cannot remove main worktree.
+        assert!(remove_worktree(&repo, &repo, false).is_err());
+
+        // Remove linked worktree.
+        remove_worktree(&repo, &alloc.path, false).expect("remove linked");
+        let list_after = list_worktrees(&repo).expect("list after");
+        assert_eq!(list_after.len(), 1);
+    }
 }

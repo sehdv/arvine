@@ -2,17 +2,22 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use arvine_mux::git::{allocate_worktree, inspect_git};
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::osc::{OscEvent, OscParser};
+use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 use tempfile::tempdir;
-use zmux_mux::git::{allocate_worktree, inspect_git};
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::osc::{OscEvent, OscParser};
-use zmux_mux::workspace::{SplitAxis, WorkspaceManager};
 
 fn run_git(cwd: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
         .arg(cwd)
-        .args(["-c", "user.name=zmux", "-c", "user.email=zmux@example.com"])
+        .args([
+            "-c",
+            "user.name=arvine",
+            "-c",
+            "user.email=arvine@example.com",
+        ])
         .args(args)
         .output()
         .expect("spawn git");
@@ -143,7 +148,7 @@ fn git_inspector_includes_staged_and_mixed_changes_against_head() {
     run_git(&alloc.path, &["add", "hello.txt"]);
 
     let staged_only = inspect_git(&alloc.path).unwrap();
-    assert_eq!(staged_only.branch.as_deref(), Some("zmux/staged-diff"));
+    assert_eq!(staged_only.branch.as_deref(), Some("arvine/staged-diff"));
     assert_eq!(
         staged_only.insertions, 1,
         "staged modification insertions missed"

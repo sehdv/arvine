@@ -1,10 +1,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcServer};
+use arvine_mux::workspace::{clean_workspace_name, WorkspaceManager, MAX_WORKSPACE_NAME_CHARS};
 use tempfile::tempdir;
 use tokio::time::timeout;
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcServer};
-use zmux_mux::workspace::{clean_workspace_name, WorkspaceManager, MAX_WORKSPACE_NAME_CHARS};
 
 #[test]
 fn rename_changes_the_name_and_bumps_the_revision() {

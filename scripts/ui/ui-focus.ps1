@@ -13,8 +13,14 @@ param(
   [int]$YMax = 52,
   [int]$Y = -1,
   [string]$FocusColor = '5c5c5c',
-  [string]$IdleColor = '2a2a2a'
+  [string]$IdleColor = '2a2a2a',
+  # the frosted theme lets the desktop bleed through, so screen pixels drift from theme.rs
+  [int]$Tolerance = 12
 )
+function Test-Near($c, [string]$hex) {
+  $n = [Convert]::ToInt32($hex, 16)
+  [Math]::Abs($c.R - ($n -shr 16)) -le $Tolerance -and [Math]::Abs($c.G - (($n -shr 8) -band 255)) -le $Tolerance -and [Math]::Abs($c.B - ($n -band 255)) -le $Tolerance
+}
 if (-not (Test-Path -LiteralPath $Image)) { Write-Error "image not found: $Image"; exit 2 }
 Add-Type -AssemblyName System.Drawing
 $b = [System.Drawing.Bitmap]::FromFile((Resolve-Path -LiteralPath $Image).Path)
@@ -30,8 +36,8 @@ foreach ($x in (($Xs -join ',') -split ',')) {
     $c = $b.GetPixel([int]$x, $y)
     $hex = '{0:x2}{1:x2}{2:x2}' -f $c.R, $c.G, $c.B
     if ($null -eq $first) { $first = $hex }
-    if ($hex -eq $f) { $hasF = $true; break }
-    if ($hex -eq $i) { $hasI = $true }
+    if (Test-Near $c $f) { $hasF = $true; break }
+    if (Test-Near $c $i) { $hasI = $true }
   }
   if ($hasF) { $s = 'focused' } elseif ($hasI) { $s = 'idle' } else { $s = "unknown($first)" }
   $o += "$x=$s"

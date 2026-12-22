@@ -5,8 +5,8 @@
 
 use std::time::{Duration, Instant};
 
+use arvine_pty::{PtyConfig, PtySession};
 use tempfile::tempdir;
-use zmux_pty::{PtyConfig, PtySession};
 
 fn run_shim(arg: &str, marker: &std::path::Path, dir: &std::path::Path, bare: bool) {
     let shim = dir.join("zshim.cmd");
@@ -17,7 +17,7 @@ fn run_shim(arg: &str, marker: &std::path::Path, dir: &std::path::Path, bare: bo
             dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        zmux_pty::resolve_in("zshim", &path, ".COM;.EXE;.BAT;.CMD", &|p| p.exists())
+        arvine_pty::resolve_in("zshim", &path, ".COM;.EXE;.BAT;.CMD", &|p| p.exists())
     } else {
         shim.display().to_string()
     };

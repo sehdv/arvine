@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use arvine_pty::{PtyConfig, PtySession};
 use tempfile::tempdir;
-use zmux_pty::{PtyConfig, PtySession};
 
 fn assert_not_executed(program: String, env: BTreeMap<String, String>, dir: &std::path::Path) {
     let marker = dir.join("pwned.txt");

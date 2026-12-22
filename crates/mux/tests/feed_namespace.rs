@@ -2,8 +2,8 @@
 //! never colliding across panes, evicted oldest first when the Barn is full.
 use std::path::PathBuf;
 
-use zmux_mux::barn::MAX_BARN_ENTRIES;
-use zmux_mux::workspace::{SplitAxis, WorkspaceManager};
+use arvine_mux::barn::MAX_BARN_ENTRIES;
+use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 
 fn setup() -> (WorkspaceManager, u64, u64) {
     let mut mgr = WorkspaceManager::new();

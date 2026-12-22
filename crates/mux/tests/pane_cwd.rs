@@ -1,5 +1,5 @@
+use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 use std::path::PathBuf;
-use zmux_mux::workspace::{SplitAxis, WorkspaceManager};
 
 fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let t = tempfile::tempdir().expect("tmp");

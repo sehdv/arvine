@@ -1,4 +1,4 @@
-use zmux_mux::workspace::{SplitAxis, SplitNode, WorkspaceManager};
+use arvine_mux::workspace::{SplitAxis, SplitNode, WorkspaceManager};
 
 fn nested() -> (WorkspaceManager, u64, u64, u64) {
     let mut m = WorkspaceManager::new();

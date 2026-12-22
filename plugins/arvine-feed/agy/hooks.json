@@ -1,0 +1,10 @@
+{
+  "arvine-feed": {
+    "PreToolUse": [
+      { "matcher": "*", "hooks": [{ "command": "arvine hook --json" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [{ "command": "arvine hook --json" }] }
+    ]
+  }
+}

@@ -37,7 +37,7 @@ test('quality linter allows unwrap inside #[cfg(test)] and clean prod code passe
   ].join('\n');
   assert.deepEqual(scanSourceText('crates/core/src/math.rs', cleanRust), []);
 
-  const dir = mkdtempSync(join(tmpdir(), 'zmux-lint-'));
+  const dir = mkdtempSync(join(tmpdir(), 'arvine-lint-'));
   mkdirSync(join(dir, 'crates', 'core', 'src'), { recursive: true });
   writeFileSync(join(dir, 'crates', 'core', 'src', 'lib.rs'), cleanRust);
   assert.deepEqual(scanDirectory(dir), []);
@@ -75,7 +75,7 @@ test('quality linter catches leaked Anthropic OAuth access and refresh tokens ac
   );
 
   // End-to-end scanDirectory must catch leaked OAuth tokens on disk.
-  const dir = mkdtempSync(join(tmpdir(), 'zmux-oauth-leak-'));
+  const dir = mkdtempSync(join(tmpdir(), 'arvine-oauth-leak-'));
   mkdirSync(join(dir, 'crates', 'creds', 'src'), { recursive: true });
   writeFileSync(
     join(dir, 'crates', 'creds', 'src', 'leak.rs'),

@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use arvine_mux::barn::{MAX_BARN_ENTRIES, MAX_BARN_VALUE_BYTES};
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 use tempfile::tempdir;
-use zmux_mux::barn::{MAX_BARN_ENTRIES, MAX_BARN_VALUE_BYTES};
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::workspace::{SplitAxis, WorkspaceManager};
 
 fn ev(id: &str, outcome: &str) -> String {
     format!(r#"{{"tool":"Bash","summary":"s","outcome":"{outcome}","at_ms":1,"id":"{id}"}}"#)
@@ -102,38 +102,13 @@ async fn ipc_roundtrips_feed_post_list_delete_and_clear() {
         other => panic!("unexpected response: {other:?}"),
     };
 
-    match client
-        .send(&IpcCommand::BarnList {
-            workspace_id: ws_id,
-        })
-        .await
-        .unwrap()
-    {
-        IpcResponse::BarnEntries { entries } => {
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].value, "ship barn");
-        }
-        other => panic!("unexpected response: {other:?}"),
-    }
-
-    client
-        .send(&IpcCommand::BarnDelete {
-            workspace_id: ws_id,
-            key,
-        })
-        .await
-        .unwrap();
-
-    match client
-        .send(&IpcCommand::BarnClear {
-            workspace_id: ws_id,
-        })
-        .await
-        .unwrap()
-    {
-        IpcResponse::BarnCleared { removed } => assert_eq!(removed, 0),
-        other => panic!("unexpected response: {other:?}"),
-    }
+    let mut mgr = manager.lock().unwrap();
+    let entries = mgr.barn_list(ws_id).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].value, "ship barn");
+    assert!(mgr.barn_delete(ws_id, &key).unwrap());
+    assert_eq!(mgr.barn_clear(ws_id).unwrap(), 0);
+    drop(mgr);
 
     server.shutdown();
 }

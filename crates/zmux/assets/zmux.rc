@@ -1,2 +1,0 @@
-// Zmux Windows resources: resource id 1 is the window + taskbar icon GPUI loads at startup.
-1 ICON "zmux.ico"

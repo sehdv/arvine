@@ -25,6 +25,9 @@ public class UiIn{
 [DllImport("user32.dll")]public static extern void mouse_event(uint f,int x,int y,int d,UIntPtr e);
 [DllImport("user32.dll")]public static extern void keybd_event(byte v,byte s,uint f,UIntPtr e);
 [DllImport("user32.dll")]public static extern bool GetWindowRect(IntPtr h,out RC r);
+[DllImport("dwmapi.dll")]public static extern int DwmGetWindowAttribute(IntPtr h,int a,out RC r,int s);
+[DllImport("user32.dll")]public static extern IntPtr WindowFromPoint(PT p);
+[DllImport("user32.dll")]public static extern bool SetProcessDPIAware();
 [DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);
 [DllImport("user32.dll")]public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")]public static extern int GetWindowThreadProcessId(IntPtr h,out int p);
@@ -33,6 +36,7 @@ public class UiIn{
 [StructLayout(LayoutKind.Sequential)]public struct PT{public int X,Y;}}
 "@
 }
+[UiIn]::SetProcessDPIAware() | Out-Null
 $p = Get-Process -Id $TargetPid
 $z = [UIntPtr]::Zero
 
@@ -51,12 +55,22 @@ function Assert-Foreground([int]$tries) {
   if (-not (Test-Foreground $tries)) { "ABORT: foreground pid $($script:fp) is not $TargetPid"; exit 3 }
 }
 
+function Assert-CursorOnTarget {
+  $c = New-Object UiIn+PT; [UiIn]::GetCursorPos([ref]$c) | Out-Null
+  $cp = 0
+  [UiIn]::GetWindowThreadProcessId([UiIn]::WindowFromPoint($c), [ref]$cp) | Out-Null
+  if ($cp -ne $TargetPid) { "ABORT: window under cursor belongs to pid $cp, not $TargetPid"; exit 3 }
+}
+
 $vk = @{ enter = 0x0D; tab = 0x09; esc = 0x1B; space = 0x20; left = 0x25; up = 0x26; right = 0x27; down = 0x28 }
 $mod = @{ ctrl = 0x11; shift = 0x10; alt = 0x12 }
 
 Assert-Foreground 3
 $r = New-Object UiIn+RC
 [UiIn]::GetWindowRect($p.MainWindowHandle, [ref]$r) | Out-Null
+# same origin as ui-shot, so shot pixels and move coordinates agree
+$f = New-Object UiIn+RC
+if ([UiIn]::DwmGetWindowAttribute($p.MainWindowHandle, 9, [ref]$f, 16) -eq 0) { $f.L++; $f.T++; $f.Rt--; $f.B--; $r = $f }
 
 foreach ($a in ($Actions -split ';')) {
   $a = $a.Trim()
@@ -73,10 +87,10 @@ foreach ($a in ($Actions -split ';')) {
       }
       [UiIn]::mouse_event(1, -1, 0, 0, $z); Start-Sleep -Milliseconds 150
     }
-    'down'   { Assert-Foreground 3; [UiIn]::mouse_event(2, 0, 0, 0, $z); Start-Sleep -Milliseconds 120 }
+    'down'   { Assert-Foreground 3; Assert-CursorOnTarget; [UiIn]::mouse_event(2, 0, 0, 0, $z); Start-Sleep -Milliseconds 120 }
     'up'     { Assert-Foreground 3; [UiIn]::mouse_event(4, 0, 0, 0, $z); Start-Sleep -Milliseconds 150 }
-    'wheel'  { Assert-Foreground 3; [UiIn]::mouse_event(0x800, 0, 0, [int]$t[1], $z); Start-Sleep -Milliseconds 250 }
-    'hwheel' { Assert-Foreground 3; [UiIn]::mouse_event(0x1000, 0, 0, [int]$t[1], $z); Start-Sleep -Milliseconds 250 }
+    'wheel'  { Assert-Foreground 3; Assert-CursorOnTarget; [UiIn]::mouse_event(0x800, 0, 0, [int]$t[1], $z); Start-Sleep -Milliseconds 250 }
+    'hwheel' { Assert-Foreground 3; Assert-CursorOnTarget; [UiIn]::mouse_event(0x1000, 0, 0, [int]$t[1], $z); Start-Sleep -Milliseconds 250 }
     'wait'   { Start-Sleep -Milliseconds ([int]$t[1]) }
     'key' {
       Assert-Foreground 3
@@ -98,6 +112,10 @@ foreach ($a in ($Actions -split ';')) {
     'type' {
       Assert-Foreground 3
       $text = $a.Substring(4).TrimStart(' ')
+      # SendKeys types letters with Caps Lock applied, so pre-invert them
+      if ([System.Windows.Forms.Control]::IsKeyLocked('CapsLock')) {
+        $text = -join ($text.ToCharArray() | ForEach-Object { if ([char]::IsUpper($_)) { [char]::ToLower($_) } else { [char]::ToUpper($_) } })
+      }
       $esc = [regex]::Replace($text, '[+^%~(){}\[\]]', '{$0}')
       [System.Windows.Forms.SendKeys]::SendWait($esc)
     }

@@ -2,13 +2,13 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use tempfile::tempdir;
-use zmux_mux::git::{allocate_worktree, inspect_git};
-use zmux_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::osc::{OscEvent, OscParser};
-use zmux_mux::workspace::{
+use arvine_mux::git::{allocate_worktree, inspect_git};
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::osc::{OscEvent, OscParser};
+use arvine_mux::workspace::{
     detect_agent_from_hint, pane_env, AgentKind, SplitAxis, WorkspaceManager,
 };
+use tempfile::tempdir;
 
 #[test]
 fn workspace_split_focus_close_and_notification_rings_maintain_invariants() {
@@ -54,16 +54,19 @@ fn workspace_split_focus_close_and_notification_rings_maintain_invariants() {
 }
 
 #[test]
-fn pane_env_has_only_zmux_vars_and_no_agent_account_or_endpoint_vars() {
+fn pane_env_has_only_arvine_vars_and_no_agent_account_or_endpoint_vars() {
     let dir = tempdir().unwrap();
     let env = pane_env(dir.path(), Some("ws-1"), Some("pane-1"));
-    assert_eq!(env.get("ZMUX_WORKSPACE").map(String::as_str), Some("ws-1"));
-    assert_eq!(env.get("ZMUX_PANE").map(String::as_str), Some("pane-1"));
-    assert!(env.contains_key("ZMUX_HOME"));
+    assert_eq!(
+        env.get("ARVINE_WORKSPACE").map(String::as_str),
+        Some("ws-1")
+    );
+    assert_eq!(env.get("ARVINE_PANE").map(String::as_str), Some("pane-1"));
+    assert!(env.contains_key("ARVINE_HOME"));
     assert_eq!(pane_env(dir.path(), None, None).len(), 1);
     for key in env.keys() {
         let k = key.to_ascii_uppercase();
-        assert!(k.starts_with("ZMUX_"), "unexpected pane env var {key}");
+        assert!(k.starts_with("ARVINE_"), "unexpected pane env var {key}");
         assert!(
             !k.starts_with("ANTHROPIC_")
                 && !k.starts_with("OPENAI_")
@@ -146,7 +149,12 @@ fn git_inspector_reports_branch_diff_stats_and_allocates_isolated_worktree() {
         let out = Command::new("git")
             .arg("-C")
             .arg(cwd)
-            .args(["-c", "user.name=zmux", "-c", "user.email=zmux@example.com"])
+            .args([
+                "-c",
+                "user.name=arvine",
+                "-c",
+                "user.email=arvine@example.com",
+            ])
             .args(args)
             .output()
             .unwrap();
@@ -166,11 +174,11 @@ fn git_inspector_reports_branch_diff_stats_and_allocates_isolated_worktree() {
     // Allocate an isolated worktree and modify a file there.
     let alloc = allocate_worktree(&repo, "feat-sidebar").unwrap();
     assert!(alloc.isolated);
-    assert_eq!(alloc.branch.as_deref(), Some("zmux/feat-sidebar"));
+    assert_eq!(alloc.branch.as_deref(), Some("arvine/feat-sidebar"));
     std::fs::write(alloc.path.join("hello.txt"), "line1\nchanged\nadded\n").unwrap();
 
     let summary = inspect_git(&alloc.path).unwrap();
-    assert_eq!(summary.branch.as_deref(), Some("zmux/feat-sidebar"));
+    assert_eq!(summary.branch.as_deref(), Some("arvine/feat-sidebar"));
     assert_eq!(summary.insertions, 2);
     assert_eq!(summary.deletions, 1);
     assert_eq!(summary.files.len(), 1);

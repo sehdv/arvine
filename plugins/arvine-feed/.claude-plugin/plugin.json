@@ -1,0 +1,5 @@
+{
+  "name": "arvine-feed",
+  "version": "0.1.0",
+  "description": "Opt-in tool-use feed: posts each tool call to the Arvine workspace barn so every pane can see it."
+}

@@ -1,6 +1,6 @@
 //! Feed posts must never overwrite an entry that belongs to a different call.
+use arvine_mux::workspace::WorkspaceManager;
 use std::path::PathBuf;
-use zmux_mux::workspace::WorkspaceManager;
 
 fn ev(id: &str, outcome: &str) -> String {
     format!(r#"{{"tool":"Bash","summary":"s","outcome":"{outcome}","at_ms":1,"id":"{id}"}}"#)

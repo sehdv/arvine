@@ -1,0 +1,645 @@
+use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
+use gpui::{div, prelude::*, px, rgba, Context, MouseButton, Window, WindowControlArea};
+
+use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage};
+use crate::gui::panels::render_arvine_mark;
+use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
+use crate::gui::ArvineView;
+use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
+use crate::shortcuts::{label as chord_label, long_label};
+use crate::terminal_input::AppShortcut;
+use crate::theme::{warm_orange, GlassStyle, Radius, Space};
+use crate::window_controls::{controls_for, Os, CONTROL_H, CONTROL_W};
+
+#[derive(Clone, Copy)]
+enum MenuItem {
+    NewWorkspace,
+    NewWorktree,
+    SplitRight,
+    SplitDown,
+    Sync,
+    Zoom,
+    Frosted,
+    Overview,
+    ViewSettings,
+    Zen,
+    Barn,
+    Diff,
+    Quit,
+}
+
+type Row = (MenuItem, &'static str, &'static str, Option<AppShortcut>);
+
+const SECTIONS: [(&str, &[Row]); 4] = [
+    (
+        "WORKSPACE",
+        &[
+            (
+                MenuItem::NewWorkspace,
+                "+",
+                "New Workspace",
+                Some(AppShortcut::NewWorkspace),
+            ),
+            (MenuItem::NewWorktree, "⎇", "New Git Worktree", None),
+        ],
+    ),
+    (
+        "PANES",
+        &[
+            (
+                MenuItem::SplitRight,
+                "◧",
+                "Split Right",
+                Some(AppShortcut::SplitRight),
+            ),
+            (
+                MenuItem::SplitDown,
+                "⬓",
+                "Split Down",
+                Some(AppShortcut::SplitDown),
+            ),
+            (
+                MenuItem::Sync,
+                "⇄",
+                "Broadcast Sync Input",
+                Some(AppShortcut::ToggleSync),
+            ),
+            (
+                MenuItem::Zoom,
+                "⤢",
+                "Zoom Active Pane",
+                Some(AppShortcut::ToggleZoom),
+            ),
+        ],
+    ),
+    (
+        "VIEW",
+        &[
+            (MenuItem::Overview, "◫", "Overview", None),
+            (
+                MenuItem::Frosted,
+                "◈",
+                "Frosted Glass",
+                Some(AppShortcut::ToggleFrost),
+            ),
+            (MenuItem::ViewSettings, "⚙", "View Settings", None),
+            (
+                MenuItem::Zen,
+                "▣",
+                "Zen Focus Mode",
+                Some(AppShortcut::ToggleZen),
+            ),
+            (
+                MenuItem::Barn,
+                "▦",
+                "Workspace Barn",
+                Some(AppShortcut::ToggleBarn),
+            ),
+            (
+                MenuItem::Diff,
+                "±",
+                "Git Diff Inspector",
+                Some(AppShortcut::ToggleDiff),
+            ),
+        ],
+    ),
+    ("APP", &[(MenuItem::Quit, "✕", "Quit arvine", None)]),
+];
+
+impl ArvineView {
+    fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
+        match item {
+            MenuItem::NewWorkspace => self.spawn_new_workspace(window, cx),
+            MenuItem::NewWorktree => self.spawn_worktree_workspace(window, cx),
+            MenuItem::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
+            MenuItem::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
+            MenuItem::Sync => self.sync_input = !self.sync_input,
+            MenuItem::Zoom => self.toggle_zoom(cx),
+            MenuItem::Frosted => self.toggle_frosted(window, cx),
+            MenuItem::Overview => {
+                self.overview_mode = toggle_overview_mode(self.overview_mode, self.zen_mode);
+                self.overview_hover = false;
+            }
+            MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
+            MenuItem::Zen => self.toggle_zen_mode(),
+            MenuItem::Barn => self.open_overview_page(OverviewPage::Barn, cx),
+            MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),
+            MenuItem::Quit => cx.quit(),
+        }
+        self.show_menu = menu_after(self.show_menu, MenuEvent::ItemActivated);
+        cx.notify();
+    }
+
+    fn menu_item_live(&self, item: MenuItem) -> bool {
+        let ov_enabled = self.overview_mode == OverviewMode::Hidden;
+        match item {
+            MenuItem::Sync => self.sync_input,
+            MenuItem::Zoom => self.zoomed_pane.is_some(),
+            MenuItem::Frosted => self.theme.frosted,
+            MenuItem::Overview => ov_enabled,
+            MenuItem::ViewSettings => self.show_view_settings,
+            MenuItem::Zen => self.zen_mode,
+            MenuItem::Barn => {
+                ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Barn
+            }
+            MenuItem::Diff => {
+                ov_enabled && self.overview_hover && self.overview_page == OverviewPage::Diff
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn render_menubar(
+        &self,
+        active_ws: Option<&Workspace>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = self.theme;
+        let os = Os::current();
+        let maximized = window.is_maximized();
+        let icon = |glyph: &'static str,
+                    active: bool,
+                    id: &'static str,
+                    label: &'static str,
+                    shortcut: Option<String>| {
+            div()
+                .id(id)
+                .w(px(26.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(Radius::sm())
+                .text_sm()
+                .text_color(if active {
+                    t.text_primary()
+                } else {
+                    t.text_secondary()
+                })
+                .bg(if active {
+                    t.bg_card_active()
+                } else {
+                    t.bg_menubar()
+                })
+                .cursor_pointer()
+                .tooltip(tip_shortcut(t, label, shortcut))
+                .child(glyph)
+        };
+        let (crumb, agent) = match active_ws {
+            Some(w) => {
+                let branch = w
+                    .git
+                    .as_ref()
+                    .and_then(|g| g.branch.as_deref())
+                    .or(w.worktree_branch.as_deref())
+                    .unwrap_or("local");
+                let agent = match w.panes.get(&w.active_pane).and_then(|p| p.agent) {
+                    Some(AgentKind::Claude) => Some("claude"),
+                    Some(AgentKind::Codex) => Some("codex"),
+                    Some(AgentKind::Agy) => Some("agy"),
+                    None => None,
+                };
+                (crumb_parts(&w.name, branch), agent)
+            }
+            None => (("no workspace".to_string(), String::new()), None),
+        };
+        let badge = |label: &'static str| {
+            div()
+                .px(px(5.))
+                .rounded(Radius::sm())
+                .border_1()
+                .border_color(warm_orange(0xff))
+                .text_color(warm_orange(0xff))
+                .text_size(px(9.))
+                .child(label)
+        };
+
+        div()
+            .h(px(36.))
+            .w_full()
+            .flex_shrink_0()
+            .bg(t.bg_menubar())
+            .border_b_1()
+            .border_color(t.border())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(Space::xs())
+                    .pl(Space::md())
+                    .child(
+                        div()
+                            .px(Space::sm())
+                            .id("tb-menu")
+                            .h(px(26.))
+                            .rounded(Radius::sm())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(Space::xs())
+                            .tooltip(tip_for(t, "Menu".to_string()))
+                            .bg(if self.show_menu {
+                                t.bg_card_active()
+                            } else {
+                                t.bg_menubar()
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_menu =
+                                        menu_after(this.show_menu, MenuEvent::TriggerClick);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(18.))
+                                    .h(px(16.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(render_arvine_mark(t.text_primary())),
+                            ),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).mx(Space::xs()).bg(t.border()))
+                    .child(
+                        icon("▤", self.show_sidebar, "tb-sidebar", "Toggle Sidebar", None)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_sidebar = !this.show_sidebar;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        icon("←", false, "tb-prev", "Previous Workspace", None).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.cycle_workspace(-1);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon("→", false, "tb-next", "Next Workspace", None).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.cycle_workspace(1);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon(
+                            "⌕",
+                            self.show_palette,
+                            "tb-palette",
+                            "Command Palette",
+                            long_label(AppShortcut::TogglePalette),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.toggle_palette(cx)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(Space::sm())
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(!os.native_hit_test(), |el| {
+                        el.on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.start_window_move()
+                        })
+                    })
+                    .text_xs()
+                    .text_color(t.text_secondary())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .child(div().font_weight(gpui::FontWeight::BOLD).child(crumb.0))
+                            .child(div().text_color(t.text_secondary()).child(crumb.1)),
+                    )
+                    .when_some(agent, |el, a| {
+                        el.child(div().text_color(t.text_muted()).child(format!("· @{a}")))
+                    })
+                    .when(self.sync_input, |el| el.child(badge("SYNC")))
+                    .when(self.zoomed_pane.is_some(), |el| el.child(badge("ZOOM"))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(Space::xs())
+                    .child(
+                        icon(
+                            "⇄",
+                            self.sync_input,
+                            "tb-sync",
+                            "Toggle Sync Input",
+                            long_label(AppShortcut::ToggleSync),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.sync_input = !this.sync_input;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        icon(
+                            "▣",
+                            self.zen_mode,
+                            "tb-zen",
+                            "Toggle Zen",
+                            long_label(AppShortcut::ToggleZen),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_zen_mode();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        div().relative().child(
+                            icon(
+                                "◫",
+                                self.overview_mode == OverviewMode::Hidden,
+                                "tb-overview",
+                                "Toggle Overview Panel",
+                                None,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.overview_mode =
+                                        toggle_overview_mode(this.overview_mode, this.zen_mode);
+                                    this.overview_hover = false;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                    )
+                    .when(os == Os::MacOs, |el| el.pr(Space::md()))
+                    .children(controls_for(os).into_iter().map(|c| {
+                        let glyph = |w: f32, h: f32| {
+                            div()
+                                .w(px(w))
+                                .h(px(h))
+                                .border_1()
+                                .border_color(t.text_primary())
+                        };
+                        let shape = match c.area {
+                            WindowControlArea::Min => div()
+                                .w(px(10.))
+                                .h(px(1.))
+                                .bg(t.text_primary())
+                                .into_any_element(),
+                            WindowControlArea::Max if maximized => div()
+                                .w(px(10.))
+                                .h(px(10.))
+                                .relative()
+                                .child(glyph(8., 8.).absolute().top(px(0.)).right(px(0.)))
+                                .child(
+                                    glyph(8., 8.)
+                                        .absolute()
+                                        .bottom(px(0.))
+                                        .left(px(0.))
+                                        .bg(t.bg_menubar()),
+                                )
+                                .into_any_element(),
+                            WindowControlArea::Max => glyph(10., 10.).into_any_element(),
+                            _ => div()
+                                .text_size(px(13.))
+                                .text_color(t.text_primary())
+                                .child("✕")
+                                .into_any_element(),
+                        };
+                        let label = if c.area == WindowControlArea::Max && maximized {
+                            "Restore"
+                        } else {
+                            c.label
+                        };
+                        div()
+                            .id(label)
+                            .w(px(CONTROL_W))
+                            .h(px(CONTROL_H))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .window_control_area(c.area)
+                            .tooltip(tip_for(t, label.to_string()))
+                            .hover(move |s| {
+                                s.bg(if c.danger {
+                                    gpui::rgb(0xe81123)
+                                } else {
+                                    t.bg_card_active()
+                                })
+                            })
+                            .when(!os.native_hit_test(), |el| {
+                                el.on_click(move |_, window, _| match c.area {
+                                    WindowControlArea::Min => window.minimize_window(),
+                                    WindowControlArea::Max => window.zoom_window(),
+                                    _ => window.remove_window(),
+                                })
+                            })
+                            .child(shape)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_menu_dropdown(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let mode_badge = if !t.frosted {
+            "Solid".to_string()
+        } else {
+            match t.glass_style {
+                GlassStyle::FrostedLiquid => format!("Frosted {}%", t.opacity_pct),
+                GlassStyle::Liquid => format!("Liquid {}%", t.opacity_pct),
+            }
+        };
+        let mut panel = div()
+            .id("app-menu-dropdown")
+            .absolute()
+            .top(px(40.))
+            .left(Space::md())
+            .w(px(296.))
+            .p(Space::sm())
+            .rounded(Radius::lg())
+            .bg(t.bg_dropdown())
+            .border_1()
+            .border_color(t.border_focus())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(Space::sm())
+                    .pb(Space::xs())
+                    .mb(px(2.))
+                    .border_b_1()
+                    .border_color(t.border())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(Space::sm())
+                            .child(render_arvine_mark(t.text_primary()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.text_primary())
+                                    .child("arvine"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(Radius::pill())
+                            .bg(t.bg_card())
+                            .border_1()
+                            .border_color(t.border())
+                            .text_size(px(10.))
+                            .text_color(t.text_muted())
+                            .child(mode_badge),
+                    ),
+            );
+        for (sec_idx, (title, items)) in SECTIONS.into_iter().enumerate() {
+            if sec_idx > 0 {
+                panel = panel.child(div().h(px(1.)).my(px(4.)).bg(t.border()));
+            }
+            panel = panel.child(
+                div()
+                    .px(Space::sm())
+                    .py(px(2.))
+                    .text_size(px(10.))
+                    .text_color(t.text_muted())
+                    .child(title),
+            );
+            for (item, glyph, label, keys) in items.iter().copied() {
+                let is_quit = matches!(item, MenuItem::Quit);
+                let live = self.menu_item_live(item);
+                panel = panel.child(
+                    div()
+                        .px(Space::sm())
+                        .py(px(5.))
+                        .rounded(Radius::sm())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(t.text_primary())
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            if is_quit {
+                                s.bg(rgba(0xe06c7522)).text_color(t.diff_del())
+                            } else {
+                                s.bg(t.bg_card_active())
+                            }
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.run_menu_item(item, window, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(Space::sm())
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(if live {
+                                            warm_orange(0xff)
+                                        } else {
+                                            t.text_muted()
+                                        })
+                                        .child(glyph),
+                                )
+                                .child(label)
+                                .when(live, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(Radius::pill())
+                                            .bg(rgba(0xfb923c24))
+                                            .border_1()
+                                            .border_color(warm_orange(0x88))
+                                            .text_size(px(9.))
+                                            .text_color(warm_orange(0xff))
+                                            .child("ON"),
+                                    )
+                                }),
+                        )
+                        .when_some(keys.and_then(chord_label), |el, sc| {
+                            el.child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(Radius::sm())
+                                    .bg(t.bg_base())
+                                    .border_1()
+                                    .border_color(t.border())
+                                    .font_family("Consolas")
+                                    .text_size(px(10.))
+                                    .text_color(t.text_muted())
+                                    .child(sc),
+                            )
+                        }),
+                );
+            }
+        }
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_menu = menu_after(this.show_menu, MenuEvent::OutsideClick);
+                    cx.notify();
+                }),
+            )
+            .child(panel)
+            .into_any_element()
+    }
+}

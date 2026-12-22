@@ -1,8 +1,8 @@
 //! Inspector: names reaching the mux over IPC or CLI must be as clean as the GUI editor makes
 //! them. `NameEdit::push` drops control chars, but `rename_workspace` and
-//! `clean_workspace_name` keep ESC, newlines and other C0/C1 codes, which then reach `zmux ls`
+//! `clean_workspace_name` keep ESC, newlines and other C0/C1 codes, which then reach `arvine ls`
 //! and the sidebar.
-use zmux_mux::workspace::{clean_workspace_name, WorkspaceManager};
+use arvine_mux::workspace::{clean_workspace_name, WorkspaceManager};
 
 const DIRTY: [&str; 6] = [
     "\u{1b}[31mred",

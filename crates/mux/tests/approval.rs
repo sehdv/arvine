@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use zmux_mux::approval::{Approvals, Decision};
+use arvine_mux::approval::{Approvals, Decision};
 
 const T: Duration = Duration::from_secs(5);
 

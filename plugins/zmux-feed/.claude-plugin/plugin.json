@@ -1,5 +1,0 @@
-{
-  "name": "zmux-feed",
-  "version": "0.1.0",
-  "description": "Opt-in tool-use feed: posts each tool call to the Zmux workspace whiteboard so every pane can see it."
-}

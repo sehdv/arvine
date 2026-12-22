@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arvine_mux::approval::{Approvals, Decision};
+use arvine_mux::ipc::{AgentRun, AgentSend, IpcClient, IpcCommand, IpcResponse, IpcServer};
+use arvine_mux::pane_io::{PaneIo, PaneTail};
+use arvine_mux::workspace::{AgentLimits, PaneId, SplitAxis, WorkspaceId, WorkspaceManager};
 use tempfile::{tempdir, TempDir};
-use zmux_mux::approval::{Approvals, Decision};
-use zmux_mux::ipc::{AgentRun, AgentSend, IpcClient, IpcCommand, IpcResponse, IpcServer};
-use zmux_mux::pane_io::{PaneIo, PaneTail};
-use zmux_mux::workspace::{AgentLimits, PaneId, SplitAxis, WorkspaceId, WorkspaceManager};
 
 #[derive(Default)]
 struct FakeIo {

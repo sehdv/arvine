@@ -89,7 +89,7 @@ test('every broken file is caught whatever its path: non-ASCII name or directory
 const GATE_FILES = GATE;
 const mk = (p) => mkdtempSync(join(tmpdir(), p));
 function gitRepo2(files1, files2) {
-  const dir = mk('zmux-gate-');
+  const dir = mk('arvine-gate-');
   const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   g('init', '-q');
   g('config', 'user.name', 't');
@@ -111,7 +111,7 @@ const runGate = (dir) => spawnSync('node', [GATE_FILES], { cwd: dir, encoding: '
 test('lintFile calls the right tool per extension and maps results', () => {
   const calls = [];
   const ok = (cmd, args, cwd) => { calls.push([cmd, args]); return { status: 0, output: '' }; };
-  const dir = mk('zmux-lint-rs-');
+  const dir = mk('arvine-lint-rs-');
   assert.equal(lintFile('a.rs', dir, ok), null);
   assert.deepEqual(calls[0], ['rustfmt', ['--check', '--color', 'never', '--edition', '2021', 'a.rs']]);
   for (const f of ['a.mjs', 'a.js', 'a.cjs']) assert.equal(lintFile(f, dir, ok), null);
@@ -126,7 +126,7 @@ test('lintFile calls the right tool per extension and maps results', () => {
 });
 
 test('lintFile validates json and skips other files without running tools', () => {
-  const dir = mk('zmux-lint-json-');
+  const dir = mk('arvine-lint-json-');
   writeFileSync(join(dir, 'bad.json'), '{ nope');
   writeFileSync(join(dir, 'good.json'), '{"a":1}');
   const boom = () => { throw new Error('run must not be called'); };
@@ -137,7 +137,7 @@ test('lintFile validates json and skips other files without running tools', () =
 });
 
 test('rustEdition reads the crate, then the parent, then defaults to 2021', () => {
-  const dir = mk('zmux-edition-');
+  const dir = mk('arvine-edition-');
   mkdirSync(join(dir, 'crates', 'a', 'src'), { recursive: true });
   mkdirSync(join(dir, 'crates', 'b', 'src'), { recursive: true });
   writeFileSync(join(dir, 'crates', 'a', 'Cargo.toml'), '[package]\nedition = "2024"\n');
@@ -145,7 +145,7 @@ test('rustEdition reads the crate, then the parent, then defaults to 2021', () =
   writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nedition = "2018"\n');
   assert.equal(rustEdition('crates/a/src/lib.rs', dir), '2024');
   assert.equal(rustEdition('crates/b/src/lib.rs', dir), '2018');
-  assert.equal(rustEdition('x.rs', mk('zmux-edition-none-')), '2021');
+  assert.equal(rustEdition('x.rs', mk('arvine-edition-none-')), '2021');
 });
 
 test('gate exits 1 on bad json and on a broken mjs, naming the file', () => {

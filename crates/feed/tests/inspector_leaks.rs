@@ -1,5 +1,5 @@
 //! Every field a hook payload can reach the feed through must be free of credentials.
-use zmux_feed::{parse_hook, redact, to_value};
+use arvine_feed::{parse_hook, redact, to_value};
 
 const SECRET: &str = "zz998877qq";
 
