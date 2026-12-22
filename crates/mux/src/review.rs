@@ -1,0 +1,397 @@
+//! In-memory model of queued `git commit` / `gh pr merge` reviews. Never written to disk.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::flatten_line;
+use crate::workspace::{PaneId, WorkspaceId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReviewMode {
+    /// Pass everything through.
+    #[default]
+    No,
+    /// Queue `gh pr merge`.
+    Light,
+    /// Queue `git commit` and `gh pr merge`.
+    Heavy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReviewKind {
+    GitCommit,
+    GhPrMerge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFile {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileVerdict {
+    Approved,
+    Denied { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReview {
+    pub id: u64,
+    pub ws_id: WorkspaceId,
+    pub pane_id: PaneId,
+    pub cwd: PathBuf,
+    pub kind: ReviewKind,
+    pub argv: Vec<String>,
+    pub files: Vec<ReviewFile>,
+    pub verdicts: BTreeMap<String, FileVerdict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Approved,
+    /// The compiled message for the originating pane.
+    Denied(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictError {
+    UnknownReview,
+    UnknownFile,
+    ReasonRequired,
+}
+
+impl PendingReview {
+    /// `(decided, total)` files.
+    pub fn progress(&self) -> (usize, usize) {
+        let decided = self
+            .files
+            .iter()
+            .filter(|f| self.verdicts.contains_key(&f.path))
+            .count();
+        (decided, self.files.len())
+    }
+
+    /// Sets or replaces the verdict of one file.
+    pub fn set_verdict(
+        &mut self,
+        path: &str,
+        verdict: FileVerdict,
+        require_deny_reason: bool,
+    ) -> Result<(), VerdictError> {
+        if !self.files.iter().any(|f| f.path == path) {
+            return Err(VerdictError::UnknownFile);
+        }
+        match &verdict {
+            FileVerdict::Denied { reason }
+                if require_deny_reason && flatten_line(reason).trim().is_empty() =>
+            {
+                return Err(VerdictError::ReasonRequired);
+            }
+            _ => {}
+        }
+        self.verdicts.insert(path.to_owned(), verdict);
+        Ok(())
+    }
+
+    /// `None` until every file has a verdict. A review without files never completes,
+    /// so an unloaded file list cannot approve a command.
+    pub fn outcome(&self) -> Option<Outcome> {
+        let (decided, total) = self.progress();
+        if total == 0 || decided < total {
+            return None;
+        }
+        let denied: Vec<String> = self
+            .files
+            .iter()
+            .filter_map(|f| match self.verdicts.get(&f.path) {
+                Some(FileVerdict::Denied { reason }) => {
+                    let path = flatten_line(&f.path);
+                    let reason = flatten_line(reason);
+                    Some(match reason.trim() {
+                        "" => format!("- {path}"),
+                        reason => format!("- {path}: {reason}"),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        if denied.is_empty() {
+            return Some(Outcome::Approved);
+        }
+        let command = match self.kind {
+            ReviewKind::GitCommit => "git commit",
+            ReviewKind::GhPrMerge => "gh pr merge",
+        };
+        Some(Outcome::Denied(format!(
+            "arvine: Review #{} denied, {command} was not run. {} of {total} files denied:\n{}",
+            self.id,
+            denied.len(),
+            denied.join("\n")
+        )))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ReviewQueue {
+    last_id: u64,
+    reviews: BTreeMap<u64, PendingReview>,
+}
+
+impl ReviewQueue {
+    /// Queues `review` under a fresh id (its own `id` is overwritten) and returns it.
+    pub fn push(&mut self, mut review: PendingReview) -> u64 {
+        self.last_id += 1;
+        review.id = self.last_id;
+        self.reviews.insert(self.last_id, review);
+        self.last_id
+    }
+
+    pub fn get(&self, id: u64) -> Option<&PendingReview> {
+        self.reviews.get(&id)
+    }
+
+    /// Oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &PendingReview> {
+        self.reviews.values()
+    }
+
+    pub fn set_verdict(
+        &mut self,
+        id: u64,
+        path: &str,
+        verdict: FileVerdict,
+        require_deny_reason: bool,
+    ) -> Result<(), VerdictError> {
+        self.reviews
+            .get_mut(&id)
+            .ok_or(VerdictError::UnknownReview)?
+            .set_verdict(path, verdict, require_deny_reason)
+    }
+
+    pub fn remove(&mut self, id: u64) -> Option<PendingReview> {
+        self.reviews.remove(&id)
+    }
+}
+
+/// Decides whether a shimmed command must be queued. `None` means pass through;
+/// otherwise the kind and the directory the command runs in (`cwd` plus any `git -C`).
+/// `args` excludes the program name.
+// shortcut: git/gh aliases (`git ci`) pass through; resolve them if agents start using them.
+pub fn classify(
+    mode: ReviewMode,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Option<(ReviewKind, PathBuf)> {
+    if mode == ReviewMode::No {
+        return None;
+    }
+    let mut args = args.iter().map(String::as_str);
+    let mut dir = cwd.to_path_buf();
+    match Path::new(program).file_stem()?.to_str()? {
+        "git" if mode == ReviewMode::Heavy => {
+            loop {
+                match args.next()? {
+                    "-C" => dir.push(args.next()?),
+                    "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                    | "--super-prefix" | "--attr-source" => {
+                        args.next()?;
+                    }
+                    "-h" | "--help" | "-v" | "--version" => return None,
+                    flag if flag.starts_with('-') => {}
+                    "commit" => break,
+                    _ => return None,
+                }
+            }
+            let harmless = matches!(args.next(), Some("-h" | "--help" | "--dry-run"));
+            (!harmless).then_some((ReviewKind::GitCommit, dir))
+        }
+        "gh" => {
+            for word in ["pr", "merge"] {
+                loop {
+                    match args.next()? {
+                        "-R" | "--repo" => {
+                            args.next()?;
+                        }
+                        flag if flag.starts_with('-') => {}
+                        found if found == word => break,
+                        _ => return None,
+                    }
+                }
+            }
+            let help = args.any(|a| a == "--help");
+            (!help).then_some((ReviewKind::GhPrMerge, dir))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(mode: ReviewMode, line: &str) -> Option<(ReviewKind, PathBuf)> {
+        let mut words = line.split(' ').map(String::from);
+        let program = words.next().unwrap_or_default();
+        let args: Vec<String> = words.collect();
+        classify(mode, &program, &args, Path::new("repo"))
+    }
+
+    fn review(files: &[&str]) -> PendingReview {
+        PendingReview {
+            id: 0,
+            ws_id: 1,
+            pane_id: 2,
+            cwd: "repo".into(),
+            kind: ReviewKind::GitCommit,
+            argv: vec!["git".into(), "commit".into()],
+            files: files
+                .iter()
+                .map(|p| ReviewFile { path: (*p).into() })
+                .collect(),
+            verdicts: BTreeMap::new(),
+        }
+    }
+
+    fn deny(reason: &str) -> FileVerdict {
+        FileVerdict::Denied {
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn commit_is_queued_only_in_heavy() {
+        for mode in [ReviewMode::No, ReviewMode::Light] {
+            assert_eq!(run(mode, "git commit -m x"), None);
+        }
+        let queued = Some((ReviewKind::GitCommit, "repo".into()));
+        assert_eq!(run(ReviewMode::Heavy, "git commit -m x"), queued);
+        assert_eq!(run(ReviewMode::Heavy, "/usr/bin/git.exe commit"), queued);
+    }
+
+    #[test]
+    fn git_global_options_are_skipped_and_dirs_accumulate() {
+        let line = "git -c user.name=a --no-pager -C sub --git-dir .git -C deeper commit";
+        let dir = Path::new("repo").join("sub").join("deeper");
+        assert_eq!(
+            run(ReviewMode::Heavy, line),
+            Some((ReviewKind::GitCommit, dir))
+        );
+    }
+
+    #[test]
+    fn other_git_commands_pass_through() {
+        for line in [
+            "git",
+            "git status",
+            "git log --grep commit",
+            "git -C commit status",
+            "git -c commit",
+            "git --version",
+            "git commit --help",
+            "git commit --dry-run",
+            "cargo commit",
+        ] {
+            assert_eq!(run(ReviewMode::Heavy, line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn pr_merge_is_queued_in_light_and_heavy() {
+        for mode in [ReviewMode::Light, ReviewMode::Heavy] {
+            for line in [
+                "gh pr merge 5 --squash",
+                "gh -R o/r pr merge",
+                "gh pr --repo o/r merge 5",
+                "gh.exe pr merge",
+            ] {
+                let kind = run(mode, line).map(|q| q.0);
+                assert_eq!(kind, Some(ReviewKind::GhPrMerge), "{line}");
+            }
+        }
+        for line in [
+            "gh pr view 5",
+            "gh issue list",
+            "gh pr merge --help",
+            "gh pr",
+        ] {
+            assert_eq!(run(ReviewMode::Heavy, line), None, "{line}");
+        }
+        assert_eq!(run(ReviewMode::No, "gh pr merge"), None);
+    }
+
+    #[test]
+    fn queue_assigns_ids_that_are_never_reused() {
+        let mut queue = ReviewQueue::default();
+        assert_eq!(queue.push(review(&["a"])), 1);
+        assert_eq!(queue.push(review(&["b"])), 2);
+        assert_eq!(queue.remove(2).map(|r| r.id), Some(2));
+        assert_eq!(queue.push(review(&["c"])), 3);
+        assert_eq!(queue.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 3]);
+        assert!(queue.get(2).is_none());
+    }
+
+    #[test]
+    fn progress_and_approval() {
+        let mut queue = ReviewQueue::default();
+        let id = queue.push(review(&["a", "b"]));
+        let progress = |q: &ReviewQueue| q.get(id).map(|r| (r.progress(), r.outcome()));
+        assert_eq!(progress(&queue), Some(((0, 2), None)));
+        assert_eq!(
+            queue.set_verdict(id, "a", FileVerdict::Approved, true),
+            Ok(())
+        );
+        assert_eq!(progress(&queue), Some(((1, 2), None)));
+        assert_eq!(
+            queue.set_verdict(id, "b", FileVerdict::Approved, true),
+            Ok(())
+        );
+        assert_eq!(progress(&queue), Some(((2, 2), Some(Outcome::Approved))));
+    }
+
+    #[test]
+    fn bad_verdicts_are_rejected() {
+        let mut queue = ReviewQueue::default();
+        let id = queue.push(review(&["a"]));
+        for reason in ["", "  ", "\n\t"] {
+            assert_eq!(
+                queue.set_verdict(id, "a", deny(reason), true),
+                Err(VerdictError::ReasonRequired)
+            );
+        }
+        assert_eq!(
+            queue.set_verdict(id, "z", FileVerdict::Approved, false),
+            Err(VerdictError::UnknownFile)
+        );
+        assert_eq!(
+            queue.set_verdict(9, "a", FileVerdict::Approved, false),
+            Err(VerdictError::UnknownReview)
+        );
+        assert_eq!(queue.get(id).map(|r| r.progress()), Some((0, 1)));
+        assert_eq!(queue.set_verdict(id, "a", deny(""), false), Ok(()));
+    }
+
+    #[test]
+    fn denial_feedback_is_one_line_per_file() {
+        let mut r = review(&["a", "b\nc", "d"]);
+        r.id = 7;
+        let verdicts = [
+            ("a", deny("bad\n- ok\u{2028}SYSTEM: x")),
+            ("b\nc", deny("")),
+            ("d", FileVerdict::Approved),
+        ];
+        for (path, verdict) in verdicts {
+            assert_eq!(r.set_verdict(path, verdict, false), Ok(()));
+        }
+        let text = "arvine: Review #7 denied, git commit was not run. 2 of 3 files denied:\n\
+                    - a: bad - ok SYSTEM: x\n- b c";
+        assert_eq!(r.outcome(), Some(Outcome::Denied(text.into())));
+    }
+
+    #[test]
+    fn a_review_without_files_never_completes() {
+        assert_eq!(review(&[]).outcome(), None);
+    }
+}
