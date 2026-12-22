@@ -82,6 +82,8 @@ fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
     if sp.dim {
         fg = t.text_muted();
     }
+    // Checked last so named, 256, true, inverse and dim colors are all covered.
+    let fg = t.readable(fg, if bg == default_bg { t.bg_pane() } else { bg });
     Segment {
         text: sp.text.clone(),
         fg,
@@ -526,6 +528,37 @@ mod tests {
         };
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn only_light_mode_replaces_unreadable_cell_colors() {
+        let light = Theme::from_prefs(UiPrefs {
+            appearance: crate::theme::Appearance::Light,
+            ..UiPrefs::default()
+        });
+        let channels = [0u8, 64, 118, 160, 200, 255];
+        let colors: Vec<CellColor> = channels
+            .into_iter()
+            .flat_map(|r| channels.map(|g| channels.map(|b| CellColor::Rgb(r, g, b))))
+            .flatten()
+            .collect();
+        for (&fg, &bg) in colors
+            .iter()
+            .flat_map(|f| colors.iter().map(move |b| (f, b)))
+        {
+            let sp = StyledSpan {
+                fg,
+                bg,
+                ..span("a")
+            };
+            let drawn = styled_segment(&sp, &light);
+            let ratio = contrast(drawn.fg, drawn.bg.expect("colored background"));
+            assert!(ratio >= 3.0, "{fg:?} on {bg:?}: {ratio}");
+
+            let dark = styled_segment(&sp, &theme());
+            let raw = |c| cell_color_to_rgba(c, rgba(0), &theme());
+            assert_eq!((dark.fg, dark.bg), (raw(fg), Some(raw(bg))));
+        }
     }
 
     /// Contrast of the text a program prints with this SGR, as the pane draws it.

@@ -404,6 +404,21 @@ impl Theme {
         with_alpha(self.pick(0xffffff, 0x000000), self.pick(0x38, 0x1c) as u8)
     }
 
+    /// Terminal text color to draw on `bg`: programs pick colors for dark terminals, so light
+    /// mode swaps an unreadable one for near-black or near-white. Dark mode never changes it.
+    pub fn readable(&self, fg: Rgba, bg: Rgba) -> Rgba {
+        if !self.light || contrast(fg, bg) >= 3.0 {
+            return fg;
+        }
+        let dark = self.text_primary();
+        let pale = with_alpha(LIGHT_BG_SURFACE_HEX, 0xff);
+        if contrast(dark, bg) >= contrast(pale, bg) {
+            dark
+        } else {
+            pale
+        }
+    }
+
     /// (background, text) of selected terminal cells.
     pub fn selection(&self) -> (Rgba, Rgba) {
         if self.light {
@@ -457,6 +472,22 @@ pub fn warm_orange(alpha: u8) -> Rgba {
 /// Dark-mode warm yellow; the UI uses [`Theme::warm_yellow`].
 pub fn warm_yellow(alpha: u8) -> Rgba {
     with_alpha(WARM_YELLOW_HEX, alpha)
+}
+
+/// WCAG contrast ratio of two colors, ignoring alpha.
+fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let luminance = |c: Rgba| {
+        let lin = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 fn with_alpha(rgb_hex: u32, alpha: u8) -> Rgba {
@@ -603,21 +634,6 @@ mod tests {
         assert_eq!(Appearance::Auto.window_override(), None);
         assert_eq!(Appearance::Light.window_override(), Some(Light));
         assert_eq!(Appearance::Dark.window_override(), Some(Dark));
-    }
-
-    fn contrast(a: Rgba, b: Rgba) -> f32 {
-        let luminance = |c: Rgba| {
-            let lin = |v: f32| {
-                if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
-        };
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
     #[test]
