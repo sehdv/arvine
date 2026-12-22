@@ -43,18 +43,26 @@ pub(super) struct FileDiff {
 }
 
 fn split_files(raw: &str) -> Vec<FileDiff> {
-    parse_unified_diff(raw)
-        .into_iter()
-        .map(|s| {
-            let count = |kind| s.lines.iter().filter(|l| l.kind == kind).count();
-            FileDiff {
-                added: count(DiffLineKind::Added),
-                removed: count(DiffLineKind::Removed),
-                path: s.path,
-                lines: s.lines,
+    let mut files: Vec<FileDiff> = Vec::new();
+    for s in parse_unified_diff(raw) {
+        let count = |kind| s.lines.iter().filter(|l| l.kind == kind).count();
+        let (added, removed) = (count(DiffLineKind::Added), count(DiffLineKind::Removed));
+        // A type change is two adjacent sections of one path: one row shows both.
+        match files.last_mut().filter(|f| f.path == s.path) {
+            Some(file) => {
+                file.added += added;
+                file.removed += removed;
+                file.lines.extend(s.lines);
             }
-        })
-        .collect()
+            None => files.push(FileDiff {
+                path: s.path,
+                added,
+                removed,
+                lines: s.lines,
+            }),
+        }
+    }
+    files
 }
 
 /// Repository directory, PR number, head commit.
@@ -85,7 +93,8 @@ pub(super) struct PrDiffs {
 }
 
 impl PrDiffs {
-    /// Forgets closed PRs, old heads and other repositories.
+    /// Forgets closed PRs, old heads and other repositories, and any peek or pending switch
+    /// whose file is not in a loaded diff of what is left.
     fn retain(&mut self, repo: &Path, prs: &[PullRequestInfo]) {
         self.cache.retain(|(r, number, head), _| {
             r == repo
@@ -93,10 +102,21 @@ impl PrDiffs {
                     .iter()
                     .any(|p| p.number == *number && p.head_oid == *head)
         });
-        self.peek = self
-            .peek
-            .take()
-            .filter(|(number, _)| prs.iter().any(|p| p.number == *number));
+        if self.peek.as_ref().is_some_and(|id| !self.loaded(id)) {
+            self.close_peek();
+        }
+        let stale = matches!(&self.pending, Some(Some(id)) if !self.loaded(id));
+        if stale {
+            self.pending = None;
+        }
+    }
+
+    /// Only meaningful right after `retain`, when the cache holds one repository's current heads.
+    fn loaded(&self, (number, path): &FileId) -> bool {
+        self.cache.iter().any(|((_, n, _), entry)| {
+            n == number
+                && matches!(entry, Entry::Ready(files) if files.iter().any(|f| f.path == *path))
+        })
     }
 
     /// Marks the open, not yet cached ones as loading and returns them for fetching.
@@ -239,7 +259,10 @@ impl ArvineView {
         if !visible {
             self.pr_diffs.close_peek();
         }
-        let Some(ws) = ws else { return };
+        let Some(ws) = ws else {
+            self.pr_diffs.close_peek();
+            return;
+        };
         self.pr_diffs.retain(&ws.cwd, &ws.prs);
         if !visible {
             return;
@@ -574,6 +597,21 @@ mod tests {
             .map(|f| (f.path, f.added, f.removed))
             .collect();
         assert_eq!(got, [("src/a.rs".into(), 2, 1), ("b.md".to_string(), 0, 1)]);
+    }
+
+    #[test]
+    fn a_type_change_is_one_row_with_both_diffs() {
+        let files = split_files(
+            "diff --git a/x b/x\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-old\n\
+             diff --git a/x b/x\nnew file mode 120000\n@@ -0,0 +1 @@\n+target\n",
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].added, files[0].removed), (1, 1));
+        let text: Vec<_> = files[0].lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            text.contains(&"-old") && text.contains(&"+target"),
+            "{text:?}"
+        );
     }
 
     #[test]
