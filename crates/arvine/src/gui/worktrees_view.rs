@@ -808,7 +808,10 @@ impl ArvineView {
                                 MouseButton::Left,
                                 cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    cx.reveal_path(&reveal);
+                                    // `reveal_path` would open the parent. Only a directory is safe to open.
+                                    if reveal.is_dir() {
+                                        cx.open_with_system(&crate::opener::shell_path(&reveal));
+                                    }
                                 }),
                             )
                             .child("⧉"),

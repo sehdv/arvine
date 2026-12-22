@@ -48,14 +48,23 @@ pub fn resolve_repo_file(repo_root: &Path, rel_path: &str) -> Option<PathBuf> {
     Some(canon_file)
 }
 
-/// Drop the Windows `\\?\` prefix that `canonicalize` adds; the file manager cannot parse it.
+/// The path as the Windows file manager parses it: no `\\?\` prefix from `canonicalize`, and
+/// backslashes where git prints `/`.
 pub fn shell_path(path: &Path) -> PathBuf {
-    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let plain = match text.strip_prefix(r"\\?\") {
         Some(rest) => match rest.strip_prefix(r"UNC\") {
-            Some(share) => PathBuf::from(format!(r"\\{share}")),
-            None => PathBuf::from(rest),
+            Some(share) => format!(r"\\{share}"),
+            None => rest.to_string(),
         },
-        None => path.to_path_buf(),
+        None => text.to_string(),
+    };
+    if cfg!(windows) {
+        plain.replace('/', r"\").into()
+    } else {
+        plain.into()
     }
 }
 
@@ -88,6 +97,17 @@ mod tests {
         ] {
             assert_eq!(shell_path(Path::new(input)), PathBuf::from(want));
         }
+    }
+
+    #[test]
+    fn shell_path_uses_native_separators() {
+        let want = if cfg!(windows) {
+            r"C:\repo-wt\feat-x"
+        } else {
+            "C:/repo-wt/feat-x"
+        };
+        let got = shell_path(Path::new("C:/repo-wt/feat-x"));
+        assert_eq!(got.to_str(), Some(want));
     }
 
     #[test]
