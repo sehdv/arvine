@@ -83,7 +83,13 @@ fn styled_segment(sp: &StyledSpan, t: &Theme) -> Segment {
         fg = t.text_muted();
     }
     // Checked last so named, 256, true, inverse and dim colors are all covered.
-    let fg = t.readable(fg, if bg == default_bg { t.bg_pane() } else { bg });
+    // A program that sets both to one color is hiding the text.
+    let hidden = sp.fg == sp.bg && sp.fg != CellColor::Default;
+    let fg = if t.light && hidden {
+        bg
+    } else {
+        t.readable(fg, if bg == default_bg { t.bg_pane() } else { bg })
+    };
     Segment {
         text: sp.text.clone(),
         fg,
@@ -553,11 +559,32 @@ mod tests {
             };
             let drawn = styled_segment(&sp, &light);
             let ratio = contrast(drawn.fg, drawn.bg.expect("colored background"));
-            assert!(ratio >= 3.0, "{fg:?} on {bg:?}: {ratio}");
+            assert!(fg == bg || ratio >= 3.0, "{fg:?} on {bg:?}: {ratio}");
 
             let dark = styled_segment(&sp, &theme());
             let raw = |c| cell_color_to_rgba(c, rgba(0), &theme());
             assert_eq!((dark.fg, dark.bg), (raw(fg), Some(raw(bg))));
+        }
+    }
+
+    #[test]
+    fn light_mode_keeps_hidden_text_hidden() {
+        let light = Theme::from_prefs(UiPrefs {
+            appearance: crate::theme::Appearance::Light,
+            ..UiPrefs::default()
+        });
+        let indexed = (0..=255).map(|i| format!("38;5;{i};48;5;{i}"));
+        let named = (0..8).flat_map(|i| [(30 + i, 40 + i), (90 + i, 100 + i)]);
+        let sgrs = indexed
+            .chain(named.map(|(fg, bg)| format!("{fg};{bg}")))
+            .chain(["38;2;9;9;9;48;2;9;9;9".to_string()]);
+        for sgr in sgrs {
+            for extra in ["", "7;", "2;"] {
+                let input = format!("\x1b[{extra}{sgr}mX\x1b[0m");
+                let rows = arvine_pty::render_ansi_spans(input.as_bytes(), 10, 1);
+                let drawn = styled_segment(&rows[0][0], &light);
+                assert_eq!(Some(drawn.fg), drawn.bg, "{extra}{sgr}");
+            }
         }
     }
 
