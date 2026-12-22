@@ -362,11 +362,17 @@ fn every_pathspec_mode_of_git_is_previewed() {
 
 const NEGATED: &str = "git commit -q -m x --pathspec-from-file=list --no-pathspec-from-file";
 
+/// Older git lets `--no-pathspec-from-file` withdraw the file; git 2.56 ignores the negation.
 #[test]
-fn a_withdrawn_pathspec_file_does_not_narrow_the_preview() {
+fn a_withdrawn_pathspec_file_is_previewed_as_this_git_reads_it() {
     let dir = edited();
     let files = preview(dir.path(), NEGATED);
-    assert!(files.contains_key("b"), "{:?}", files.keys());
+    let argv = words(NEGATED);
+    let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+    git(dir.path(), &args);
+    let landed = git(dir.path(), &["show", "--name-only", "--format="]);
+    let shown: Vec<&str> = files.keys().map(String::as_str).collect();
+    assert_eq!(shown, landed.lines().collect::<Vec<_>>());
 }
 
 #[test]
