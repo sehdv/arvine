@@ -55,11 +55,15 @@ Code Peek lets you look over an agent's commit or pull request merge before it r
 | Light | `gh pr merge` |
 | Heavy | `git commit` and `gh pr merge` |
 
-At start the app puts `git` and `gh` shims in `$ARVINE_HOME/shims` and puts that folder first on each pane's `PATH`. A held command prints `arvine: Review #N queued` and exits 75 and **has NOT executed**. Open the review from the Overview panel, look at each file's diff, and approve or deny each file. A command that would be held but reads its message from stdin (`-F -` and the like) is refused up front; use `-m` (`--body` for `gh`) or a message file.
+At start the app puts `git` and `gh` shims in `$ARVINE_HOME/shims` and puts that folder first on each pane's `PATH`. A held command prints `arvine: Review #N queued` and exits 75 and **has NOT executed**. Open the review in the [Code Peek workspace](#code-peek-workspace), compare each file, and approve or deny it. A command that would be held but reads its message from stdin (`-F -` and the like) is refused up front; use `-m` (`--body` for `gh`) or a message file.
 
 - Once every file is approved, the app runs the command with the real program. If the changes moved since review, the command is not run.
 - If any file is denied, the command is not run and the reasons are typed into the pane that asked, without pressing Enter. A denial needs a reason.
 - The review queue is kept in memory only.
+
+### Code Peek workspace
+
+`Ctrl+Shift+R`, the app menu, the command palette or a review link in the Overview panel opens it, with its own sidebar button; the button's `x` removes it. It lists the pending reviews and the selected review's files (added, modified, deleted or renamed, with their verdict), and shows the selected file old and new side by side, read-only, with wrapped lines. **Accept all** approves every file that has no verdict yet. A file shows at most 2000 rows. A pull request whose commits are not in the local repository shows only the lines around each change, read through `gh pr diff`. While it is shown, typing and pane shortcuts do not reach any terminal; selecting a workspace leaves it.
 
 **This is a workflow aid, not a security boundary.** Git and `gh` aliases (such as `git ci`) pass through, and so does anything that calls the real program by its full path or changes `PATH`. With the app not running, commands run as usual.
 
@@ -72,6 +76,7 @@ At start the app puts `git` and `gh` shims in `$ARVINE_HOME/shims` and puts that
 | `Ctrl+Shift+E` | Split active pane down |
 | `Ctrl+Shift+W` | Close active pane (or workspace if last pane) |
 | `Ctrl+Shift+G` | Toggle the Git Diff page of the Overview panel |
+| `Ctrl+Shift+R` | Open or focus the Code Peek workspace |
 | `Ctrl+Shift+B` | Toggle the Barn page of the Overview panel |
 | `Ctrl+Shift+P` | Open fuzzy Command Palette |
 | `Ctrl+Shift+S` | Toggle Broadcast Sync Input (type into all panes at once) |

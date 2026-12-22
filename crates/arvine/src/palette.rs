@@ -12,6 +12,7 @@ pub enum PaletteAction {
     ClosePane,
     ToggleBarn,
     ToggleDiff,
+    CodePeek,
     ToggleGlass,
     ToggleSync,
     ToggleZoom,
@@ -70,6 +71,12 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
             subtitle: "Inspect live staged & unstaged diff against HEAD".into(),
             shortcut: Some("Ctrl+Shift+G"),
             action: PaletteAction::ToggleDiff,
+        },
+        PaletteEntry {
+            title: "Open Code Peek".into(),
+            subtitle: "Review held commits and merges side by side".into(),
+            shortcut: Some("Ctrl+Shift+R"),
+            action: PaletteAction::CodePeek,
         },
         PaletteEntry {
             title: "Toggle Frosted Glass / Solid Mode".into(),

@@ -547,6 +547,7 @@ impl ArvineView {
                                         this.manager.lock().unwrap_or_else(|e| e.into_inner());
                                     let _ = mgr.select_workspace(ws_id);
                                     drop(mgr);
+                                    this.wiring.tab.leave();
                                     this.rename_edit = None;
                                     if ev.click_count >= 2 {
                                         this.begin_rename(ws_id, &ws_name);
@@ -644,7 +645,8 @@ impl ArvineView {
                                             .child("x"),
                                     ),
                             )
-                    })),
+                    }))
+                    .children(self.render_peek_entry(false, cx)),
             )
             .into_any_element()
     }
@@ -755,6 +757,7 @@ impl ArvineView {
                                         this.manager.lock().unwrap_or_else(|e| e.into_inner());
                                     let _ = mgr.select_workspace(ws_id);
                                     drop(mgr);
+                                    this.wiring.tab.leave();
                                     this.rename_edit = None;
                                     window.focus(&this.focus_handle, cx);
                                     cx.notify();
@@ -794,7 +797,8 @@ impl ArvineView {
                                         .bg(t.warm_orange(0xff)),
                                 )
                             })
-                    })),
+                    }))
+                    .children(self.render_peek_entry(true, cx)),
             )
             .into_any_element()
     }

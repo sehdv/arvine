@@ -309,6 +309,7 @@ impl ArvineView {
                 })
                 .map(|w| w.id)
         };
+        self.wiring.tab.leave();
         if let Some(ws_id) = existing_id {
             let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             let _ = mgr.select_workspace(ws_id);

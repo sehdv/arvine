@@ -25,6 +25,7 @@ icons! {
     CHECK = "check",
     CHEVRON_RIGHT = "chevron-right",
     CLOSE = "x",
+    CODE_PEEK = "scan-eye",
     DIFF = "file-diff",
     DOT = "dot",
     ELLIPSIS = "ellipsis",

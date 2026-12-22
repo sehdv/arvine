@@ -24,6 +24,7 @@ enum MenuItem {
     Frosted,
     Overview,
     Review,
+    CodePeek,
     ViewSettings,
     Zen,
     Barn,
@@ -92,6 +93,12 @@ const SECTIONS: [(&str, &[Row]); 4] = [
             ),
             (MenuItem::Review, icons::CHECK, "Review", None),
             (
+                MenuItem::CodePeek,
+                icons::CODE_PEEK,
+                "Code Peek",
+                Some(AppShortcut::CodePeek),
+            ),
+            (
                 MenuItem::ViewSettings,
                 icons::SETTINGS,
                 "View Settings",
@@ -157,6 +164,7 @@ impl ArvineView {
             }
             MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
             MenuItem::Zen => self.toggle_zen_mode(),
+            MenuItem::CodePeek => self.open_peek(cx),
             MenuItem::Barn => self.open_overview_section(Section::Barn, cx),
             MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),
             MenuItem::Quit => cx.quit(),
@@ -173,6 +181,7 @@ impl ArvineView {
             MenuItem::Frosted => self.theme.frosted,
             MenuItem::Overview => ov_enabled,
             MenuItem::ViewSettings => self.show_view_settings,
+            MenuItem::CodePeek => self.wiring.tab.shown(),
             MenuItem::Zen => self.zen_mode,
             MenuItem::Barn => {
                 ov_enabled
