@@ -334,7 +334,7 @@ impl EditReview {
             Action::ClearSession if self.pending.is_empty() => self.clear(false),
             Action::ClearSession => {
                 let pending = self.pending.len();
-                self.ask = Some(Ask::Clear { pending });
+                self.raise(Ask::Clear { pending });
                 Vec::new()
             }
             Action::OpenArchive(id) => {
@@ -353,7 +353,9 @@ impl EditReview {
             }
             Action::DeleteArchive(id) => self.delete_archive(Some(id)),
             Action::DeleteAllArchives => {
-                self.ask = (!self.archives.is_empty()).then_some(Ask::DeleteArchives);
+                if !self.archives.is_empty() {
+                    self.raise(Ask::DeleteArchives);
+                }
                 Vec::new()
             }
         }
@@ -402,7 +404,7 @@ impl EditReview {
                         if let Some(slot) = slot.filter(|_| act == Act::Accept) {
                             slot.live = true;
                         }
-                        self.ask = Some(Ask::Conflict(target));
+                        self.raise(Ask::Conflict(target));
                     }
                     Err(e) => self.status = Some(format!("{} {name}: {e}", act.label())),
                 }
@@ -422,7 +424,7 @@ impl EditReview {
                 match result {
                     Ok(cleared) => self.status = Some(said_cleared(archive, &cleared)),
                     Err(EditError::PendingLeft(pending)) => {
-                        self.ask = Some(Ask::Clear { pending });
+                        self.raise(Ask::Clear { pending });
                     }
                     Err(e) => self.status = Some(format!("Clear session: {e}")),
                 }
@@ -475,6 +477,13 @@ impl EditReview {
         self.review_all = false;
         self.archive = None;
         self.compare = None;
+    }
+
+    /// Every question starts here. It closes a comparison, whose button sends the same `Confirm`
+    /// and would answer the question instead.
+    fn raise(&mut self, ask: Ask) {
+        self.compare = None;
+        self.ask = Some(ask);
     }
 
     /// The open folds of an entry's diff, or of the comparison while one is shown.

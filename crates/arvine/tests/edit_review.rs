@@ -913,6 +913,101 @@ fn an_open_comparison_leaves_the_other_files_off_screen_to_the_list() {
     assert!(f.review.compare.is_some(), "{}", f.status());
 }
 
+/// "a" and "b" changed by the user in the state that offers `act`, one archive under History,
+/// and the comparison of the question about "a" loaded.
+fn comparing_one_of_two(act: Act) -> Fixture {
+    let mut f = Fixture::with(&["z"]);
+    f.act(Action::ClearSession);
+    f.act(Action::Confirm);
+    f.edit("a", Some("old\n"), Some("new\n"));
+    f.edit("b", Some("old\n"), Some("new\n"));
+    f.act(Action::Reload);
+    if act == Act::Revert {
+        f.press(Act::Accept, "a");
+        f.press(Act::Accept, "b");
+        f.act(Action::Tab(Tab::Accepted));
+    }
+    f.put("a", Some("mine\n"));
+    f.put("b", Some("mine\n"));
+    f.press(act, "a");
+    f.act(Action::Compare);
+    assert_eq!(f.compared(), ["mine"]);
+    f
+}
+
+/// The open question, by its kind and what it is about.
+fn asked(f: &Fixture) -> String {
+    match &f.review.ask {
+        Some(Ask::Conflict(target)) => format!("conflict on {}", target.name),
+        Some(Ask::Clear { pending }) => format!("clear of {pending}"),
+        Some(Ask::DeleteArchives) => "delete history".into(),
+        None => "nothing".into(),
+    }
+}
+
+/// Each listed file with what the disk holds, list by list, and the number of archives.
+fn everything(f: &mut Fixture) -> String {
+    f.act(Action::Reload);
+    let lists = [&f.review.pending, &f.review.accepted, &f.review.rejected].map(|files| {
+        let files = files.iter().map(|file| (&file.path, f.disk(&file.path)));
+        files.collect::<Vec<_>>()
+    });
+    format!("{lists:?}, archives {}", f.review.archives.len())
+}
+
+#[test]
+fn raising_a_question_closes_the_comparison() {
+    type Raise = fn(&mut Fixture);
+    let by_store: Raise = |f| {
+        // Nothing is listed as pending, so the clear runs, and the store finds a change.
+        f.edit("c", Some("old\n"), Some("new\n"));
+        f.act(Action::ClearSession);
+    };
+    // The compared act, what raises the question, and the question.
+    let cases: [(Act, Raise, &str); 5] = [
+        (Act::Reject, |f| f.press(Act::Reject, "b"), "conflict on b"),
+        (Act::Reject, |f| f.press(Act::Reject, "a"), "conflict on a"),
+        (Act::Reject, |f| f.act(Action::ClearSession), "clear of 2"),
+        (Act::Revert, by_store, "clear of 1"),
+        (
+            Act::Reject,
+            |f| f.act(Action::DeleteAllArchives),
+            "delete history",
+        ),
+    ];
+    for (act, raise, question) in cases {
+        let mut f = comparing_one_of_two(act);
+        raise(&mut f);
+        assert_eq!(asked(&f), question, "{}", f.status());
+        assert!(f.review.compare.is_none(), "{question}");
+        // Only a conflict has something to compare: no comparison opens beside the others.
+        if !question.starts_with("conflict") {
+            f.act(Action::Compare);
+            assert!(f.review.compare.is_none(), "{question}");
+            assert_eq!(asked(&f), question);
+        }
+
+        let before = everything(&mut f);
+        f.act(Action::Cancel);
+        // No button of the closed comparison is left to confirm anything.
+        f.act(Action::Confirm);
+        assert_eq!(asked(&f), "nothing", "{question}");
+        assert!(f.review.compare.is_none(), "{question}");
+        assert_eq!(everything(&mut f), before, "{question}");
+    }
+}
+
+#[test]
+fn deleting_an_empty_history_leaves_the_comparison_open() {
+    let mut f = Fixture::with(&["a"]);
+    f.put("a", Some("mine\n"));
+    f.press(Act::Reject, "a");
+    f.act(Action::Compare);
+    f.act(Action::DeleteAllArchives);
+    assert_eq!(asked(&f), "nothing");
+    assert_eq!(f.compared(), ["mine"]);
+}
+
 #[test]
 fn a_change_made_after_an_edit_that_changed_nothing_is_shown() {
     let mut f = Fixture::new();
