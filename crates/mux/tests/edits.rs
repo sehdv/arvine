@@ -204,6 +204,19 @@ fn revert_returns_to_pending_with_the_original_baseline() {
 }
 
 #[test]
+fn accepting_exactly_the_agents_version_leaves_an_unasked_reject_possible() {
+    let f = Fixture::new();
+    let (path, id) = f.edited();
+    let seen = bytes(NEW).fingerprint();
+    for seen in [None, Some(&seen)] {
+        f.store.accept(&id, seen).unwrap();
+        f.store.revert(&id, false).unwrap();
+    }
+    f.store.reject(&id, false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), OLD);
+}
+
+#[test]
 fn forced_revert_does_not_hide_the_users_change() {
     let f = Fixture::new();
     let (path, id) = f.edited();

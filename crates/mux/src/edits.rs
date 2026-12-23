@@ -122,6 +122,9 @@ impl EditStore {
         if seen.is_some_and(|seen| disk.content.fingerprint() != *seen) {
             return Err(EditError::Conflict);
         }
+        // What was not on record is not known to be the agent's, so a later reject must ask.
+        let known = entry.latest.as_ref().unwrap_or(&entry.baseline);
+        entry.outside |= store.load_content(&entry, known)? != disk.content;
         store.record(&mut entry, &disk)?;
         store.close(entry, EditState::Accepted)
     }
