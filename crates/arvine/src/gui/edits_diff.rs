@@ -44,19 +44,28 @@ fn question(ask: &Ask, state: &EditReview) -> Question {
     match ask {
         Ask::Conflict(target) => {
             let (name, verb) = (&target.name, target.act.label());
-            let differs = match target.act {
-                Act::Accept => "is no longer what was shown",
-                _ => "no longer matches what this entry recorded",
+            // Reject is also refused for an outside change while the file matches the record.
+            let (title, differs) = match target.act {
+                Act::Accept => ("This file has changed.", "is no longer what was shown"),
+                Act::Reject => (
+                    "This file has other changes.",
+                    "was also changed outside the agent's recorded edits",
+                ),
+                _ => (
+                    "This file has changed.",
+                    "no longer matches what this entry recorded",
+                ),
             };
             let then = match target.act {
                 Act::Accept => "would accept the current content, seen or not.",
                 Act::Revert => "would leave the current content and make it pending.",
-                Act::Reject | Act::Reapply => {
-                    "would replace the current content; a copy of it is kept."
+                Act::Reject => {
+                    "would undo those changes too; a copy of the current content is kept."
                 }
+                Act::Reapply => "would replace the current content; a copy of it is kept.",
             };
             Question {
-                title: "This file has changed.",
+                title,
                 text: format!("{name} {differs}. Nothing has been written. {verb} {then}"),
                 confirm: format!("{verb} anyway"),
             }
@@ -1388,6 +1397,43 @@ mod tests {
         for ask in [conflict, Ask::Clear { pending: 1 }, Ask::DeleteArchives] {
             let title = question(&ask, &all.review).title;
             assert!(title.ends_with(['.', '?']), "{title}");
+        }
+    }
+
+    #[test]
+    fn each_conflict_question_names_its_reason() {
+        let mut all = All::new(&[3]);
+        all.load();
+        fs::write(all.dir.path().join("repo/0"), "newer\n").unwrap();
+        all.decide(Act::Accept);
+        let Some(Ask::Conflict(mut target)) = all.review.ask.clone() else {
+            panic!("no conflict");
+        };
+        let changed = "This file has changed.";
+        let gone = "no longer matches what this entry recorded. Nothing has been written.";
+        let replace = "would replace the current content; a copy of it is kept.";
+        for (act, title, rest) in [
+            (
+                Act::Accept,
+                changed,
+                "is no longer what was shown. Nothing has been written. Accept would accept the current content, seen or not.".to_string(),
+            ),
+            (
+                Act::Revert,
+                changed,
+                format!("{gone} {} would leave the current content and make it pending.", Act::Revert.label()),
+            ),
+            (Act::Reapply, changed, format!("{gone} {} {replace}", Act::Reapply.label())),
+            (
+                Act::Reject,
+                "This file has other changes.",
+                "was also changed outside the agent's recorded edits. Nothing has been written. Reject would undo those changes too; a copy of the current content is kept.".to_string(),
+            ),
+        ] {
+            target.act = act;
+            let q = question(&Ask::Conflict(target.clone()), &all.review);
+            assert_eq!(q.title, title);
+            assert_eq!(q.text, format!("{} {rest}", target.name));
         }
     }
 }
