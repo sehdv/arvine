@@ -1,0 +1,618 @@
+//! On-disk record of what agents changed, file by file, so each change can be kept or undone.
+//!
+//! Layout: `<home>/review/<entry id>/` holds `entry.json` and raw content files. Content files
+//! are never rewritten, so whatever `entry.json` names is complete. Clearing moves whole entry
+//! folders to `<home>/history/<timestamp-id>/`.
+
+mod disk;
+mod model;
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::workspace::{PaneId, WorkspaceId};
+use disk::{
+    canonical, create_private_dir, read, refused, resolve, same_path, sync_parent, write_atomic,
+    DiskFile,
+};
+pub use disk::{Content, MAX_CONTENT_BYTES};
+use model::Stored;
+pub use model::*;
+
+const META: &str = "entry.json";
+/// Prefix of a folder whose deletion has begun; the next call finishes it.
+const DELETED: &str = "deleted-";
+
+/// Every call takes the store's lock, so hook processes and the app can use it at once.
+pub struct EditStore {
+    review: PathBuf,
+    history: PathBuf,
+    lock_wait: Duration,
+}
+
+impl EditStore {
+    pub fn new(home: &Path, lock_wait: Duration) -> Self {
+        Self {
+            review: home.join("review"),
+            history: home.join("history"),
+            lock_wait,
+        }
+    }
+
+    /// Call before an edit. Returns the id of the file's pending entry.
+    pub fn begin_edit(&self, context: &EditContext, path: &Path) -> Result<String> {
+        let (path, root) = resolve(path)?;
+        let store = self.open()?;
+        if let Some(mut entry) = store.pending(&path) {
+            entry.editing = true;
+            store.save(&entry)?;
+            return Ok(entry.id);
+        }
+        store.create(context, &path, &root)
+    }
+
+    /// Call after an edit. Returns None when the file has no pending entry.
+    pub fn finish_edit(&self, path: &Path) -> Result<Option<String>> {
+        let (path, _) = resolve(path)?;
+        let store = self.open()?;
+        let Some(mut entry) = store.pending(&path) else {
+            return Ok(None);
+        };
+        let disk = store.disk(&entry)?;
+        let previous = entry.latest.clone();
+        store.record(&mut entry, &disk)?;
+        entry.editing = false;
+        entry.updated_ms = store.stamp();
+        store.save(&entry)?;
+        if let Some(Stored::File(name)) = previous.filter(|p| Some(p) != entry.latest.as_ref()) {
+            if !entry.saved.contains(&name) {
+                let _ = fs::remove_file(store.dir.join(&entry.id).join(name));
+            }
+        }
+        Ok(Some(entry.id))
+    }
+
+    pub fn list(&self) -> Result<EditList> {
+        let mut store = self.open()?;
+        let all = std::mem::take(&mut store.entries);
+        let last_rejection = |e: &EditEntry| {
+            let same_file = all.iter().filter(|other| same_path(&other.path, &e.path));
+            same_file.filter_map(|other| other.rejected_ms).max() == e.rejected_ms
+        };
+        let shown = all.iter().filter(|e| match e.state {
+            EditState::Pending => store.changed(e),
+            EditState::Accepted => true,
+            EditState::Rejected => last_rejection(e),
+        });
+        let shown = shown.cloned().collect();
+        Ok(group(shown, std::mem::take(&mut store.skipped)))
+    }
+
+    /// Keeps what is on disk now.
+    pub fn accept(&self, id: &str) -> Result<()> {
+        let store = self.open()?;
+        let mut entry = store.get(id, EditState::Pending)?;
+        let disk = store.disk(&entry)?;
+        store.record(&mut entry, &disk)?;
+        store.close(entry, EditState::Accepted)
+    }
+
+    /// Restores the baseline; what was on disk becomes the proposal. With `force`, returns where
+    /// the replaced content is kept.
+    pub fn reject(&self, id: &str, force: bool) -> Result<Option<PathBuf>> {
+        let store = self.open()?;
+        let mut entry = store.get(id, EditState::Pending)?;
+        if entry.too_large() {
+            return Err(EditError::TooLarge);
+        }
+        let kept = store.swap(&mut entry, force)?;
+        entry.rejected_ms = Some(store.stamp());
+        store.close(entry, EditState::Rejected)?;
+        Ok(kept)
+    }
+
+    /// Writes a rejected proposal back and returns the entry to Pending. With `force`, returns
+    /// where the replaced content is kept.
+    pub fn reapply(&self, id: &str, force: bool) -> Result<Option<PathBuf>> {
+        let store = self.open()?;
+        let mut entry = store.get(id, EditState::Rejected)?;
+        let idle = store.idle_pending(&entry.path)?;
+        let kept = store.swap(&mut entry, force)?;
+        store.reopen(entry, idle)?;
+        Ok(kept)
+    }
+
+    /// Returns an accepted entry to Pending. Disk is never written, so `force` only waives the
+    /// check that the file is still as accepted.
+    pub fn revert(&self, id: &str, force: bool) -> Result<()> {
+        let store = self.open()?;
+        let entry = store.get(id, EditState::Accepted)?;
+        let idle = store.idle_pending(&entry.path)?;
+        let disk = store.disk(&entry)?;
+        if !force && !store.is_latest(&entry, &disk.content)? {
+            return Err(EditError::Conflict);
+        }
+        store.reopen(entry, idle)
+    }
+
+    pub fn contents(&self, id: &str) -> Result<EditContents> {
+        self.open()?.contents(id)
+    }
+
+    /// Empties the review list into a new archive, or deletes it. Unreadable entries stay.
+    pub fn clear(&self, archive: bool, include_pending: bool) -> Result<Cleared> {
+        let store = self.open()?;
+        let (pending, done): (Vec<_>, Vec<_>) = store
+            .entries
+            .iter()
+            .partition(|e| e.state == EditState::Pending);
+        let changed = pending.iter().filter(|e| store.changed(e)).count();
+        if changed > 0 && !include_pending {
+            return Err(EditError::PendingLeft(changed));
+        }
+        // An agent may be about to write these; dropping the baseline would lose the edit.
+        let (in_flight, idle): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|e| e.editing && !include_pending);
+        let moving: Vec<_> = done.into_iter().chain(idle).collect();
+        let mut cleared = Cleared {
+            archive: None,
+            in_flight: in_flight.len(),
+        };
+        if archive && !moving.is_empty() {
+            let id = format!("{}-{}", store.stamp(), random_id()?);
+            let target = self.history.join(&id);
+            create_private_dir(&target)?;
+            for entry in moving {
+                let to = target.join(&entry.id);
+                fs::rename(store.dir.join(&entry.id), &to)?;
+                sync_parent(&to);
+            }
+            cleared.archive = Some(id);
+        } else {
+            for entry in moving {
+                delete_dir(&store.dir.join(&entry.id))?;
+            }
+        }
+        Ok(cleared)
+    }
+
+    /// Archives, newest first.
+    pub fn history(&self) -> Result<Vec<Archive>> {
+        let _store = self.open()?;
+        self.archives()
+    }
+
+    /// Every entry of one archive, as it was when cleared.
+    pub fn history_open(&self, archive: &str) -> Result<EditList> {
+        let _store = self.open()?;
+        let (entries, skipped) = load(&self.archive_dir(archive)?)?;
+        Ok(group(entries, skipped))
+    }
+
+    pub fn history_contents(&self, archive: &str, id: &str) -> Result<EditContents> {
+        let store = self.open()?;
+        let dir = self.archive_dir(archive)?;
+        let (entries, skipped) = load(&dir)?;
+        let archived = Session {
+            _lock: store._lock,
+            dir,
+            entries,
+            skipped,
+        };
+        archived.contents(id)
+    }
+
+    pub fn history_delete(&self, archive: &str) -> Result<()> {
+        let _store = self.open()?;
+        delete_dir(&self.archive_dir(archive)?)
+    }
+
+    pub fn history_delete_all(&self) -> Result<()> {
+        let _store = self.open()?;
+        for archive in self.archives()? {
+            delete_dir(&self.history.join(archive.id))?;
+        }
+        Ok(())
+    }
+
+    fn archives(&self) -> Result<Vec<Archive>> {
+        let mut archives = Vec::new();
+        for id in folders(&self.history)? {
+            if id.starts_with(DELETED) {
+                let _ = fs::remove_dir_all(self.history.join(&id));
+                continue;
+            }
+            let stamp = id.split_once('-').and_then(|(ms, _)| ms.parse().ok());
+            if let Some(cleared_ms) = stamp {
+                let entries = folders(&self.history.join(&id))?.len();
+                archives.push(Archive {
+                    id,
+                    cleared_ms,
+                    entries,
+                });
+            }
+        }
+        archives.sort_by_key(|a| std::cmp::Reverse(a.cleared_ms));
+        Ok(archives)
+    }
+
+    /// Only a listed archive has a folder, so an id can never name another path.
+    fn archive_dir(&self, id: &str) -> Result<PathBuf> {
+        let known = self.archives()?.iter().any(|a| a.id == id);
+        known
+            .then(|| self.history.join(id))
+            .ok_or(EditError::NotFound)
+    }
+
+    fn open(&self) -> Result<Session> {
+        create_private_dir(&self.review)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.review.join("lock"))?;
+        let start = Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let left = self.lock_wait.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(EditError::LockTimeout);
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        let (entries, skipped) = load(&self.review)?;
+        Ok(Session {
+            _lock: lock,
+            dir: self.review.clone(),
+            entries,
+            skipped,
+        })
+    }
+}
+
+/// The store's entries as read under the lock, which is held until this is dropped.
+struct Session {
+    _lock: File,
+    dir: PathBuf,
+    entries: Vec<EditEntry>,
+    skipped: Vec<Skipped>,
+}
+
+impl Session {
+    fn get(&self, id: &str, state: EditState) -> Result<EditEntry> {
+        let entry = self.entries.iter().find(|e| e.id == id);
+        let entry = entry.ok_or(EditError::NotFound)?;
+        if entry.state != state {
+            return Err(EditError::WrongState(entry.state));
+        }
+        Ok(entry.clone())
+    }
+
+    /// The oldest one, should a crash have left two: it has the original baseline.
+    fn pending(&self, path: &Path) -> Option<EditEntry> {
+        let pending = self
+            .entries
+            .iter()
+            .filter(|e| e.state == EditState::Pending && same_path(&e.path, path));
+        pending.min_by_key(|e| e.created_ms).cloned()
+    }
+
+    /// The file's pending entry if it holds no change yet; one that does is an error.
+    fn idle_pending(&self, path: &Path) -> Result<Option<EditEntry>> {
+        match self.pending(path) {
+            Some(entry) if self.changed(&entry) => Err(EditError::AlreadyPending(entry.id)),
+            other => Ok(other),
+        }
+    }
+
+    /// A time later than any in the store, so ordering survives clock changes.
+    fn stamp(&self) -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_millis() as u64);
+        let newest = self.entries.iter().map(|e| e.updated_ms).max();
+        now.max(newest.map_or(0, |ms| ms + 1))
+    }
+
+    fn create(&self, context: &EditContext, path: &Path, root: &Path) -> Result<String> {
+        let disk = read(path)?;
+        let now = self.stamp();
+        let mut entry = EditEntry {
+            id: random_id()?,
+            path: path.to_path_buf(),
+            root: root.to_path_buf(),
+            context: context.clone(),
+            created_ms: now,
+            updated_ms: now,
+            state: EditState::Pending,
+            baseline: Stored::Absent,
+            latest: None,
+            saved: Vec::new(),
+            rejected_ms: None,
+            editing: true,
+            mode: disk.mode,
+        };
+        let dir = self.dir.join(&entry.id);
+        create_private_dir(&dir)?;
+        let stored = self.store(&entry, &disk.content).and_then(|baseline| {
+            entry.baseline = baseline;
+            self.save(&entry)
+        });
+        if let Err(e) = stored {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        Ok(entry.id)
+    }
+
+    fn save(&self, entry: &EditEntry) -> Result<()> {
+        let json = serde_json::to_vec_pretty(entry).map_err(|e| EditError::Io(e.to_string()))?;
+        let dir = self.dir.join(&entry.id);
+        write_atomic(&dir.join(META), &dir.join("tmp"), &json, None, || Ok(()))
+    }
+
+    fn store(&self, entry: &EditEntry, content: &Content) -> Result<Stored> {
+        Ok(match content {
+            Content::Absent => Stored::Absent,
+            Content::TooLarge { len, modified_ns } => Stored::TooLarge {
+                len: *len,
+                modified_ns: *modified_ns,
+            },
+            Content::Bytes(bytes) => {
+                let name = random_id()?;
+                let dir = self.dir.join(&entry.id);
+                write_atomic(&dir.join(&name), &dir.join("tmp"), bytes, None, || Ok(()))?;
+                Stored::File(name)
+            }
+        })
+    }
+
+    fn load_content(&self, entry: &EditEntry, stored: &Stored) -> Result<Content> {
+        Ok(match stored {
+            Stored::Absent => Content::Absent,
+            Stored::TooLarge { len, modified_ns } => Content::TooLarge {
+                len: *len,
+                modified_ns: *modified_ns,
+            },
+            Stored::File(name) => Content::Bytes(fs::read(self.dir.join(&entry.id).join(name))?),
+        })
+    }
+
+    fn contents(&self, id: &str) -> Result<EditContents> {
+        let entry = self.entries.iter().find(|e| e.id == id);
+        let entry = entry.ok_or(EditError::NotFound)?;
+        let proposed = entry.latest.as_ref();
+        Ok(EditContents {
+            baseline: self.load_content(entry, &entry.baseline)?,
+            proposed: proposed.map(|p| self.load_content(entry, p)).transpose()?,
+        })
+    }
+
+    /// Reads the entry's file, refusing it if a link was put in its path since.
+    fn disk(&self, entry: &EditEntry) -> Result<DiskFile> {
+        if !same_path(&canonical(&entry.path)?, &entry.path) {
+            return Err(refused(&entry.path, "the path now leads elsewhere"));
+        }
+        read(&entry.path)
+    }
+
+    fn is_latest(&self, entry: &EditEntry, content: &Content) -> Result<bool> {
+        match &entry.latest {
+            Some(latest) => Ok(self.load_content(entry, latest)? == *content),
+            None => Ok(false),
+        }
+    }
+
+    /// Makes what is on disk the entry's latest content.
+    fn record(&self, entry: &mut EditEntry, disk: &DiskFile) -> Result<()> {
+        entry.mode = disk.mode.or(entry.mode);
+        if !self.is_latest(entry, &disk.content)? {
+            entry.latest = Some(self.store(entry, &disk.content)?);
+        }
+        Ok(())
+    }
+
+    /// Whether there is anything to review. A file that cannot be read counts, so it is seen.
+    fn changed(&self, entry: &EditEntry) -> bool {
+        let differs = || -> Result<bool> {
+            let baseline = self.load_content(entry, &entry.baseline)?;
+            let edited = entry.latest.is_some() && !self.is_latest(entry, &baseline)?;
+            Ok(edited || self.disk(entry)?.content != baseline)
+        };
+        differs().unwrap_or(true)
+    }
+
+    /// Puts the other side of the entry on disk: the baseline of a pending entry, the proposal
+    /// of a rejected one. The replaced content is on record before the file is touched. The
+    /// caller saves the new state; until then a crash leaves a call that can be repeated.
+    fn swap(&self, entry: &mut EditEntry, force: bool) -> Result<Option<PathBuf>> {
+        let rejecting = entry.state == EditState::Pending;
+        let disk = self.disk(entry)?;
+        let contents = self.contents(&entry.id)?;
+        let baseline = Some(contents.baseline);
+        let (recorded, target) = if rejecting {
+            (contents.proposed, baseline)
+        } else {
+            (baseline, contents.proposed)
+        };
+        let target = target.ok_or(EditError::NotFound)?;
+        if entry.latest.is_some() && disk.content == target {
+            return Ok(None);
+        }
+        let expected = recorded.as_ref() == Some(&disk.content);
+        if !force && !expected {
+            return Err(EditError::Conflict);
+        }
+        if matches!(disk.content, Content::TooLarge { .. }) {
+            return Err(EditError::TooLarge);
+        }
+        if disk.readonly {
+            return Err(EditError::ReadOnly(entry.path.clone()));
+        }
+
+        let before = entry.clone();
+        entry.mode = disk.mode.or(entry.mode);
+        let replaced = match (expected, rejecting) {
+            (false, _) => self.store(entry, &disk.content)?,
+            (true, true) => entry.latest.clone().unwrap_or(Stored::Absent),
+            (true, false) => entry.baseline.clone(),
+        };
+        if rejecting {
+            entry.latest = Some(replaced.clone());
+        }
+        let mut kept = None;
+        if let (true, Stored::File(name)) = (force, replaced) {
+            kept = Some(self.dir.join(&entry.id).join(&name));
+            entry.saved.push(name);
+        }
+        self.save(entry)?;
+        if let Err(e) = self.put(entry, &disk.content, &target) {
+            let _ = self.save(&before);
+            return Err(e);
+        }
+        Ok(kept)
+    }
+
+    /// Writes or deletes the entry's file, unless it stopped being `expected` meanwhile.
+    fn put(&self, entry: &EditEntry, expected: &Content, target: &Content) -> Result<()> {
+        let path = &entry.path;
+        let unchanged = || {
+            let same = self.disk(entry)?.content == *expected;
+            same.then_some(()).ok_or(EditError::Conflict)
+        };
+        match target {
+            Content::TooLarge { .. } => Err(EditError::TooLarge),
+            Content::Absent => {
+                unchanged()?;
+                fs::remove_file(path)?;
+                sync_parent(path);
+                Ok(())
+            }
+            Content::Bytes(bytes) => {
+                if let Some(folder) = path.parent() {
+                    fs::create_dir_all(folder)?;
+                }
+                let tmp = path.with_file_name(format!(".review-{}.tmp", entry.id));
+                write_atomic(path, &tmp, bytes, entry.mode, unchanged)
+            }
+        }
+    }
+
+    /// Saves the review decision. If an edit is under way, its baseline is taken now, because
+    /// its begin_edit came before the decision.
+    fn close(&self, mut entry: EditEntry, state: EditState) -> Result<()> {
+        let editing = std::mem::take(&mut entry.editing);
+        entry.state = state;
+        entry.updated_ms = self.stamp();
+        self.save(&entry)?;
+        if editing {
+            // The decision is saved; failing here must not report it as failed.
+            let _ = self.create(&entry.context, &entry.path, &entry.root);
+        }
+        Ok(())
+    }
+
+    /// Returns the entry to Pending, in place of the file's idle pending entry.
+    fn reopen(&self, mut entry: EditEntry, idle: Option<EditEntry>) -> Result<()> {
+        entry.state = EditState::Pending;
+        entry.updated_ms = self.stamp();
+        entry.editing = idle.as_ref().is_some_and(|i| i.editing);
+        self.save(&entry)?;
+        match idle {
+            // It keeps content the user may want back.
+            Some(mut idle) if !idle.saved.is_empty() => {
+                idle.state = EditState::Accepted;
+                self.save(&idle)
+            }
+            Some(idle) => delete_dir(&self.dir.join(idle.id)),
+            None => Ok(()),
+        }
+    }
+}
+
+fn group(mut entries: Vec<EditEntry>, skipped: Vec<Skipped>) -> EditList {
+    entries.sort_by_key(|e| std::cmp::Reverse(e.updated_ms));
+    let mut list = EditList {
+        skipped,
+        ..EditList::default()
+    };
+    for entry in entries {
+        match entry.state {
+            EditState::Pending => list.pending.push(entry),
+            EditState::Accepted => list.accepted.push(entry),
+            EditState::Rejected => list.rejected.push(entry),
+        }
+    }
+    list
+}
+
+/// Reads every entry folder in `dir`; the ones that cannot be trusted are reported, not touched.
+fn load(dir: &Path) -> Result<(Vec<EditEntry>, Vec<Skipped>)> {
+    let (mut entries, mut skipped) = (Vec::new(), Vec::new());
+    for name in folders(dir)? {
+        let path = dir.join(&name);
+        if name.starts_with(DELETED) {
+            let _ = fs::remove_dir_all(&path);
+            continue;
+        }
+        match load_entry(&path, &name) {
+            Ok(entry) => entries.push(entry),
+            Err(reason) => skipped.push(Skipped { path, reason }),
+        }
+    }
+    Ok((entries, skipped))
+}
+
+fn load_entry(dir: &Path, name: &str) -> std::result::Result<EditEntry, String> {
+    let json = fs::read(dir.join(META)).map_err(|e| format!("{META}: {e}"))?;
+    let entry: EditEntry = serde_json::from_slice(&json).map_err(|e| format!("{META}: {e}"))?;
+    if entry.id != name || !entry.root.is_absolute() || !entry.path.starts_with(&entry.root) {
+        return Err(format!("{META}: id or path does not fit"));
+    }
+    for stored in [Some(&entry.baseline), entry.latest.as_ref()] {
+        if let Some(Stored::File(file)) = stored {
+            // Names are ours: hex only, so one can never lead to another folder.
+            let ours = file.bytes().all(|b| b.is_ascii_hexdigit());
+            if !ours || !dir.join(file).is_file() {
+                return Err(format!("content {file} is missing"));
+            }
+        }
+    }
+    Ok(entry)
+}
+
+fn folders(dir: &Path) -> Result<Vec<String>> {
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut names = Vec::new();
+    for item in read {
+        let item = item?;
+        if item.file_type()?.is_dir() {
+            names.extend(item.file_name().into_string().ok());
+        }
+    }
+    Ok(names)
+}
+
+/// Renames first, so a deletion cut short never leaves half an entry under its own name.
+fn delete_dir(dir: &Path) -> Result<()> {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let doomed = dir.with_file_name(format!("{DELETED}{name}"));
+    fs::rename(dir, &doomed)?;
+    Ok(fs::remove_dir_all(&doomed)?)
+}
+
+fn random_id() -> Result<String> {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes).map_err(|e| EditError::Io(format!("random id: {e}")))?;
+    Ok(format!("{:016x}", u64::from_ne_bytes(bytes)))
+}
