@@ -11,6 +11,7 @@ mod menu;
 mod mouse;
 use mouse::wire_pane_mouse;
 mod overview;
+mod pane_diffs;
 mod pane_header;
 mod pane_io;
 mod panels;
@@ -19,6 +20,7 @@ mod rename;
 mod resize;
 mod ring;
 mod settings_overlay;
+mod sheen;
 mod terminal_element;
 mod tooltips;
 mod wiring;
@@ -99,7 +101,7 @@ pub(super) struct ArvineView {
     last_rss_refresh: Instant,
     last_rss_bytes: u64,
     pub(super) last_activity: BTreeMap<PaneId, Instant>,
-    pulse: ring::Pulse,
+    pane_diffs: pane_diffs::PaneDiffs,
     pub(super) cached_snapshots: BTreeMap<PaneId, (u64, Arc<ScreenSnapshot>)>,
     pub(super) palette_query: String,
     pub(super) palette_selected: usize,
@@ -232,10 +234,6 @@ impl ArvineView {
         })
         .detach();
 
-        // A restored window redraws, which restarts the ring pulse.
-        cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
-            .detach();
-
         cx.observe_window_activation(window, |this, window, _cx| {
             if window.is_window_active() {
                 this.git_focus_gained = true;
@@ -278,7 +276,7 @@ impl ArvineView {
             last_rss_refresh: Instant::now(),
             last_rss_bytes: process_rss_bytes().unwrap_or(0),
             last_activity: BTreeMap::new(),
-            pulse: Default::default(),
+            pane_diffs: Default::default(),
             canvas_scroll: gpui::ScrollHandle::new(),
             overview_scroll: gpui::ScrollHandle::new(),
             cached_snapshots: BTreeMap::new(),
@@ -471,12 +469,14 @@ impl ArvineView {
                 dirty |= mgr.set_workspace_prs(id, Vec::new());
             }
         }
+        dirty |= self.pane_diffs.take_changed();
         if git_refresh_due(self.git_last, active, self.git_focus_gained, now) {
             let target = active.and_then(|id| mgr.workspace(id).map(|w| (id, w.cwd.clone())));
             if let Some((id, cwd)) = target {
                 self.git_last = Some((id, now));
                 self.git_focus_gained = false;
                 dirty |= self.pr_diffs.retry_failed();
+                self.refresh_pane_diffs(mgr.workspace(id));
                 let bg_mgr = Arc::clone(&self.manager);
                 let git_gen = Arc::clone(&self.git_gen);
                 let gen = git_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1185,6 +1185,7 @@ impl ArvineView {
                             dot_color,
                             scrollback,
                             is_zoomed,
+                            diff: self.pane_diff(ws_id, pid),
                         },
                         cx,
                     ))
@@ -1255,7 +1256,6 @@ impl Render for ArvineView {
         }
 
         self.sync_pages();
-        self.sync_pulse(&workspaces, window.is_visible(), cx);
         self.sync_pr_diffs(active_ws.as_ref(), cx);
 
         let peek = self.wiring.tab.shown();
@@ -1298,7 +1298,7 @@ impl Render for ArvineView {
                         .flex()
                         .items_center()
                         .gap(Space::xs())
-                        .child(icons::icon(icons::PLUS, 14., t.text_primary()))
+                        .child(icons::icon(icons::PLUS, 14., t.icon()))
                         .child("New workspace"),
                 )
                 .child(format!(

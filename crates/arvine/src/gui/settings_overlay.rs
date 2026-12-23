@@ -1,10 +1,12 @@
 use std::time::Instant;
 
-use arvine_mux::review::ReviewMode;
+use arvine_mux::review::{PendingReview, ReviewMode};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window};
 
+use super::sheen::{scroll_sheen, sheen};
 use crate::gui::{icons, panels, tooltips, ArvineView, STATUS_BAR_PX};
 use crate::shortcuts::{leader_hint, leader_live};
+use crate::terminal_input::AppShortcut;
 use crate::theme::{save_ui_prefs, Appearance, GlassStyle, Radius, Space, Theme};
 
 /// Selectable row with a state dot; the house toggle.
@@ -40,15 +42,7 @@ fn mode_row(
                 .flex_row()
                 .items_center()
                 .gap(Space::sm())
-                .child(icons::icon(
-                    icon,
-                    12.,
-                    if active {
-                        t.text_primary()
-                    } else {
-                        t.text_muted()
-                    },
-                ))
+                .child(icons::icon(icon, 12., t.icon()))
                 .child(
                     div()
                         .text_xs()
@@ -189,6 +183,7 @@ impl ArvineView {
             .justify_between()
             .text_xs()
             .text_color(t.text_muted())
+            .child(sheen(px(0.), t.light))
             .child(
                 div()
                     .flex()
@@ -230,6 +225,7 @@ impl ArvineView {
                             .child(panels::render_layered_glass_icon(t, 16.0))
                             .child("View"),
                     )
+                    .child(self.code_peek_button(cx))
                     .child(status_left),
             )
             .child(if leader_live(self.leader_armed, Instant::now()) {
@@ -238,6 +234,49 @@ impl ArvineView {
                 crate::shortcuts::status_hint()
             })
             .into_any_element()
+    }
+
+    fn code_peek_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let shown = self.wiring.tab.shown();
+        let pending = {
+            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            pending_files(mgr.reviews())
+        };
+        div()
+            .id("status-peek-btn")
+            .px(Space::xs())
+            .h(px(24.))
+            .flex_shrink_0()
+            .rounded(Radius::sm())
+            .bg(if shown {
+                t.bg_card_active()
+            } else {
+                t.bg_card()
+            })
+            .border_1()
+            .border_color(if shown { t.border_focus() } else { t.border() })
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(Space::xs())
+            .cursor_pointer()
+            .tooltip(tooltips::tip(
+                t,
+                crate::shortcuts::tip("Code Peek", Some(AppShortcut::CodePeek)),
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_peek(cx);
+                }),
+            )
+            .child(icons::code_peek(14.0))
+            .child("Code Peek")
+            .when(pending > 0, |el| {
+                el.child(div().text_color(t.text_muted()).child(pending.to_string()))
+            })
     }
 
     fn view_section(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -472,6 +511,7 @@ impl ArvineView {
             .gap(Space::md())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(scroll_sheen(Radius::lg() - px(1.), t.light))
             .child(
                 div()
                     .pb(Space::xs())
@@ -511,7 +551,7 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .child(icons::icon(icons::CLOSE, 12., t.text_muted())),
+                            .child(icons::icon(icons::CLOSE, 12., t.icon())),
                     ),
             )
             .child(self.view_section(cx));
@@ -544,5 +584,48 @@ impl ArvineView {
             )
             .child(card)
             .into_any_element()
+    }
+}
+
+/// Files still waiting for a verdict across every queued review.
+fn pending_files<'a>(reviews: impl Iterator<Item = &'a PendingReview>) -> usize {
+    reviews
+        .flat_map(|r| r.files.iter().filter(|f| !r.verdicts.contains_key(&f.path)))
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arvine_mux::review::{FileVerdict, ReviewFile, ReviewKind};
+
+    fn review(files: &[&str], decided: &[&str]) -> PendingReview {
+        PendingReview {
+            id: 0,
+            ws_id: 1,
+            pane_id: 2,
+            cwd: "repo".into(),
+            kind: ReviewKind::GitCommit,
+            argv: Vec::new(),
+            files: files
+                .iter()
+                .map(|p| ReviewFile {
+                    path: (*p).to_string(),
+                })
+                .collect(),
+            snapshot: String::new(),
+            verdicts: decided
+                .iter()
+                .map(|p| ((*p).to_string(), FileVerdict::Approved))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn pending_counts_undecided_files_across_reviews() {
+        assert_eq!(pending_files([].into_iter()), 0);
+        let reviews = [review(&["a", "b"], &["a"]), review(&["c"], &[])];
+        assert_eq!(pending_files(reviews.iter()), 2);
+        assert_eq!(pending_files([review(&["a"], &["a"])].iter()), 0);
     }
 }

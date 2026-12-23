@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use gpui::{prelude::*, px, svg, AssetSource, Rgba, SharedString, Svg};
+use gpui::{img, prelude::*, px, svg, AssetSource, Img, Rgba, SharedString, Svg};
 
 use crate::theme::Theme;
 
@@ -10,12 +10,25 @@ macro_rules! icons {
     ($($name:ident = $file:literal,)*) => {
         $(pub const $name: &str = concat!("icons/", $file, ".svg");)*
 
-        const ALL: &[(&str, &[u8])] = &[$((
-            $name,
-            include_bytes!(concat!("../../assets/icons/", $file, ".svg")),
-        )),*];
+        const ALL: &[(&str, &[u8])] = &[
+            $((
+                $name,
+                include_bytes!(concat!("../../assets/icons/", $file, ".svg")),
+            ),)*
+            (CODE_PEEK_PNG, include_bytes!("../../assets/icons/code-peek.png")),
+            ("icons/sheen.png", SHEEN_PNG_BYTES),
+            ("icons/sheen-light.png", SHEEN_LIGHT_PNG_BYTES),
+        ];
     };
 }
+
+/// Pre-coloured raster of `CODE_PEEK`.
+const CODE_PEEK_PNG: &str = "icons/code-peek.png";
+
+/// Pointer highlight sprite, painted by `gui/sheen.rs`.
+pub const SHEEN_PNG_BYTES: &[u8] = include_bytes!("../../assets/icons/sheen.png");
+/// The same sprite in orange, for the light theme where white does not show.
+pub const SHEEN_LIGHT_PNG_BYTES: &[u8] = include_bytes!("../../assets/icons/sheen-light.png");
 
 icons! {
     ARROW_LEFT = "arrow-left",
@@ -48,7 +61,6 @@ icons! {
     SETTINGS = "settings",
     SIDEBAR = "panel-left",
     SOLID = "square",
-    SPARKLES = "sparkles",
     SPLIT_DOWN = "rows-2",
     SPLIT_RIGHT = "columns-2",
     SYNC = "arrow-left-right",
@@ -84,6 +96,11 @@ pub fn icon(path: &'static str, size: f32, color: Rgba) -> Svg {
         .text_color(color)
 }
 
+/// The pre-coloured code peek icon, square.
+pub fn code_peek(size: f32) -> Img {
+    img(CODE_PEEK_PNG).size(px(size)).flex_shrink_0()
+}
+
 /// Icon for a repo path, chosen by name; a trailing slash marks a folder.
 fn file_kind(path: &str) -> &'static str {
     if path.ends_with('/') {
@@ -107,18 +124,9 @@ fn file_kind(path: &str) -> &'static str {
     }
 }
 
-/// The type icon shown before a file path, tinted by type.
+/// The type icon shown before a file path.
 pub fn file_icon(t: Theme, path: &str) -> Svg {
-    let kind = file_kind(path);
-    let color = match kind {
-        FILE_CODE => t.diff_hunk(),
-        FILE_TEXT => t.text_secondary(),
-        FILE_CONFIG | FOLDER => t.warm_yellow(0xff),
-        FILE_IMAGE => t.diff_add(),
-        FILE_SCRIPT => t.warm_orange(0xff),
-        _ => t.text_muted(),
-    };
-    icon(kind, 12.0, color)
+    icon(file_kind(path), 12.0, t.icon())
 }
 
 #[cfg(test)]
@@ -127,12 +135,34 @@ mod tests {
 
     #[test]
     fn every_icon_resolves_to_an_svg() {
-        for (path, _) in ALL {
+        for (path, _) in ALL.iter().filter(|(path, _)| path.ends_with(".svg")) {
             let bytes = Assets.load(path).expect("load").expect("embedded");
             assert!(bytes.starts_with(b"<svg"), "{path}");
         }
         assert_eq!(Assets.list("icons/").expect("list").len(), ALL.len());
         assert!(Assets.load("icons/nope.svg").expect("load").is_none());
+    }
+
+    #[test]
+    fn code_peek_png_is_embedded_at_64px() {
+        let bytes = Assets.load(CODE_PEEK_PNG).expect("load").expect("embedded");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(bytes[16..24], [0, 0, 0, 64, 0, 0, 0, 64]);
+    }
+
+    #[test]
+    fn file_icons_of_every_kind_share_the_icon_tint() {
+        for light in [false, true] {
+            let mut t = Theme::from_frosted(false);
+            t.light = light;
+            for path in [
+                "a.rs", "a.md", "a.toml", "a.png", "a.lock", "a.sh", "a", "dir/",
+            ] {
+                let mut mark = file_icon(t, path);
+                let color = mark.style().text.color;
+                assert_eq!(color, Some(t.icon().into()), "{path}");
+            }
+        }
     }
 
     #[test]

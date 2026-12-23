@@ -2,6 +2,7 @@ use arvine_mux::review::ReviewMode;
 use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
+use super::sheen::{scroll_sheen, sheen};
 use crate::gui::icons;
 use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Section};
 use crate::gui::panels::render_arvine_mark;
@@ -225,15 +226,7 @@ impl ArvineView {
                 })
                 .cursor_pointer()
                 .tooltip(tip_shortcut(t, label, shortcut))
-                .child(icons::icon(
-                    path,
-                    14.,
-                    if active {
-                        t.text_primary()
-                    } else {
-                        t.text_secondary()
-                    },
-                ))
+                .child(icons::icon(path, 14., t.icon()))
         };
         let (crumb, agent) = match active_ws {
             Some(w) => {
@@ -275,6 +268,7 @@ impl ArvineView {
             .flex_row()
             .items_center()
             .justify_between()
+            .child(sheen(px(0.), t.light))
             .child(
                 div()
                     .flex()
@@ -568,6 +562,7 @@ impl ArvineView {
             .flex_col()
             .gap(px(2.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(scroll_sheen(Radius::lg() - px(1.), t.light))
             .child(
                 div()
                     .px(Space::sm())
@@ -667,15 +662,7 @@ impl ArvineView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icons::icon(
-                                            path,
-                                            14.,
-                                            if live {
-                                                t.warm_orange(0xff)
-                                            } else {
-                                                t.text_muted()
-                                            },
-                                        )),
+                                        .child(icons::icon(path, 14., t.icon())),
                                 )
                                 .child(label)
                                 .when(live, |el| {
@@ -701,13 +688,13 @@ impl ArvineView {
                                     cx.notify();
                                 }
                             }))
-                            .child(icons::icon(icons::CHEVRON_RIGHT, 12., t.text_muted()))
+                            .child(icons::icon(icons::CHEVRON_RIGHT, 12., t.icon()))
                             .when(self.show_review_flyout, |el| {
                                 el.child(self.render_review_flyout(cx))
                             })
                         })
                         .when(matches!(item, MenuItem::NewWorktree), |el| {
-                            el.child(icons::icon(icons::CHEVRON_RIGHT, 12., t.text_muted()))
+                            el.child(icons::icon(icons::CHEVRON_RIGHT, 12., t.icon()))
                                 .when(self.worktree_input.is_some(), |el| {
                                     el.child(self.render_worktree_flyout())
                                 })
@@ -776,7 +763,7 @@ impl ArvineView {
                     }),
                 )
                 .child(div().w(px(14.)).when(t.review_mode == mode, |el| {
-                    el.child(icons::icon(icons::CHECK, 12., t.text_primary()))
+                    el.child(icons::icon(icons::CHECK, 12., t.icon()))
                 }))
                 .child(label)
         });
@@ -793,6 +780,7 @@ impl ArvineView {
             .border_color(t.border_focus())
             .flex()
             .flex_col()
+            .child(sheen(Radius::lg() - px(1.), t.light))
             .children(rows);
         beside_row(flyout)
     }
