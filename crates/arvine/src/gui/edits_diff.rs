@@ -98,13 +98,9 @@ fn question(ask: &Ask, state: &EditReview) -> Question {
 }
 
 /// Says what the two sides of a comparison are.
-fn comparison(target: &Target) -> String {
-    let was = match target.act {
-        Act::Accept => "what was shown",
-        _ => "what this entry recorded",
-    };
+fn comparison(target: &Target, left: &str) -> String {
     let name = visible(&target.name);
-    format!("{name}: left is {was}, right is what is on disk now.")
+    format!("{name}: left is {left}, right is what is on disk now.")
 }
 
 /// The status messages as drawn; they name files.
@@ -979,7 +975,7 @@ pub(super) fn render(state: &EditReview, t: Theme, cx: &mut Context<ArvineView>)
         let confirm = format!("{} anyway", target.act.label());
         let (no, yes) = (Action::Cancel, Action::Confirm);
         out = out.child(
-            asking(comparison(target))
+            asking(comparison(target, compare.left()))
                 .child(pill(t, "cmp-no", "Close", None, false, no, cx))
                 .child(pill(t, "cmp-yes", confirm, None, false, yes, cx)),
         );
@@ -1482,7 +1478,7 @@ mod tests {
             target.name = name.into();
             let asked = question(&Ask::Conflict(target.clone()), &all.review).text;
             assert!(asked.starts_with(&format!("{drawn} is no ")), "{asked}");
-            let said = comparison(&target);
+            let said = comparison(&target, "what was shown");
             assert!(said.starts_with(&format!("{drawn}: left")), "{said}");
             all.review.say(format!("Accepted {name}"));
             assert_eq!(status_lines(&all.review), [format!("Accepted {drawn}")]);

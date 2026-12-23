@@ -118,7 +118,7 @@ pub enum Ask {
     DeleteArchives,
 }
 
-/// What an entry recorded or, for an accept, what was shown (old) against what is on disk (new).
+/// What an entry recorded, what was shown or the original (old) against what is on disk (new).
 #[derive(Debug)]
 pub struct Compare {
     pub target: Target,
@@ -127,9 +127,22 @@ pub struct Compare {
     /// See [`EditReview::loaded_diff`].
     pub number: u64,
     pub open: HashSet<usize>,
+    /// The left side is the original; false while loading.
+    original: bool,
     /// The disk side.
     seen: Option<Seen>,
     seq: u64,
+}
+
+impl Compare {
+    /// What the left side is.
+    pub fn left(&self) -> &'static str {
+        match self.target.act {
+            _ if self.original => "the original",
+            Act::Accept => "what was shown",
+            _ => "what this entry recorded",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -410,11 +423,17 @@ impl EditReview {
                 }
                 self.settled()
             }
-            Done::Compared { seq, diff, seen } => {
+            Done::Compared {
+                seq,
+                original,
+                diff,
+                seen,
+            } => {
                 let number = self.next_seq();
                 if let Some(compare) = self.compare.as_mut().filter(|c| c.seq == seq) {
                     compare.diff = Some(Arc::new(diff));
                     compare.number = number;
+                    compare.original = original;
                     compare.seen = seen;
                 }
                 Vec::new()
@@ -704,6 +723,7 @@ impl EditReview {
             diff: None,
             number: 0,
             open: HashSet::new(),
+            original: false,
             seen: None,
             seq,
         });

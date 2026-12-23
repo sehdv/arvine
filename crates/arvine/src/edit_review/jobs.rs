@@ -98,6 +98,8 @@ pub enum Done {
     },
     Compared {
         seq: u64,
+        /// The left side is the original.
+        original: bool,
         diff: Diff,
         /// The disk side; None if the comparison failed.
         seen: Option<Seen>,
@@ -165,18 +167,26 @@ pub fn run(job: Job, store: &EditStore) -> Done {
             let sides = contents.and_then(|c| {
                 let disk = read_disk(&path)?;
                 let shown = target.seen.and_then(|s| s.content);
+                // None is the original.
                 let old = match target.act {
                     // Never shown: all of the change is new to the user.
-                    Act::Accept => shown.map_or(c.baseline, Arc::unwrap_or_clone),
-                    Act::Reapply => c.baseline,
+                    Act::Accept => shown.map(Arc::unwrap_or_clone),
+                    Act::Reapply => None,
                     // Refused for a change between edits, which the record already holds.
-                    Act::Reject if c.proposed.as_ref() == Some(&disk) => c.baseline,
-                    _ => c.proposed.unwrap_or(c.baseline),
+                    Act::Reject if c.proposed.as_ref() == Some(&disk) => None,
+                    _ => c.proposed,
                 };
-                Ok((old, disk))
+                let original = old.is_none();
+                Ok((original, (old.unwrap_or(c.baseline), disk)))
             });
-            let (diff, seen) = compared(sides);
-            Done::Compared { seq, diff, seen }
+            let original = sides.as_ref().is_ok_and(|s| s.0);
+            let (diff, seen) = compared(sides.map(|s| s.1));
+            Done::Compared {
+                seq,
+                original,
+                diff,
+                seen,
+            }
         }
         Job::Clear {
             archive,
@@ -429,6 +439,14 @@ mod tests {
     use super::{run, Act, Done, Job, Seen, Target};
     use crate::edit_review::{Action, Ask, EditReview};
 
+    fn context() -> EditContext {
+        EditContext {
+            agent: "agent".into(),
+            workspace: 1,
+            pane: 2,
+        }
+    }
+
     #[test]
     fn a_later_change_is_compared_with_the_recorded_result() {
         let dir = tempfile::tempdir().unwrap();
@@ -476,12 +494,21 @@ mod tests {
 
     impl Entry {
         fn new(act: Act) -> Self {
+            Self::with(act, true)
+        }
+
+        /// Without `recorded`, the agent's edit is begun and never finished.
+        fn with(act: Act, recorded: bool) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = EditStore::new(&dir.path().join("home"), Duration::from_secs(20));
             let id = String::new();
             let mut new = Self { dir, store, id };
             new.put(Some("old\n"));
-            new.id = new.agent_writes("new\n");
+            new.id = if recorded {
+                new.agent_writes("new\n")
+            } else {
+                new.store.begin_edit(&context(), &new.path()).unwrap()
+            };
             match act {
                 Act::Reapply => drop(new.store.reject(&new.id, false).unwrap()),
                 Act::Revert => new.store.accept(&new.id, None).unwrap(),
@@ -513,14 +540,9 @@ mod tests {
 
         fn agent_writes_to(&self, name: &str, text: &str) -> String {
             let path = self.dir.path().join(name);
-            let context = EditContext {
-                agent: "agent".into(),
-                workspace: 1,
-                pane: 2,
-            };
-            let id = self.store.begin_edit(&context, &path).unwrap();
+            let id = self.store.begin_edit(&context(), &path).unwrap();
             fs::write(&path, text).unwrap();
-            self.store.finish_edit(&context, &path).unwrap();
+            self.store.finish_edit(&context(), &path).unwrap();
             id
         }
 
@@ -552,6 +574,65 @@ mod tests {
                 Done::Acted { result, .. } => result.map(drop),
                 done => panic!("{done:?}"),
             }
+        }
+    }
+
+    /// What was seen of the result when the act was tried.
+    #[derive(Debug, Clone, Copy)]
+    enum Shown {
+        Nothing,
+        Counts,
+        Text,
+    }
+
+    #[test]
+    fn a_comparison_says_when_its_left_side_is_the_original() {
+        // The left side's text and its name.
+        let original = ("old", "the original");
+        let entry = ("new", "what this entry recorded");
+        // Act, seen before, whether the result was recorded, on disk at the comparison.
+        for (act, shown, recorded, disk, (left, said)) in [
+            (
+                Act::Accept,
+                Shown::Text,
+                true,
+                "mine\n",
+                ("new", "what was shown"),
+            ),
+            (Act::Accept, Shown::Counts, true, "mine\n", original),
+            (Act::Accept, Shown::Nothing, true, "mine\n", original),
+            (Act::Reject, Shown::Nothing, true, "mine\n", entry),
+            // The disk is as recorded: refused for a change between edits.
+            (Act::Reject, Shown::Nothing, true, "new\n", original),
+            (Act::Reject, Shown::Nothing, false, "mine\n", original),
+            (Act::Revert, Shown::Nothing, true, "mine\n", entry),
+            (Act::Reapply, Shown::Nothing, true, "mine\n", original),
+        ] {
+            let case = format!("{act:?}, {shown:?}, {recorded}, {disk:?}");
+            let fixture = Entry::with(act, recorded);
+            let seen = match shown {
+                Shown::Nothing => None,
+                Shown::Counts => fixture.compare(act).map(|s| Seen { content: None, ..s }),
+                Shown::Text => fixture.compare(act),
+            };
+            fixture.put(Some(disk));
+            let mut review = EditReview::new(true, true);
+            let mut jobs = review.handle(Action::Reload);
+            while let Some(job) = jobs.pop() {
+                jobs.extend(review.finish(run(job, &fixture.store)));
+            }
+            review.ask = Some(Ask::Conflict(fixture.target(act, seen)));
+            for job in review.handle(Action::Compare) {
+                review.finish(run(job, &fixture.store));
+            }
+
+            let compare = review.compare.expect(&case);
+            assert_eq!(compare.left(), said, "{case}");
+            let Some(Ok(FileDiff::Text(text))) = compare.diff.as_deref() else {
+                panic!("{case}: no diff");
+            };
+            let first = text.pair(0).and_then(|(old, ..)| old).unwrap();
+            assert_eq!(first.text, left, "{case}");
         }
     }
 
