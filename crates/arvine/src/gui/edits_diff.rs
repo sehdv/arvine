@@ -21,7 +21,7 @@ use super::edits::{acts, PeekView};
 use super::pr_list::badge;
 use super::tooltips::tip;
 use super::wiring::Wiring;
-use super::{icons, ArvineView};
+use super::{edits_rail, icons, ArvineView};
 use crate::edit_review::{Act, Action, Ask, Diff, EditReview, File, Tab};
 use crate::theme::{Radius, Space, Theme};
 
@@ -743,30 +743,34 @@ fn pill(
 
 /// Type icon, path in the colour of its status, and counts if it has lines.
 fn title<T>(file: &TreeFile<T>, lines: bool, t: Theme) -> Div {
-    let (path, colour) = match &file.status {
-        FileStatus::Added => (file.path.clone(), t.diff_add()),
-        FileStatus::Modified => (file.path.clone(), t.warm_orange(0xff)),
-        FileStatus::Deleted => (file.path.clone(), t.diff_del()),
-        FileStatus::Renamed { from } => (format!("{from} → {}", file.path), t.warm_orange(0xff)),
-    };
-    let count = |colour: Rgba, text: String| div().flex_shrink_0().text_color(colour).child(text);
     div()
         .flex()
         .items_center()
         .gap(Space::sm())
         .child(icons::file_icon(t, &file.path))
-        .child(
-            div()
-                .min_w(px(0.))
-                .truncate()
-                .font_family(CODE_FONT)
-                .text_color(colour)
-                .child(path),
-        )
-        .when(lines, |el| {
-            el.child(count(t.diff_add(), format!("+{}", file.added)))
-                .child(count(t.diff_del(), format!("-{}", file.removed)))
-        })
+        .children(title_texts(file, lines, t))
+}
+
+/// The path, both of them if renamed, then the counts.
+fn title_texts<T>(file: &TreeFile<T>, lines: bool, t: Theme) -> Vec<Div> {
+    let path = match &file.status {
+        FileStatus::Renamed { from } => format!("{from} → {}", file.path),
+        _ => file.path.clone(),
+    };
+    let path = div()
+        .min_w(px(0.))
+        .truncate()
+        .font_family(CODE_FONT)
+        .text_color(edits_rail::name_look(&file.status, t).0)
+        .child(path);
+    let mut texts = vec![path];
+    if lines {
+        let count =
+            |colour: Rgba, text: String| div().flex_shrink_0().text_color(colour).child(text);
+        texts.push(count(t.file_added(), format!("+{}", file.added)));
+        texts.push(count(t.file_deleted(), format!("-{}", file.removed)));
+    }
+    texts
 }
 
 /// The row that starts a file in review-all.
@@ -1193,6 +1197,49 @@ mod tests {
         };
         assert!(!large.has_lines());
         assert!(Section::default().has_lines());
+    }
+
+    #[test]
+    fn the_title_has_the_list_colours_of_its_status_never_struck_through() {
+        let renamed = FileStatus::Renamed { from: "a".into() };
+        for light in [false, true] {
+            let mut t = Theme::from_frosted(false);
+            t.light = light;
+            for status in [
+                FileStatus::Added,
+                FileStatus::Modified,
+                FileStatus::Deleted,
+                renamed.clone(),
+            ] {
+                let file = TreeFile {
+                    repo: "repo".into(),
+                    worktree: "main".into(),
+                    path: "b".into(),
+                    status,
+                    added: 3,
+                    removed: 2,
+                    item: (),
+                };
+                let name = edits_rail::name_look(&file.status, t).0;
+                for (lines, colours) in [
+                    (false, vec![name]),
+                    (true, vec![name, t.file_added(), t.file_deleted()]),
+                ] {
+                    let texts = title_texts(&file, lines, t).into_iter();
+                    let got: Vec<_> = texts
+                        .map(|mut text| {
+                            let style = &text.style().text;
+                            (style.color, style.strikethrough)
+                        })
+                        .collect();
+                    let want: Vec<_> = colours
+                        .into_iter()
+                        .map(|c| (Some(c.into()), None))
+                        .collect();
+                    assert_eq!(got, want, "{:?} light={light} lines={lines}", file.status);
+                }
+            }
+        }
     }
 
     /// Ten rows and a half.
