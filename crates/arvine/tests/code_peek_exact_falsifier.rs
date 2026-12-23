@@ -62,6 +62,8 @@ mod gui {
     pub struct Shown {
         pub change: String,
         pub notes: Vec<String>,
+        /// Rows said not to be shown.
+        pub hidden: usize,
         /// Old text, new text, tinted.
         pub rows: Vec<(Option<String>, Option<String>, bool)>,
     }
@@ -79,6 +81,7 @@ mod gui {
         let file = |f: code_peek_diff::FileView| Shown {
             change: format!("{:?}", f.change),
             notes: f.notes,
+            hidden: f.hidden,
             rows: f
                 .rows
                 .into_iter()
@@ -592,4 +595,43 @@ fn a_merge_with_unreadable_flags_has_no_preview() {
     let snapshot = format!("local {}", git(dir.path(), &["rev-parse", "HEAD"]));
     let got = gui::merge(dir.path(), &words("gh pr merge -sd 5"), &snapshot);
     assert!(got.is_err(), "{got:?}");
+}
+
+/// `a` holds 1500 lines and moved to `b`, which gains `added` lines ahead of line `at`; the
+/// review lists `a` as its own file. Lines of `a` shown, and lines said not to be shown.
+fn old_path_of_a_grown_move(added: usize, at: usize) -> (usize, usize) {
+    let old: Vec<String> = (0..1500).map(|i| format!("line {i}\n")).collect();
+    let more: String = (0..added).map(|i| format!("more {i}\n")).collect();
+    let dir = repo_with(&[("a", old.concat().as_bytes())]);
+    let repo = dir.path();
+    git(repo, &["config", "diff.renames", "false"]);
+    git(repo, &["mv", "a", "b"]);
+    let new = [old[..at].concat(), more, old[at..].concat()].concat();
+    write(repo, "b", new);
+    git(repo, &["add", "b"]);
+    let files = preview(repo, "git commit -m x");
+    assert_eq!(files["b"].change, "Renamed");
+    let file = &files["a"];
+    (file.rows.len(), file.hidden)
+}
+
+#[test]
+fn a_moved_file_shown_whole_is_not_said_to_have_more_rows() {
+    assert_eq!(old_path_of_a_grown_move(700, 1500), (1500, 0));
+}
+
+#[test]
+fn the_old_path_of_a_move_counts_only_its_own_hidden_lines() {
+    let mut bad = Vec::new();
+    for added in [500, 501, 1000] {
+        for at in [0, 750, 1500] {
+            let (shown, hidden) = old_path_of_a_grown_move(added, at);
+            if shown + hidden != 1500 {
+                bad.push(format!(
+                    "{added} added at {at}: {shown} shown, {hidden} hidden"
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
