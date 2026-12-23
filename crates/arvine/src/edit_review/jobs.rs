@@ -166,14 +166,17 @@ pub fn run(job: Job, store: &EditStore) -> Done {
             let contents = store.contents(&target.id).map_err(|e| e.to_string());
             let sides = contents.and_then(|c| {
                 let disk = read_disk(&path)?;
+                let entry = listed(store, &target.id).map_err(|e| e.to_string())?;
+                let outside = entry.is_some_and(|e| e.outside());
                 let shown = target.seen.and_then(|s| s.content);
                 // None is the original.
                 let old = match target.act {
                     // Never shown: all of the change is new to the user.
                     Act::Accept => shown.map(Arc::unwrap_or_clone),
                     Act::Reapply => None,
-                    // Refused for a change between edits, which the record already holds.
-                    Act::Reject if c.proposed.as_ref() == Some(&disk) => None,
+                    // A reject also undoes an outside change the record holds; and with the disk
+                    // back as recorded, the record would show nothing.
+                    Act::Reject if outside || c.proposed.as_ref() == Some(&disk) => None,
                     _ => c.proposed,
                 };
                 let original = old.is_none();
@@ -226,16 +229,19 @@ fn still_as_shown(store: &EditStore, target: &Target, force: bool) -> Result<(),
     let Some(seen) = seen.filter(|_| force && target.act != Act::Accept) else {
         return Ok(());
     };
+    // A file that can no longer be read is not as shown either.
+    let disk = listed(store, &target.id)?.and_then(|e| read_disk(&e.path).ok());
+    let same = disk.is_some_and(|disk| disk.fingerprint() == seen.fingerprint);
+    same.then_some(()).ok_or(EditError::Conflict)
+}
+
+/// The entry with this id, if the list shows it.
+fn listed(store: &EditStore, id: &str) -> Result<Option<EditEntry>, EditError> {
     let list = store.list()?;
     let mut entries = [list.pending, list.accepted, list.rejected]
         .into_iter()
         .flatten();
-    // A file that can no longer be read is not as shown either.
-    let disk = entries
-        .find(|e| e.id == target.id)
-        .and_then(|e| read_disk(&e.path).ok());
-    let same = disk.is_some_and(|disk| disk.fingerprint() == seen.fingerprint);
-    same.then_some(()).ok_or(EditError::Conflict)
+    Ok(entries.find(|e| e.id == id))
 }
 
 /// A clear covers only the pending entries listed when it was confirmed: with any other one it
@@ -602,7 +608,7 @@ mod tests {
             (Act::Accept, Shown::Counts, true, "mine\n", original),
             (Act::Accept, Shown::Nothing, true, "mine\n", original),
             (Act::Reject, Shown::Nothing, true, "mine\n", entry),
-            // The disk is as recorded: refused for a change between edits.
+            // The disk is as recorded, so the record would show nothing.
             (Act::Reject, Shown::Nothing, true, "new\n", original),
             (Act::Reject, Shown::Nothing, false, "mine\n", original),
             (Act::Revert, Shown::Nothing, true, "mine\n", entry),
@@ -633,6 +639,80 @@ mod tests {
             };
             let first = text.pair(0).and_then(|(old, ..)| old).unwrap();
             assert_eq!(first.text, left, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_reject_comparison_starts_from_the_original_for_an_outside_change() {
+        // The user changes the file between two of the agent's edits.
+        fn between(entry: &Entry) {
+            entry.put(Some("new\nmine\n"));
+            entry.agent_writes("new\nmine\nagent\n");
+        }
+        // Name, act, whether the result was recorded, what happens before the comparison, then
+        // its lines added and removed and whether its left side is the original.
+        let cases: [(&str, Act, bool, fn(&Entry), _); 5] = [
+            (
+                "between the edits",
+                Act::Reject,
+                true,
+                between,
+                (3, 1, true),
+            ),
+            (
+                "after the edit",
+                Act::Reject,
+                true,
+                |e| e.put(Some("new\nmine\n")),
+                (1, 0, false),
+            ),
+            (
+                "between and after",
+                Act::Reject,
+                true,
+                |e| {
+                    between(e);
+                    e.put(Some("new\nmine\nagent\nlater\n"));
+                },
+                (4, 1, true),
+            ),
+            (
+                "none recorded",
+                Act::Reject,
+                false,
+                |e| e.put(Some("mine\n")),
+                (1, 1, true),
+            ),
+            // Only a reject undoes the outside change: a revert compares with the record.
+            (
+                "accepted, then changed",
+                Act::Revert,
+                true,
+                |e| {
+                    between(e);
+                    e.store.accept(&e.id, None).unwrap();
+                    e.put(Some("new\nmine\nagent\nlater\n"));
+                },
+                (1, 0, false),
+            ),
+        ];
+        for (name, act, recorded, before, expected) in cases {
+            let entry = Entry::with(Act::Reject, recorded);
+            before(&entry);
+            let job = Job::Compare {
+                seq: 0,
+                target: entry.target(act, None),
+                path: entry.path(),
+            };
+            let Done::Compared {
+                original,
+                diff: Ok(FileDiff::Text(text)),
+                ..
+            } = run(job, &entry.store)
+            else {
+                panic!("{name}: no comparison");
+            };
+            assert_eq!((text.added, text.removed, original), expected, "{name}");
         }
     }
 
