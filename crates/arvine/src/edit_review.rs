@@ -622,16 +622,17 @@ impl EditReview {
         started
     }
 
-    /// The result of a pending file as last shown, else as last counted.
+    /// The result of a pending file as its diff shows it while it is on screen, where no diff
+    /// yet means not seen. Off screen, as last counted.
     fn seen(&self, id: &str) -> Option<Seen> {
-        let shown = self.diffs.get(id).and_then(|slot| slot.seen.clone());
-        shown.or_else(|| {
-            let file = self.pending.iter().find(|f| f.item.id == id)?;
-            let counts = self.counts.get(id)?;
-            (counts.updated_ms == file.item.updated_ms).then_some(Seen {
-                fingerprint: counts.fingerprint,
-                content: None,
-            })
+        if self.shown().iter().any(|shown| shown == id) {
+            return self.diffs.get(id)?.seen.clone();
+        }
+        let file = self.pending.iter().find(|f| f.item.id == id)?;
+        let counts = self.counts.get(id)?;
+        (counts.updated_ms == file.item.updated_ms).then_some(Seen {
+            fingerprint: counts.fingerprint,
+            content: None,
         })
     }
 

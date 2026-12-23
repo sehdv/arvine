@@ -635,6 +635,135 @@ fn a_file_never_opened_is_accepted_as_it_was_counted() {
     assert_eq!(f.accepted("b"), "unseen\n");
 }
 
+/// The list is loaded again; returns the diffs it asks for, not yet run.
+fn reload_keeping_diffs(f: &mut Fixture) -> Vec<Job> {
+    let load = f.review.handle(Action::Reload).remove(0);
+    f.review.finish(run(load, &f.store))
+}
+
+#[test]
+fn a_rewrite_of_a_shown_diff_is_accepted_once_the_new_diff_has_loaded() {
+    for review_all in [false, true] {
+        let mut f = Fixture::with(&["a", "b"]);
+        if review_all {
+            f.act(Action::ToggleReviewAll);
+        } else {
+            f.select("a");
+        }
+        // Rewritten again before the first new diff arrived.
+        let mut loading = Vec::new();
+        for new in ["one\n", "two\n"] {
+            f.edit_again("a", Some(new));
+            loading.extend(reload_keeping_diffs(&mut f));
+        }
+        f.press(Act::Accept, "a");
+        assert!(f.status().contains("not shown yet"), "{}", f.status());
+
+        f.drive(loading);
+        assert_eq!(f.new_lines("a"), ["two"]);
+        f.press(Act::Accept, "a");
+        assert_eq!(f.accepted("a"), "two\n");
+    }
+}
+
+#[test]
+fn a_new_diff_that_failed_is_loaded_again_before_the_accept() {
+    let mut f = Fixture::with(&["a"]);
+    f.select("a");
+    f.edit_again("a", Some("two\n"));
+    let Some(Job::Diff { entry, .. }) = reload_keeping_diffs(&mut f).pop() else {
+        panic!("no diff asked for");
+    };
+    let failed = Done::Diff {
+        archive: None,
+        entry: Box::new(entry),
+        diff: Err("the file could not be read".into()),
+        seen: None,
+        live: false,
+    };
+    f.review.finish(failed);
+    f.press(Act::Accept, "a");
+    assert!(f.status().contains("not shown yet"), "{}", f.status());
+
+    // The refusal asked for the diff again.
+    assert_eq!(f.new_lines("a"), ["two"]);
+    f.press(Act::Accept, "a");
+    assert_eq!(f.accepted("a"), "two\n");
+}
+
+#[test]
+fn a_file_put_back_on_screen_is_accepted_only_once_its_diff_has_loaded() {
+    // `leave` takes "a" off screen; after its rewrite, `back` shows it without running its diff.
+    type Leave = fn(&mut Fixture);
+    type Back = fn(&mut Fixture) -> Vec<Job>;
+    let cases: [(&str, Leave, Back); 5] = [
+        (
+            "another file",
+            |f| {
+                f.select("a");
+                f.select("b");
+            },
+            |f| f.review.handle(Action::Select(f.id("a"))),
+        ),
+        (
+            "another tab",
+            |f| {
+                f.select("a");
+                f.act(Action::Tab(Tab::Accepted));
+            },
+            |f| f.review.handle(Action::Tab(Tab::Pending)),
+        ),
+        (
+            "review all turned on again",
+            |f| {
+                f.act(Action::ToggleReviewAll);
+                f.act(Action::ToggleReviewAll);
+                f.select("b");
+            },
+            |f| f.review.handle(Action::ToggleReviewAll),
+        ),
+        (
+            "never opened",
+            |_| {},
+            |f| f.review.handle(Action::Select(f.id("a"))),
+        ),
+        (
+            "moved on to from an accepted file",
+            |f| {
+                f.select("a");
+                f.select("b");
+            },
+            |f| {
+                let accept = f
+                    .review
+                    .handle(Action::Act(Act::Accept, f.id("b")))
+                    .remove(0);
+                let done = run(accept, &f.store);
+                f.review.finish(done)
+            },
+        ),
+    ];
+    let mut taken = Vec::new();
+    for (case, leave, back) in cases {
+        let mut f = Fixture::with(&["a", "b"]);
+        leave(&mut f);
+        f.edit_again("a", Some("two\n"));
+        f.act(Action::Reload);
+        let loading = back(&mut f);
+        f.press(Act::Accept, "a");
+        if !f.status().contains("not shown yet") {
+            taken.push(case);
+            continue;
+        }
+
+        f.drive(loading);
+        assert_eq!(f.new_lines("a"), ["two"], "{case}");
+        f.press(Act::Accept, "a");
+        assert_eq!(f.accepted("a"), "two\n", "{case}");
+    }
+    assert!(taken.is_empty(), "accepted unseen: {taken:?}");
+}
+
 #[test]
 fn a_file_that_could_not_be_read_is_shown_before_it_is_accepted() {
     let mut f = Fixture::new();
