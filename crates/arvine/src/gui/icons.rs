@@ -1,5 +1,6 @@
-//! Icons embedded in the binary: vector icons (assets/icons, ISC licence beside them) and the
-//! file type symbol font (assets/file-icons, MIT licence beside it).
+//! Icons embedded in the binary: vector icons (assets/icons, ISC licence beside them, the
+//! `list-*` ones excepted: LICENSE-list-icons) and the file type symbol font
+//! (assets/file-icons, MIT licence beside it).
 
 use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
 
@@ -63,6 +64,12 @@ icons! {
     FOLDER_OPEN = "folder-open",
     FROST = "snowflake",
     GLASS = "gem",
+    LIST_ARROW = "list-arrow",
+    LIST_CHECK = "list-check",
+    LIST_CLOSE = "list-close",
+    LIST_OPEN = "list-open",
+    LIST_REDO = "list-redo",
+    LIST_UNDO = "list-undo",
     OVERVIEW = "panel-right",
     PLUS = "plus",
     PULL_REQUEST = "git-pull-request",
@@ -176,6 +183,30 @@ mod tests {
         }
         assert_eq!(Assets.list("icons/").expect("list").len(), ALL.len());
         assert!(Assets.load("icons/nope.svg").expect("load").is_none());
+    }
+
+    #[test]
+    fn list_icons_are_distinct_16px_filled_shapes() {
+        let mut shapes = std::collections::HashSet::new();
+        for path in [
+            LIST_ARROW, LIST_CHECK, LIST_CLOSE, LIST_OPEN, LIST_UNDO, LIST_REDO,
+        ] {
+            let bytes = Assets.load(path).expect("load").expect("embedded");
+            let text = std::str::from_utf8(&bytes).expect("utf8");
+            let root = &text[..text.find('>').expect("root tag")];
+            for attr in [
+                r#"width="16""#,
+                r#"height="16""#,
+                r#"viewBox="0 0 16 16""#,
+                r#"fill="currentColor""#,
+            ] {
+                assert!(root.contains(attr), "{path}: {attr}");
+            }
+            assert!(text.contains("<path"), "{path}");
+            assert!(!text.contains("stroke"), "{path}");
+            assert!(!text.contains(r#"fill="none""#), "{path}");
+            assert!(shapes.insert(bytes), "{path} repeats another icon");
+        }
     }
 
     #[test]
