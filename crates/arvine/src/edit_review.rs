@@ -256,6 +256,7 @@ impl EditReview {
         match action {
             Action::Reload => vec![self.load()],
             Action::Tab(tab) => {
+                self.status = None;
                 self.show(tab);
                 self.selected = tree_order(self.files()).into_iter().next();
                 self.load_diffs(false)
@@ -551,6 +552,10 @@ impl EditReview {
             }
         };
         self.load_error = None;
+        // In review-all the keys need a file, so a removed one hands over to its neighbour.
+        let before = self
+            .review_all
+            .then(|| (tree_order(&self.pending), self.selected.clone()));
         self.pending = loaded.pending;
         self.accepted = loaded.accepted;
         self.rejected = loaded.rejected;
@@ -558,6 +563,12 @@ impl EditReview {
         self.skipped = loaded.skipped;
         self.counts = loaded.counts;
         self.drop_missing();
+        if let (Some((order, Some(was))), None) = (before, &self.selected) {
+            let now = tree_order(&self.pending);
+            let after = order.iter().skip_while(|id| **id != was);
+            let next = after.filter(|id| now.contains(id)).next();
+            self.selected = next.or(now.last()).cloned();
+        }
         self.load_diffs(true)
     }
 

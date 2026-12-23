@@ -223,8 +223,8 @@ fn load(store: &EditStore, mut counts: HashMap<String, Counts>) -> Result<Loaded
 }
 
 /// Adds the tree names, status and counts. An entry that cannot be read is listed without counts.
-// shortcut: each entry of an archive reads the whole archive; read one folder there too if opening
-// archives of many hundred files gets slow.
+// shortcut: an archive shows only after every entry is read and counted; list first and count
+// later if that gets slow.
 fn describe(
     entries: Vec<EditEntry>,
     counts: &mut HashMap<String, Counts>,

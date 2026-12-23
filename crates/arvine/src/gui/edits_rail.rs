@@ -338,11 +338,15 @@ fn archive_head(state: &EditReview, t: Theme, cx: &mut Context<ArvineView>) -> O
 fn empty_text(state: &EditReview) -> Option<&'static str> {
     let none = state.files().is_empty();
     match state.tab {
+        Tab::History if state.archive.as_ref().is_some_and(|a| a.files.is_none()) => {
+            Some("Loading...")
+        }
         // The status line above the diff says why there may be more than is listed.
         _ if !state.status().is_empty() => None,
         Tab::Pending if none => Some(
-            "Nothing to review. Files an agent edits appear here. Changes made by shell commands \
-             are not captured.",
+            "Nothing to review. Files an agent edits appear here. This needs the arvine-feed \
+             plugin in Claude Code; the README says how to install it. Changes made by shell \
+             commands are not captured.",
         ),
         Tab::Accepted if none => Some("Files you accept appear here."),
         Tab::Rejected if none => Some("Files you reject appear here, so you can re-apply them."),
@@ -511,6 +515,26 @@ mod tests {
             assert_eq!(file_label("new.rs", &status), "old.rs → new.rs");
         }
         assert_eq!(file_label("a.rs", &FileStatus::Deleted), "a.rs");
+    }
+
+    #[test]
+    fn an_empty_tab_says_why() {
+        let mut review = EditReview::new(true, true);
+        let text = empty_text(&review).unwrap();
+        for part in ["arvine-feed plugin", "README", "shell commands"] {
+            assert!(text.contains(part), "{part}");
+        }
+        review.say("message".into());
+        assert_eq!(empty_text(&review), None);
+    }
+
+    #[test]
+    fn a_loading_archive_says_so_even_under_a_status_line() {
+        let mut review = EditReview::new(true, true);
+        review.handle(Action::OpenArchive("1-a".into()));
+        assert_eq!(empty_text(&review), Some("Loading..."));
+        review.say("message".into());
+        assert_eq!(empty_text(&review), Some("Loading..."));
     }
 
     #[test]

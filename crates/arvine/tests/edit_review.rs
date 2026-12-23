@@ -692,3 +692,142 @@ fn a_file_over_the_limit_without_a_recorded_result_can_be_accepted() {
     f.press(Act::Accept, "a");
     assert_eq!(names(&f.review.accepted), ["a"], "{}", f.status());
 }
+
+/// Clears the session and returns the new archive with its one entry's id.
+fn archive_of(f: &Fixture, name: &str, new: &str) -> (String, String) {
+    f.edit(name, Some("old\n"), Some(new));
+    let id = f.store.list().unwrap().pending[0].id.clone();
+    let archive = f.store.clear(true, true).unwrap().archive.unwrap();
+    (archive, id)
+}
+
+fn proposed(f: &Fixture, archive: &str, id: &str) -> Option<Content> {
+    let contents = f.store.history_contents(archive, id).ok()?;
+    contents.proposed
+}
+
+#[test]
+fn an_archive_entry_is_read_by_its_own_ids_only() {
+    let f = Fixture::new();
+    let (first, a) = archive_of(&f, "a", "one\n");
+    let (second, b) = archive_of(&f, "b", "two\n");
+    for (archive, id, text) in [(&first, &a, "one\n"), (&second, &b, "two\n")] {
+        assert_eq!(proposed(&f, archive, id), Some(Content::Bytes(text.into())));
+    }
+    let up = format!("../{first}/{a}");
+    for id in [&b, "..", &up, "a/b", "a\\b", "", "deleted-x"] {
+        assert!(
+            f.store.history_contents(&first, id).is_err(),
+            "entry {id:?}"
+        );
+    }
+    // A half deleted archive, and a folder that is not named like one.
+    let history = f.dir.path().join("home/history");
+    let doomed = format!("deleted-{first}");
+    fs::rename(history.join(&first), history.join(&doomed)).unwrap();
+    fs::create_dir_all(history.join("plain").join(&a)).unwrap();
+    let up = format!("{second}/../{second}");
+    for archive in [&doomed, &first, "plain", "..", "", &up] {
+        let got = f.store.history_contents(archive, &b);
+        assert!(got.is_err(), "archive {archive:?}");
+        assert!(
+            f.store.history_delete(archive).is_err(),
+            "delete {archive:?}"
+        );
+    }
+    assert!(proposed(&f, &second, &b).is_some());
+}
+
+#[test]
+fn a_damaged_entry_does_not_matter_to_its_siblings() {
+    let f = Fixture::new();
+    let (archive, id) = archive_of(&f, "a", "new\n");
+    let dir = f.dir.path().join("home/history").join(&archive);
+    fs::create_dir(dir.join("0bad")).unwrap();
+    fs::write(dir.join("0bad/entry.json"), "not json").unwrap();
+    assert!(proposed(&f, &archive, &id).is_some());
+    assert!(f.store.history_contents(&archive, "0bad").is_err());
+}
+
+#[test]
+fn opening_a_large_archive_grows_linearly() {
+    // Copies one archived entry: making 1,000 through the store would be slow.
+    let open = |count: usize| {
+        let f = Fixture::new();
+        let (archive, id) = archive_of(&f, "a", "new\n");
+        let dir = f.dir.path().join("home/history").join(&archive);
+        let files: Vec<_> = fs::read_dir(dir.join(&id))
+            .unwrap()
+            .map(|file| file.unwrap())
+            .map(|file| (file.file_name(), fs::read(file.path()).unwrap()))
+            .collect();
+        for n in 1..count {
+            let copy = format!("{n:016x}");
+            fs::create_dir(dir.join(&copy)).unwrap();
+            for (name, bytes) in &files {
+                let bytes = match name.to_str() {
+                    Some("entry.json") => {
+                        let json = String::from_utf8(bytes.clone()).unwrap();
+                        json.replace(&id, &copy).into_bytes()
+                    }
+                    _ => bytes.clone(),
+                };
+                fs::write(dir.join(&copy).join(name), bytes).unwrap();
+            }
+        }
+        let start = std::time::Instant::now();
+        let done = run(Job::OpenArchive(archive), &f.store);
+        let took = start.elapsed();
+        let Done::ArchiveOpened { result, .. } = done else {
+            panic!("expected an archive");
+        };
+        let (files, skipped) = result.unwrap();
+        assert_eq!((files.len(), skipped), (count, 0));
+        assert!(files.iter().all(|file| file.added == 1));
+        took
+    };
+    // Ten times the entries: about 10x when linear, about 100x when quadratic.
+    let (small, large) = (open(100), open(1000));
+    assert!(large < small * 40, "{small:?} for 100, {large:?} for 1000");
+}
+
+#[test]
+fn choosing_a_tab_drops_the_last_message() {
+    let mut f = Fixture::with(&["a"]);
+    f.select("a");
+    f.press(Act::Accept, "a");
+    assert_eq!(f.review.status(), ["Accepted a"]);
+    f.act(Action::Tab(Tab::Accepted));
+    assert!(f.review.status().is_empty(), "{}", f.status());
+}
+
+#[test]
+fn a_load_error_stays_until_a_load_succeeds() {
+    let mut f = Fixture::new();
+    let history = f.dir.path().join("home/history");
+    fs::create_dir_all(history.parent().unwrap()).unwrap();
+    fs::write(&history, "in the way").unwrap();
+    f.act(Action::Reload);
+    f.act(Action::Tab(Tab::Accepted));
+    assert!(f.status().contains("could not be read"), "{}", f.status());
+    fs::remove_file(&history).unwrap();
+    f.act(Action::Reload);
+    assert!(f.review.status().is_empty(), "{}", f.status());
+}
+
+#[test]
+fn review_all_keeps_a_file_selected_when_a_reload_removes_it() {
+    for (gone, next) in [("a", Some("b")), ("b", Some("c")), ("c", Some("b"))] {
+        let mut f = Fixture::with(&["a", "b", "c"]);
+        f.act(Action::ToggleReviewAll);
+        f.select(gone);
+        f.store.accept(&f.id(gone), None).unwrap();
+        f.act(Action::Reload);
+        assert_eq!(f.selected(), next, "{gone} removed");
+    }
+    let mut f = Fixture::with(&["a"]);
+    f.act(Action::ToggleReviewAll);
+    f.store.accept(&f.id("a"), None).unwrap();
+    f.act(Action::Reload);
+    assert_eq!((f.selected(), f.review.review_all), (None, false));
+}

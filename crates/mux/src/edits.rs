@@ -140,21 +140,8 @@ impl EditStore {
         store.reopen(entry, idle)
     }
 
-    /// Reads only this entry's folder, so another broken entry does not matter.
     pub fn contents(&self, id: &str) -> Result<EditContents> {
-        let lock = self.lock()?;
-        let dir = self.review.join(id);
-        // Ids are ours: hex only, so one can never lead to another folder.
-        let ours = id.bytes().all(|b| b.is_ascii_hexdigit())
-            && fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir());
-        let entry = ours.then(|| load_entry(&dir, id).ok()).flatten();
-        let store = Session {
-            _lock: lock,
-            dir: self.review.clone(),
-            entries: entry.into_iter().collect(),
-            skipped: Vec::new(),
-        };
-        store.contents(id)
+        entry_contents(self.lock()?, self.review.clone(), id)
     }
 
     /// Empties the review list into a new archive, or deletes it. Unreadable entries stay.
@@ -209,16 +196,8 @@ impl EditStore {
     }
 
     pub fn history_contents(&self, archive: &str, id: &str) -> Result<EditContents> {
-        let store = self.open()?;
-        let dir = self.archive_dir(archive)?;
-        let (entries, skipped) = load(&dir)?;
-        let archived = Session {
-            _lock: store._lock,
-            dir,
-            entries,
-            skipped,
-        };
-        archived.contents(id)
+        let lock = self.lock()?;
+        entry_contents(lock, self.archive_dir(archive)?, id)
     }
 
     pub fn history_delete(&self, archive: &str) -> Result<()> {
@@ -241,8 +220,7 @@ impl EditStore {
                 let _ = fs::remove_dir_all(self.history.join(&id));
                 continue;
             }
-            let stamp = id.split_once('-').and_then(|(ms, _)| ms.parse().ok());
-            if let Some(cleared_ms) = stamp {
+            if let Some(cleared_ms) = cleared_ms(&id) {
                 let entries = folders(&self.history.join(&id))?.len();
                 archives.push(Archive {
                     id,
@@ -257,7 +235,8 @@ impl EditStore {
 
     /// Only a listed archive has a folder, so an id can never name another path.
     fn archive_dir(&self, id: &str) -> Result<PathBuf> {
-        let known = self.archives()?.iter().any(|a| a.id == id);
+        // A folder being deleted has no time in its name.
+        let known = cleared_ms(id).is_some() && folders(&self.history)?.iter().any(|n| n == id);
         known
             .then(|| self.history.join(id))
             .ok_or(EditError::NotFound)
@@ -555,6 +534,27 @@ impl Session {
             None => Ok(()),
         }
     }
+}
+
+/// Reads only this entry's folder, so another broken entry does not matter.
+fn entry_contents(lock: File, dir: PathBuf, id: &str) -> Result<EditContents> {
+    let folder = dir.join(id);
+    // Ids are ours: hex only, so one can never lead to another folder.
+    let ours = id.bytes().all(|b| b.is_ascii_hexdigit())
+        && fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir());
+    let entry = ours.then(|| load_entry(&folder, id).ok()).flatten();
+    let store = Session {
+        _lock: lock,
+        dir,
+        entries: entry.into_iter().collect(),
+        skipped: Vec::new(),
+    };
+    store.contents(id)
+}
+
+/// The time an archive was cleared, from its folder name.
+fn cleared_ms(archive: &str) -> Option<u64> {
+    archive.split_once('-').and_then(|(ms, _)| ms.parse().ok())
 }
 
 fn group(mut entries: Vec<EditEntry>, skipped: Vec<Skipped>) -> EditList {
