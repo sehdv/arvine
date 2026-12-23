@@ -390,6 +390,43 @@ impl Theme {
         with_alpha(self.pick(DIFF_HUNK_HEX, LIGHT_DIFF_HUNK_HEX), 0xff)
     }
 
+    // File lists stay off the app accent: neutral rows and controls, quiet status colours.
+    pub fn list_text(&self) -> Rgba {
+        with_alpha(self.pick(0xbfbfbf, 0x202020), 0xff)
+    }
+
+    pub fn list_icon(&self) -> Rgba {
+        with_alpha(self.pick(0x8c8c8c, 0x606060), 0xff)
+    }
+
+    pub fn list_hover(&self) -> Rgba {
+        with_alpha(self.pick(0xffffff, 0x000000), 0x14)
+    }
+
+    pub fn list_selected(&self) -> Rgba {
+        with_alpha(self.pick(0xffffff, 0x000000), self.pick(0x22, 0x25) as u8)
+    }
+
+    pub fn list_guide(&self) -> Rgba {
+        with_alpha(self.pick(0x585858, 0xa9a9a9), 0x66)
+    }
+
+    pub fn file_added(&self) -> Rgba {
+        with_alpha(self.pick(0x73c991, 0x587c0c), 0xff)
+    }
+
+    pub fn file_modified(&self) -> Rgba {
+        with_alpha(self.pick(0xe5ba7d, 0x667309), 0xff)
+    }
+
+    pub fn file_deleted(&self) -> Rgba {
+        with_alpha(self.pick(0xf48771, 0xad0707), 0xff)
+    }
+
+    pub fn file_renamed(&self) -> Rgba {
+        with_alpha(self.pick(0x73c991, 0x007100), 0xff)
+    }
+
     /// Warm orange (unread, sync) at the given alpha.
     pub fn warm_orange(&self, alpha: u8) -> Rgba {
         with_alpha(self.pick(WARM_ORANGE_HEX, LIGHT_ORANGE_HEX), alpha)
@@ -806,5 +843,32 @@ mod tests {
             assert_eq!(got, rgba(want));
         }
         assert_eq!(t.selection(), (t.border_focus(), t.bg_base()));
+    }
+
+    #[test]
+    fn file_list_colours_match_the_table_in_both_themes() {
+        for (appearance, frosted) in [
+            (Appearance::Dark, false),
+            (Appearance::Dark, true),
+            (Appearance::Light, false),
+            (Appearance::Light, true),
+        ] {
+            let mut t = themed(appearance);
+            t.frosted = frosted;
+            for (got, dark, light) in [
+                (t.list_text(), 0xbfbfbfff, 0x202020ff),
+                (t.list_icon(), 0x8c8c8cff, 0x606060ff),
+                (t.list_hover(), 0xffffff14, 0x00000014),
+                (t.list_selected(), 0xffffff22, 0x00000025),
+                (t.list_guide(), 0x58585866, 0xa9a9a966),
+                (t.file_added(), 0x73c991ff, 0x587c0cff),
+                (t.file_modified(), 0xe5ba7dff, 0x667309ff),
+                (t.file_deleted(), 0xf48771ff, 0xad0707ff),
+                (t.file_renamed(), 0x73c991ff, 0x007100ff),
+            ] {
+                let want = if t.light { light } else { dark };
+                assert_eq!(got, rgba(want), "{appearance:?} frosted={frosted}");
+            }
+        }
     }
 }
