@@ -3,6 +3,7 @@ use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
 use gpui::{div, prelude::*, px, Context, MouseButton, Rgba};
 
 use super::icons;
+use super::overview::OverviewPage;
 use super::tooltips;
 use super::ArvineView;
 use crate::terminal_input::AppShortcut;
@@ -16,6 +17,7 @@ pub(super) struct HeaderInfo {
     pub dot_color: Rgba,
     pub scrollback: usize,
     pub is_zoomed: bool,
+    pub diff: Option<(usize, usize)>,
 }
 
 impl ArvineView {
@@ -33,6 +35,7 @@ impl ArvineView {
             dot_color,
             scrollback,
             is_zoomed,
+            diff,
         } = info;
         div()
             .h(px(HEADER_PX))
@@ -68,6 +71,39 @@ impl ArvineView {
                             .text_color(t.text_secondary())
                             .child(agent_label),
                     )
+                    .when_some(diff, |el, (added, removed)| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(Space::xs())
+                                .font_family("Consolas")
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        // The page shows the focused pane's folder.
+                                        let mut mgr =
+                                            this.manager.lock().unwrap_or_else(|e| e.into_inner());
+                                        let _ = mgr.focus_pane(ws_id, pid);
+                                        drop(mgr);
+                                        window.focus(&this.focus_handle, cx);
+                                        this.open_overview_page(OverviewPage::Diff, cx);
+                                    }),
+                                )
+                                .when(added > 0, |el| {
+                                    el.child(
+                                        div().text_color(t.diff_add()).child(format!("+{added}")),
+                                    )
+                                })
+                                .when(removed > 0, |el| {
+                                    el.child(
+                                        div().text_color(t.diff_del()).child(format!("-{removed}")),
+                                    )
+                                }),
+                        )
+                    })
                     .when(scrollback > 0, |el| {
                         el.child(
                             div()
