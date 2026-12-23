@@ -12,6 +12,7 @@ use arvine_mux::edits::{Archive, Cleared, EditEntry, EditError, Fingerprint};
 use arvine_mux::file_tree::{tree_rows, FileStatus, NodeKind, TreeFile, TreeRow};
 use arvine_mux::text_diff::{FileDiff, RowAt};
 
+pub(crate) use jobs::root_names;
 pub use jobs::{run, Done, Job, Loaded, Seen};
 
 pub type File = TreeFile<EditEntry>;

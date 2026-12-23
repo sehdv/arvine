@@ -45,6 +45,10 @@ pub(super) struct FileView {
     pub rows: Vec<Row>,
     /// Rows beyond the cap.
     pub hidden: usize,
+    /// Added and removed lines, also of hidden rows; None if not known exactly.
+    pub counts: Option<(usize, usize)>,
+    /// The old path of a rename.
+    pub from: Option<String>,
     /// What the rows alone do not say; never empty when there are no rows.
     pub notes: Vec<String>,
     /// The old path of a rename or mode change whose text is still to be read.
@@ -56,6 +60,23 @@ pub(super) struct Loaded {
     pub files: BTreeMap<String, FileView>,
     /// Only a few lines around each change, not the whole file.
     pub partial: bool,
+}
+
+#[cfg(test)]
+impl FileView {
+    /// Without rows, for tests of what is drawn around them.
+    pub(super) fn stub(change: Change, counts: Option<(usize, usize)>) -> Self {
+        Self {
+            change,
+            binary: false,
+            rows: Vec::new(),
+            hidden: 0,
+            counts,
+            from: None,
+            notes: Vec::new(),
+            unread: None,
+        }
+    }
 }
 
 /// Characters that draw as nothing, or reorder what is around them: controls, Unicode's
@@ -71,7 +92,7 @@ pub(super) fn hidden_char(c: char) -> bool {
 }
 
 /// The line as drawn: tabs, carriage returns and invisible characters get a mark.
-fn visible(text: &str) -> String {
+pub(super) fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -232,6 +253,9 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
             rows(&section.lines)
         };
         let empty = rows.is_empty() && !binary;
+        let count = |kind| section.lines.iter().filter(|l| l.kind == kind).count();
+        let sums = (count(DiffLineKind::Added), count(DiffLineKind::Removed));
+        let counts = (!binary).then_some(sums);
         let mut notes = notes(&section.lines, change, empty);
         notes.extend(newline_notes(&section.lines));
         let meta_after = |start: &str| {
@@ -241,13 +265,17 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
                 .filter(|l| l.kind == DiffLineKind::Meta);
             meta.find_map(|l| l.text.strip_prefix(start))
         };
-        let unread = (empty && (meta_after("rename from ").is_some() || meta("new mode ")))
-            .then(|| meta_after("rename from ").map_or_else(|| section.path.clone(), unquote));
+        let from = meta_after("rename from ").map(unquote);
+        let unread = (empty && (from.is_some() || meta("new mode ")))
+            .then(|| from.clone().unwrap_or_else(|| section.path.clone()));
         // A type change comes as a delete and an add of the same path.
         match out.get_mut(&section.path) {
             Some(file) => {
                 file.change = Change::Modified;
                 file.binary |= binary;
+                file.from = file.from.take().or(from);
+                let both = file.counts.zip(counts);
+                file.counts = both.map(|(a, b)| (a.0 + b.0, a.1 + b.1));
                 file.notes.extend(notes);
                 file.rows.extend(rows);
             }
@@ -257,6 +285,8 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
                     binary,
                     rows,
                     hidden: 0,
+                    counts,
+                    from,
                     notes,
                     unread,
                 };
@@ -274,14 +304,12 @@ fn cap(file: &mut FileView) {
 }
 
 /// The old path of each rename gets its own entry: it may be listed, and approved, by itself.
-fn add_moved_from(files: &mut BTreeMap<String, FileView>) {
+/// `partial` diffs lack lines of the old file, so those are not counted.
+fn add_moved_from(files: &mut BTreeMap<String, FileView>, partial: bool) {
     let gone: Vec<(String, FileView)> = files
         .iter()
         .filter_map(|(path, file)| {
-            let from = file.notes.iter().find_map(|n| {
-                n.strip_prefix("renamed from ")
-                    .map(|n| n.trim_end_matches(", content unchanged"))
-            })?;
+            let from = file.from.clone()?;
             let rows = file.rows.iter().filter_map(|(old, _)| {
                 let old = old.clone()?;
                 Some((
@@ -292,15 +320,19 @@ fn add_moved_from(files: &mut BTreeMap<String, FileView>) {
                     None,
                 ))
             });
+            let rows: Vec<Row> = rows.collect();
+            let whole = !partial && !file.binary && file.hidden == 0 && !rows.is_empty();
             let view = FileView {
                 change: Change::Deleted,
                 binary: file.binary,
-                rows: rows.collect(),
+                counts: whole.then_some((0, rows.len())),
+                from: None,
+                rows,
                 hidden: file.hidden,
                 notes: vec![format!("moved to {path}")],
                 unread: None,
             };
-            Some((unquote(from), view))
+            Some((from, view))
         })
         .collect();
     for (path, view) in gone {
@@ -320,7 +352,10 @@ fn fill_unchanged(
             continue;
         };
         match git(&["cat-file", "blob", &at(path, &old)]) {
-            Ok(text) if text.contains('\0') => file.binary = true,
+            Ok(text) if text.contains('\0') => {
+                file.binary = true;
+                file.counts = None;
+            }
             Ok(text) if text.is_empty() => file.notes.push("the file is empty".into()),
             Ok(text) => {
                 let same = text.split_terminator('\n').zip(1..).map(|(line, n)| {
@@ -337,12 +372,15 @@ fn fill_unchanged(
     }
 }
 
-/// The repository a merge command acts on, following any `git -C`.
-fn repo_root(cwd: &Path, argv: &[String]) -> PathBuf {
-    let dir = argv
-        .split_first()
+/// The directory a held command acts on, following any `git -C`.
+pub(super) fn command_dir(cwd: &Path, argv: &[String]) -> PathBuf {
+    argv.split_first()
         .and_then(|(program, args)| classify(ReviewMode::Heavy, program, args, cwd))
-        .map_or_else(|| cwd.to_path_buf(), |(_, dir)| dir);
+        .map_or_else(|| cwd.to_path_buf(), |(_, dir)| dir)
+}
+
+fn repo_root(cwd: &Path, argv: &[String]) -> PathBuf {
+    let dir = command_dir(cwd, argv);
     repo_toplevel(&dir).unwrap_or(dir)
 }
 
@@ -372,6 +410,8 @@ fn load_commit(cwd: &Path, argv: &[String]) -> Result<BTreeMap<String, FileView>
             binary: false,
             rows: Vec::new(),
             hidden: 0,
+            counts: None,
+            from: None,
             notes: vec!["interactive commit: what it takes is chosen when it runs".into()],
             unread: None,
         };
@@ -472,7 +512,7 @@ pub(super) fn load(
         ReviewKind::GhPrMerge => load_merge(cwd, argv, snapshot)?,
     };
     loaded.files.values_mut().for_each(remarks);
-    add_moved_from(&mut loaded.files);
+    add_moved_from(&mut loaded.files, loaded.partial);
     Ok(loaded)
 }
 
@@ -584,6 +624,45 @@ mod tests {
         let raw = format!("diff --git a/f b/f\n@@ -0,0 +1,9999 @@\n{body}");
         let file = &file_views(&raw)["f"];
         assert_eq!((file.rows.len(), file.hidden), (MAX_ROWS, 5));
+        assert_eq!(file.counts, Some((MAX_ROWS + 5, 0)));
+    }
+
+    #[test]
+    fn counts_are_of_changed_lines_and_missing_where_not_exact() {
+        let raw = "diff --git a/f b/f\n@@ -1,3 +1,3 @@\n a\n-b\n-c\n+B\n d\n+e\n\
+                   diff --git a/b b/b\nindex 1..2\nBinary files a/b and b/b differ\n\
+                   diff --git a/o b/r\nrename from o\nrename to r\n\
+                   @@ -1,2 +1,2 @@\n a\n-b\n+c\n";
+        for (partial, old_end) in [(false, Some((0, 2))), (true, None)] {
+            let mut files = file_views(raw);
+            add_moved_from(&mut files, partial);
+            assert_eq!(files["f"].counts, Some((2, 2)));
+            assert_eq!(files["b"].counts, None);
+            assert_eq!(files["r"].counts, Some((1, 1)));
+            assert_eq!(files["r"].from.as_deref(), Some("o"));
+            assert_eq!(files["o"].counts, old_end, "partial: {partial}");
+        }
+        let long = "-x\n".repeat(MAX_ROWS + 5);
+        let raw =
+            format!("diff --git a/o b/r\nrename from o\nrename to r\n@@ -1,9999 +1 @@\n{long}+a\n");
+        let mut files = file_views(&raw);
+        add_moved_from(&mut files, false);
+        assert_eq!(files["r"].counts, Some((1, MAX_ROWS + 5)));
+        // A type change comes in two sections.
+        let raw = "diff --git a/f b/f\ndeleted file mode 100644\n@@ -1,2 +0,0 @@\n-x\n-y\n\
+                   diff --git a/f b/f\nnew file mode 120000\n@@ -0,0 +1 @@\n+z\n";
+        assert_eq!(file_views(raw)["f"].counts, Some((1, 2)));
+        assert_eq!(files["o"].counts, None);
+    }
+
+    #[test]
+    fn a_quoted_old_name_is_read_as_the_name_itself() {
+        let raw = "diff --git \"a/\\303\\251\" b/r\nsimilarity index 100%\n\
+                   rename from \"\\303\\251\"\nrename to r\n";
+        let mut files = file_views(raw);
+        add_moved_from(&mut files, false);
+        assert_eq!(files["r"].from.as_deref(), Some("é"));
+        assert_eq!(files["é"].change, Change::Deleted);
     }
 
     #[test]

@@ -79,7 +79,7 @@ fn act_icon(act: Act, t: Theme) -> (&'static str, Rgba) {
 }
 
 /// Colour of a file's name, and whether it is struck through.
-fn name_look(status: &FileStatus, t: Theme) -> (Rgba, bool) {
+pub(super) fn name_look(status: &FileStatus, t: Theme) -> (Rgba, bool) {
     match status {
         FileStatus::Added => (t.diff_add(), false),
         FileStatus::Modified | FileStatus::Renamed { .. } => (t.warm_orange(0xff), false),
@@ -134,7 +134,7 @@ pub(super) fn small(t: Theme, text: impl IntoElement) -> Div {
 }
 
 /// Makes a button an icon button.
-fn icon_button(el: Stateful<Div>, t: Theme, tooltip: &str) -> Stateful<Div> {
+pub(super) fn icon_button(el: Stateful<Div>, t: Theme, tooltip: &str) -> Stateful<Div> {
     el.size(px(21.))
         .px(px(0.))
         .flex()
@@ -151,6 +151,16 @@ fn pill(
     action: Action,
     primary: bool,
     cx: &mut Context<ArvineView>,
+) -> Stateful<Div> {
+    on_press(pill_look(t, id, label, primary), action, cx)
+}
+
+/// A pill button that does nothing yet.
+pub(super) fn pill_look(
+    t: Theme,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    primary: bool,
 ) -> Stateful<Div> {
     // Dark text reads on the accent in both themes.
     let on_accent = if t.light {
@@ -180,10 +190,6 @@ fn pill(
                 s.bg(t.bg_card_active())
             }
         })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, _, _, cx| view.on_edit_action(action.clone(), cx)),
-        )
         .child(label.into())
 }
 
@@ -227,7 +233,19 @@ pub(super) fn file_cells<T>(
     path: String,
     t: Theme,
 ) -> Stateful<Div> {
-    let (color, struck) = name_look(&file.status, t);
+    file_cells_as(row, file, id, selected, path, name_look(&file.status, t), t)
+}
+
+/// [`file_cells`] with another look of the name than its status gives.
+pub(super) fn file_cells_as<T>(
+    row: &TreeRow,
+    file: &TreeFile<T>,
+    id: &str,
+    selected: bool,
+    path: String,
+    (color, struck): (Rgba, bool),
+    t: Theme,
+) -> Stateful<Div> {
     let name = div()
         .id(SharedString::from(format!("edit-name-{id}")))
         .flex_1()

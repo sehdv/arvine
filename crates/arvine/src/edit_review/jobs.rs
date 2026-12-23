@@ -351,7 +351,7 @@ fn read_disk(path: &Path) -> Result<Content, String> {
 }
 
 /// Repository and worktree name of a root.
-fn root_names(root: &Path) -> (String, String) {
+pub(crate) fn root_names(root: &Path) -> (String, String) {
     let name = root.file_name().unwrap_or(root.as_os_str());
     let name = name.to_string_lossy().into_owned();
     (main_repo(root).unwrap_or_else(|| name.clone()), name)
