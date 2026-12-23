@@ -12,7 +12,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::workspace::{PaneId, WorkspaceId};
 use disk::{
     canonical, create_private_dir, read, refused, resolve, same_path, sync_parent, write_atomic,
     DiskFile,
