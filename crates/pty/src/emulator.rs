@@ -4,13 +4,17 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::{Dimensions, Row, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode, MIN_COLUMNS, MIN_SCREEN_LINES};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 
 use crate::{xterm256_to_rgb, CellColor, ScreenSnapshot, StyledSpan};
+
+// The path makes the file resolve also where a test includes this one through `#[path]`.
+#[path = "reflow.rs"]
+mod reflow;
 
 /// Keeps text replies only; clipboard, title, color and size events are dropped.
 struct Replies(Sender<String>);
@@ -56,6 +60,10 @@ pub(crate) struct Emulator {
     term: Term<Replies>,
     processor: Processor,
     replies: Receiver<String>,
+    /// Lines the view is scrolled back. The grid's own offset stays 0: it also moves for scrolls
+    /// that put nothing into the history.
+    offset: usize,
+    scrollback_lines: usize,
     /// Size asked for, which the grid may exceed (see `Size::new`).
     cols: u16,
     rows: u16,
@@ -74,6 +82,8 @@ impl Emulator {
             term: Term::new(config, &Size::new(cols, rows), Replies(tx)),
             processor: Processor::new(),
             replies,
+            offset: 0,
+            scrollback_lines,
             cols,
             rows,
         }
@@ -82,7 +92,27 @@ impl Emulator {
     /// Feeds output and returns the replies to send to the program.
     #[must_use]
     pub fn advance(&mut self, bytes: &[u8]) -> String {
-        self.processor.advance(&mut self.term, bytes);
+        self.feed(|e| e.processor.advance(&mut e.term, bytes))
+    }
+
+    /// Runs `output`, keeps a scrolled-back view on its lines and returns the replies.
+    fn feed(&mut self, output: impl FnOnce(&mut Self)) -> String {
+        let before = self.term.grid().history_size();
+        if self.offset > 0 {
+            // Room to see how many lines enter a full history. More than fit here would scroll
+            // the view's lines out anyway.
+            let room = self.scrollback_lines.saturating_mul(2);
+            self.term.grid_mut().update_history(room);
+        }
+        output(self);
+        if self.offset > 0 {
+            self.offset += self.term.grid().history_size().saturating_sub(before);
+        }
+        // The alternate screen has no history; the primary one is trimmed once it is back.
+        if !self.alternate_screen() {
+            self.term.grid_mut().update_history(self.scrollback_lines);
+        }
+        self.offset = self.offset.min(self.term.grid().history_size());
         self.replies.try_iter().collect()
     }
 
@@ -94,8 +124,7 @@ impl Emulator {
     /// Shows the output held by a synchronized update; returns replies like `advance`.
     #[must_use]
     pub fn flush_sync(&mut self) -> String {
-        self.processor.stop_sync(&mut self.term);
-        self.replies.try_iter().collect()
+        self.feed(|e| e.processor.stop_sync(&mut e.term))
     }
 
     /// A changed size re-wraps the primary screen and returns the view to the bottom.
@@ -104,31 +133,53 @@ impl Emulator {
             return;
         }
         self.scroll_to_bottom();
-        self.term.resize(Size::new(cols, rows));
         (self.cols, self.rows) = (cols, rows);
+        let size = Size::new(cols, rows);
+        let grid = self.term.grid();
+        if (grid.columns(), grid.screen_lines()) == (size.cols, size.rows) {
+            return;
+        }
+        // The primary grid is only reachable while it is active, and activating the alternate
+        // one clears it, so that one is set aside.
+        let alternate = self.alternate_screen().then(|| {
+            let grid = self.take_grid();
+            self.term.swap_alt();
+            grid
+        });
+        let primary = self.take_grid();
+        // Sets the tabs and the scroll region; the grids it resizes here are empty.
+        self.term.resize(Size::new(cols, rows));
+        *self.term.grid_mut() = reflow::resized(primary, &size, self.scrollback_lines);
+        if let Some(mut grid) = alternate {
+            // This saves the primary cursor, which entering the alternate screen did as well.
+            self.term.swap_alt();
+            grid.resize(false, size.rows, size.cols);
+            *self.term.grid_mut() = grid;
+        }
+    }
+
+    /// Takes the active grid and leaves an empty one.
+    fn take_grid(&mut self) -> Grid<Cell> {
+        let grid = self.term.grid_mut();
+        let empty = Grid::new(grid.screen_lines(), grid.columns(), 0);
+        std::mem::replace(grid, empty)
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
-        self.scroll_by(lines, 1);
+        let history = self.term.grid().history_size();
+        self.offset = self.offset.saturating_add(lines).min(history);
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
-        self.scroll_by(lines, -1);
-    }
-
-    fn scroll_by(&mut self, lines: usize, sign: i32) {
-        let lines = lines.min(self.term.grid().history_size()) as i32;
-        self.term
-            .grid_mut()
-            .scroll_display(Scroll::Delta(sign * lines));
+        self.offset = self.offset.saturating_sub(lines);
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        self.term.grid_mut().scroll_display(Scroll::Bottom);
+        self.offset = 0;
     }
 
     pub fn scrollback_offset(&self) -> usize {
-        self.term.grid().display_offset()
+        self.offset
     }
 
     pub fn alternate_screen(&self) -> bool {
@@ -174,7 +225,7 @@ impl Emulator {
 
     fn visible_rows(&self) -> impl Iterator<Item = &Row<Cell>> {
         let grid = self.term.grid();
-        let top = -(grid.display_offset() as i32);
+        let top = -(self.offset as i32);
         (top..top + grid.screen_lines() as i32).map(move |line| &grid[Line(line)])
     }
 }
@@ -187,9 +238,7 @@ fn is_wrapped(row: &Row<Cell>) -> bool {
 /// wraps, whose trailing spaces are part of the text.
 fn row_end(row: &Row<Cell>, shows: impl Fn(&Cell) -> bool) -> usize {
     if is_wrapped(row) {
-        let last = &row[Column(row.len() - 1)];
-        // This filler stands for a wide char that moved to the next row.
-        return row.len() - usize::from(last.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+        return reflow::content_end(row);
     }
     (0..row.len())
         .rev()
@@ -489,5 +538,244 @@ mod tests {
         assert_eq!((snap.cols, snap.rows, snap.lines.len()), (1, 1, 1));
         e.resize(10, 3);
         assert!(e.tail(100).contains(&"a中文b".to_string()));
+    }
+
+    /// Next pseudo-random number below `n`.
+    fn pick(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 16) as usize % n
+    }
+
+    fn random_text(seed: &mut u64, max: usize) -> String {
+        const CHARS: [&str; 8] = ["a", "B", "7", "中", "文", "e\u{301}", "界\u{301}", " "];
+        (0..pick(seed, max)).map(|_| CHARS[pick(seed, 8)]).collect()
+    }
+
+    fn rows(e: &Emulator) -> impl Iterator<Item = &Row<Cell>> {
+        let grid = e.term.grid();
+        (grid.topmost_line().0..=grid.bottommost_line().0).map(move |line| &grid[Line(line)])
+    }
+
+    /// History and screen with the rows of each line joined, without blank ends.
+    fn joined(e: &Emulator) -> Vec<String> {
+        let mut out = vec![String::new()];
+        for row in rows(e) {
+            out.last_mut().unwrap().push_str(&row_text(row));
+            if !is_wrapped(row) {
+                out.push(String::new());
+            }
+        }
+        for line in &mut out {
+            line.truncate(line.trim_end().len());
+        }
+        while out.last().is_some_and(String::is_empty) {
+            out.pop();
+        }
+        out
+    }
+
+    fn assert_bounds(e: &Emulator, limit: usize) {
+        let history = e.term.grid().history_size();
+        assert!(e.scrollback_offset() <= history && history <= limit);
+        assert_eq!(e.term.grid().display_offset(), 0);
+        let snap = e.snapshot(true);
+        assert_eq!(snap.lines.len(), e.term.grid().screen_lines());
+        assert!(e.tail(usize::MAX).len() <= limit + snap.lines.len());
+    }
+
+    /// What a re-wrap must leave: whole wide chars, and wrap marks and fillers only at row ends.
+    fn assert_well_formed(e: &Emulator) {
+        let mut wraps = false;
+        for row in rows(e) {
+            wraps = is_wrapped(row);
+            let end = reflow::content_end(row);
+            for col in 0..row.len() {
+                let has =
+                    |col: usize, flag| col < row.len() && row[Column(col)].flags.contains(flag);
+                assert_eq!(
+                    has(col, Flags::WIDE_CHAR),
+                    has(col + 1, Flags::WIDE_CHAR_SPACER)
+                );
+                assert!(!has(col, Flags::WRAPLINE) || col + 1 == row.len());
+                assert_eq!(has(col, Flags::LEADING_WIDE_CHAR_SPACER), col >= end);
+            }
+            assert!(!row[Column(0)].flags.contains(Flags::WIDE_CHAR_SPACER));
+        }
+        assert!(!wraps, "the last row wraps into nothing");
+    }
+
+    #[test]
+    fn random_programs_keep_the_state_consistent() {
+        const LIMIT: usize = 30;
+        for program in 1..=300u64 {
+            let seed = &mut program.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut e = Emulator::new(20, 6, LIMIT);
+            for _ in 0..60 {
+                let (a, b) = (pick(seed, 12) + 1, pick(seed, 30) + 1);
+                let cols = e.term.grid().columns();
+                match pick(seed, 14) {
+                    0 => {
+                        let to = (pick(seed, 119) + 2, pick(seed, 50) + 1);
+                        e.resize(to.0 as u16, to.1 as u16);
+                        if cols != to.0 && !e.alternate_screen() {
+                            assert_well_formed(&e);
+                        }
+                    }
+                    1 => e.scroll_up(b),
+                    2 => e.scroll_down(a),
+                    step => {
+                        let out = match step {
+                            3 => format!("\x1b[{a};{b}H"),
+                            4 => format!("\x1b[{}{}", a % 4, ["J", "K"][b % 2]),
+                            5 => format!("\x1b[{a}X"),
+                            6 => format!("\x1b[{a};{}r", a + b),
+                            7 => format!("\x1b[{a}{}", ["S", "T", "L", "M"][b % 4]),
+                            8 => ["\x1b[?1049h", "\x1b[?1049l"][b % 2].to_string(),
+                            9 => format!("\x1b[{}m", [0, 1, 4, 7, 31, 44][b % 6]),
+                            10 => ["\x1b7", "\x1b8", "\t", "\x1b[r"][b % 4].to_string(),
+                            11 => "\r\n".repeat(b * 3),
+                            _ => random_text(seed, 60) + ["", "\r\n"][a % 2],
+                        };
+                        let _ = e.advance(out.as_bytes());
+                    }
+                }
+                assert_bounds(&e, LIMIT);
+            }
+        }
+    }
+
+    #[test]
+    fn random_resizes_keep_every_line_and_the_place_of_the_next_output() {
+        for case in 1..=80u64 {
+            let seed = &mut case.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut e = Emulator::new(pick(seed, 40) as u16 + 2, pick(seed, 12) as u16 + 1, 5000);
+            let mut sizes = Vec::new();
+            for _ in 0..3 {
+                let text: Vec<String> = (0..12).map(|_| random_text(seed, 70)).collect();
+                let _ = e.advance((text.join("\r\n") + "x").as_bytes());
+                let before = joined(&e);
+                for _ in 0..=pick(seed, 10) {
+                    sizes.push((pick(seed, 119) as u16 + 2, pick(seed, 50) as u16 + 1));
+                    let (cols, rows) = sizes[sizes.len() - 1];
+                    e.resize(cols, rows);
+                    assert_eq!(joined(&e), before, "case {case}: {sizes:?}");
+                }
+                let _ = e.advance(b"Z");
+                let mut want = before;
+                want.last_mut().unwrap().push('Z');
+                assert_eq!(joined(&e), want, "case {case}: {sizes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn history_stays_out_of_the_screen_and_new_rows_are_blank() {
+        let mut e = emu(8, 3, &numbered(6));
+        e.resize(8, 5);
+        assert_eq!(lines(&e), ["L3", "L4", "L5", "", ""]);
+        assert_eq!(e.snapshot(true).cursor_row, 2);
+        e.resize(20, 2);
+        assert_eq!(lines(&e), ["L4", "L5"]);
+        assert_eq!(e.tail(100).len(), 6);
+    }
+
+    #[test]
+    fn line_cut_by_the_top_of_the_screen_keeps_its_top_row() {
+        let mut e = emu(4, 2, "abcdefghijkl");
+        assert_eq!(lines(&e), ["efgh", "ijkl"]);
+        e.resize(6, 2);
+        assert_eq!(e.tail(100), ["abcd", "efghij", "kl"]);
+        assert_eq!(joined(&e), ["abcdefghijkl"]);
+        e.resize(3, 4);
+        assert_eq!(e.tail(100), ["abc", "d", "efg", "hij", "kl"]);
+        assert_eq!(lines(&e)[0], "efg");
+    }
+
+    #[test]
+    fn cursor_pushed_off_the_top_stays_in_the_first_row() {
+        let mut e = emu(8, 4, &format!("{}\x1b[H", numbered(4)));
+        e.resize(8, 2);
+        let snap = e.snapshot(true);
+        assert_eq!((snap.cursor_row, snap.cursor_col), (0, 0));
+        assert_eq!(snap.lines, ["L2", "L3"]);
+    }
+
+    #[test]
+    fn alternate_screen_resizes_as_the_emulator_does_and_the_primary_reflows() {
+        let out = format!("{}abcdefgh\x1b[?1049h\x1b[H中文alt\x1b[2;3Hx", numbered(5));
+        for (to_cols, to_rows) in [(4, 3), (5, 2), (12, 6), (8, 1), (3, 4)] {
+            let mut e = emu(8, 3, &out);
+            let mut plain = emu(8, 3, &out);
+            plain.term.resize(Size::new(to_cols, to_rows));
+            e.resize(to_cols, to_rows);
+            assert!(e.alternate_screen());
+            assert_eq!(e.term.grid().cursor, plain.term.grid().cursor);
+            assert!(rows(&e).eq(rows(&plain)));
+            let _ = e.advance(b"\x1b[?1049lZ");
+            assert_eq!(joined(&e), ["L0", "L1", "L2", "L3", "L4abcdefghZ"]);
+        }
+    }
+
+    #[test]
+    fn styles_links_and_marks_survive_a_round_trip() {
+        let out = "\x1b[44m    \x1b[0m\x1b[1;4:3;58;5;9mbold\x1b[0m\r\n\
+                   \x1b]8;;http://a\x07li\u{301}nk中\x1b]8;;\x07\x1b[42m   ";
+        let mut e = emu(20, 9, out);
+        let before: Vec<Row<Cell>> = rows(&e).cloned().collect();
+        for cols in [3, 7, 2, 20] {
+            e.resize(cols, 9);
+        }
+        assert!(rows(&e).eq(&before));
+    }
+
+    #[test]
+    fn tabs_and_the_saved_cursor_follow_the_new_width() {
+        let mut e = emu(10, 4, "abcdefg\x1b7hij\r\nend");
+        e.resize(4, 6);
+        let _ = e.advance(b"\x1b8G");
+        assert_eq!(e.tail(100), ["abcd", "efgG", "ij", "end"]);
+        e.resize(30, 6);
+        let _ = e.advance(b"\x1b[4H\t\tT");
+        assert_eq!(lines(&e)[3], format!("{:16}T", ""));
+    }
+
+    #[test]
+    fn view_stays_on_its_lines_while_a_full_history_moves() {
+        let mut e = Emulator::new(10, 3, 20);
+        let _ = e.advance(numbered(50).as_bytes());
+        e.scroll_up(5);
+        let before = lines(&e);
+        for _ in 0..3 {
+            let _ = e.advance(b"\r\nx\r\ny\r\nz");
+            assert_eq!(lines(&e), before);
+            assert_bounds(&e, 20);
+        }
+        let _ = e.advance("\r\nmore".repeat(100).as_bytes());
+        assert_eq!(e.scrollback_offset(), 20);
+        assert_bounds(&e, 20);
+    }
+
+    #[test]
+    fn clearing_the_history_reset_and_the_alternate_screen_bound_the_offset() {
+        for seq in ["\x1b[3J", "\x1bc", "\x1b[?1049h"] {
+            let mut e = emu(10, 3, &numbered(20));
+            e.scroll_up(9);
+            let _ = e.advance(seq.as_bytes());
+            assert_eq!(e.scrollback_offset(), 0, "{seq:?}");
+            assert_bounds(&e, 100);
+        }
+    }
+
+    #[test]
+    fn resize_time_with_a_long_history() {
+        let mut e = Emulator::new(200, 50, 4000);
+        let _ = e.advance(("x".repeat(200) + "\r\n").repeat(4100).as_bytes());
+        for cols in [120, 200] {
+            let start = Instant::now();
+            e.resize(cols, 50);
+            println!("resize to {cols} columns: {:?}", start.elapsed());
+        }
     }
 }
