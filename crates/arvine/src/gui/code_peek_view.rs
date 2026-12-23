@@ -2,19 +2,21 @@
 //! right. Paths and contents are untrusted and only ever drawn as text.
 
 use arvine_mux::review::{FileVerdict, PendingReview, ReviewKind};
-use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, rgba, AnyElement, Context, FontWeight, MouseButton, SharedString, Window,
+};
 
 use super::code_peek::{Action, CodePeekState};
 use super::code_peek_diff::{Cell, Change, FileView, Row};
 use super::edits::PeekView;
 use super::panels::{sidebar_card, sidebar_tile};
-use super::sheen::scroll_sheen;
+use super::sheen::sheen;
 use super::tooltips::tip;
 use super::ArvineView;
 use super::{edits_diff, edits_rail, icons};
 use crate::theme::{Radius, Space, Theme};
 
-const RAIL_W_PX: f32 = 280.0;
+const RAIL_W_PX: f32 = 384.0;
 
 pub(super) fn button(
     t: Theme,
@@ -44,6 +46,7 @@ fn act(action: Action) -> impl Fn(&mut ArvineView, &mut Window, &mut Context<Arv
     move |view, window, cx| view.on_peek_action(action.clone(), window, cx)
 }
 
+/// The rail's first line: title and the Edits | PR switch.
 fn view_switch(shown: PeekView, t: Theme, cx: &mut Context<ArvineView>) -> gpui::Div {
     let edits = button(
         t,
@@ -54,11 +57,35 @@ fn view_switch(shown: PeekView, t: Theme, cx: &mut Context<ArvineView>) -> gpui:
     );
     let pr = button(t, "peek-pr", "PR", |view, _, cx| view.open_held(cx), cx);
     let buttons = [(edits, PeekView::Edits), (pr, PeekView::Pr)];
+    let parts = buttons.map(|(el, view)| {
+        el.px(Space::md())
+            .py(px(2.))
+            .rounded(Radius::pill())
+            .text_color(t.text_muted())
+            .when(view == shown, |el| {
+                el.bg(t.bg_card_active()).text_color(t.text_primary())
+            })
+    });
+    let switch = div()
+        .flex()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(Radius::pill())
+        .border_1()
+        .border_color(t.border())
+        .bg(t.bg_card())
+        .children(parts);
+    let title = div().text_sm().font_weight(FontWeight::SEMIBOLD);
     div()
         .flex()
-        .gap(Space::xs())
-        .p(Space::sm())
-        .children(buttons.map(|(el, view)| el.when(view == shown, |el| el.bg(t.bg_header()))))
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .px(Space::md())
+        .pt(Space::md())
+        .pb(Space::sm())
+        .child(title.child("Code Peek"))
+        .child(switch)
 }
 
 fn side(t: Theme, cell: Option<&Cell>, tint: (gpui::Rgba, gpui::Rgba)) -> gpui::Div {
@@ -284,17 +311,18 @@ impl ArvineView {
             mgr.reviews().cloned().collect()
         };
         let shown = reviews.iter().any(|r| state.review_id == Some(r.id));
-        let mut rail = div()
-            .id("peek-rail")
+        let rail = div()
             .w(px(RAIL_W_PX))
             .flex_shrink_0()
             .h_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .bg(t.bg_sidebar())
             .border_r_1()
             .border_color(t.border())
-            .child(scroll_sheen(px(0.), t.light))
+            .child(sheen(px(0.), t.light))
             .child(view_switch(self.wiring.edits.view, t, cx));
-        let page = |rail: gpui::Stateful<gpui::Div>, right: AnyElement| {
+        let page = |rail: gpui::Div, right: AnyElement| {
             div()
                 .flex_1()
                 .min_w(px(0.))
@@ -309,13 +337,22 @@ impl ArvineView {
                 .into_any_element()
         };
         if self.wiring.edits.view == PeekView::Edits {
-            let edits = &self.wiring.edits.review;
-            rail = rail.child(edits_rail::render(edits, t, cx));
-            return page(rail, edits_diff::render(edits, t, cx));
+            let edits = &self.wiring.edits;
+            let rail = rail
+                .child(edits_rail::render(&edits.review, &edits.scroll, t, cx))
+                .children(self.render_file_menu(cx));
+            return page(rail, edits_diff::render(&edits.review, t, cx));
         }
-        for review in &reviews {
-            rail = rail.child(rail_review(state, review, t, cx));
-        }
+        let held = reviews.iter().map(|r| rail_review(state, r, t, cx));
+        let held: Vec<_> = held.collect();
+        let rail = rail.child(
+            div()
+                .id("peek-rail")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .children(held),
+        );
         let reason = state.reason.as_ref().map(|(path, text)| {
             div()
                 .flex()
