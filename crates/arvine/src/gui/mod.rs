@@ -465,14 +465,8 @@ impl ArvineView {
         let active = mgr.active_workspace_id();
         let now = Instant::now();
         let active_cwd = active.and_then(|id| mgr.workspace(id).map(|w| (id, w.cwd.as_path())));
-        let last_ws = self.git_cwd.as_ref().map(|(id, _)| *id);
         if cwd::cwd_changed(&mut self.git_cwd, active_cwd) {
             self.git_last = None;
-            // Same workspace, new directory: the old repo's lists must not linger.
-            if let Some(id) = active.filter(|id| last_ws == Some(*id)) {
-                dirty |= mgr.set_workspace_worktrees(id, Vec::new());
-                dirty |= mgr.set_workspace_prs(id, Vec::new());
-            }
         }
         dirty |= self.pane_diffs.take_changed();
         if git_refresh_due(self.git_last, active, self.git_focus_gained, now) {
@@ -501,8 +495,9 @@ impl ArvineView {
                     }
                     let prs = list_pull_requests(&cwd);
                     let mut m = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
-                    if git_gen.load(Ordering::SeqCst) == gen {
-                        m.set_workspace_prs(id, prs.unwrap_or_default());
+                    // A failed listing keeps the last one; an empty answer empties it.
+                    if let (true, Ok(prs)) = (git_gen.load(Ordering::SeqCst) == gen, prs) {
+                        m.set_workspace_prs(id, prs);
                     }
                 });
             }

@@ -322,7 +322,12 @@ impl Workspace {
     /// Workspace directory (crumb, git summary, diff) tracks the active pane's live cwd.
     fn follow_active_cwd(&mut self) {
         if let Some(p) = self.panes.get(&self.active_pane) {
-            self.cwd = p.cwd.clone();
+            if self.cwd != p.cwd {
+                self.cwd = p.cwd.clone();
+                // They belong to the old directory; a failed re-listing must not keep them.
+                self.worktrees.clear();
+                self.prs.clear();
+            }
         }
     }
 }
