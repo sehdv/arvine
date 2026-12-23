@@ -298,7 +298,7 @@ fn between(words: &[&str], equal: impl Iterator<Item = Range<usize>>) -> Vec<Ran
     };
     let mut marks: Vec<Range<usize>> = Vec::new();
     let (mut word, mut byte) = (0, 0);
-    for same in equal.chain([words.len()..words.len()]) {
+    for same in equal.chain(std::iter::once(words.len()..words.len())) {
         let gap = len(word..same.start);
         if gap > 0 {
             match marks.last_mut() {
@@ -403,6 +403,22 @@ mod tests {
         assert_eq!(a.marks, vec![12..15]);
         assert_eq!(b.marks, vec![12..15]);
         assert_eq!(marked(&b), ["sum"]);
+    }
+
+    #[test]
+    fn last_word_changes_mark_up_to_the_end() {
+        let changed = first_pair(&text_diff("let total = count;", "let total = limit"));
+        assert_eq!(
+            (marked(&changed.0), marked(&changed.1)),
+            (vec!["count;"], vec!["limit"])
+        );
+        let grew = first_pair(&text_diff("alpha beta", "alpha beta gamma"));
+        assert_eq!((marked(&grew.0), marked(&grew.1)), (vec![], vec![" gamma"]));
+        let shrank = first_pair(&text_diff("alpha beta gamma", "alpha beta"));
+        assert_eq!(
+            (marked(&shrank.0), marked(&shrank.1)),
+            (vec![" gamma"], vec![])
+        );
     }
 
     #[test]

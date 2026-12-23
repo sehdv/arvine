@@ -595,7 +595,9 @@ mod tests {
         (found, state)
     }
 
-    fn check(cases: &[(&str, &str, &[(&str, Token)])]) {
+    type Case<'a> = (&'a str, &'a str, &'a [(&'a str, Token)]);
+
+    fn check(cases: &[Case]) {
         for &(path, line, want) in cases {
             assert_eq!(run(path, &[line]).0[0], want, "{path}: {line}");
         }
