@@ -45,6 +45,8 @@ pub(super) struct FileView {
     pub rows: Vec<Row>,
     /// Rows beyond the cap.
     pub hidden: usize,
+    /// Those of them that have an old side.
+    hidden_old: usize,
     /// What the rows alone do not say; never empty when there are no rows.
     pub notes: Vec<String>,
     /// The old path of a rename or mode change whose text is still to be read.
@@ -147,7 +149,10 @@ fn rows(lines: &[ParsedDiffLine]) -> Vec<Row> {
                         out[i].1 = new;
                         open = Some(i + 1);
                     }
-                    None => out.push((None, new)),
+                    None => {
+                        open = None;
+                        out.push((None, new));
+                    }
                 }
             }
             DiffLineKind::Context => {
@@ -257,6 +262,7 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
                     binary,
                     rows,
                     hidden: 0,
+                    hidden_old: 0,
                     notes,
                     unread,
                 };
@@ -269,12 +275,15 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
 }
 
 fn cap(file: &mut FileView) {
-    file.hidden += file.rows.len().saturating_sub(MAX_ROWS);
+    let hidden = file.rows.get(MAX_ROWS..).unwrap_or_default();
+    file.hidden += hidden.len();
+    file.hidden_old += hidden.iter().filter(|(old, _)| old.is_some()).count();
     file.rows.truncate(MAX_ROWS);
 }
 
 /// The old path of each rename gets its own entry: it may be listed, and approved, by itself.
-fn add_moved_from(files: &mut BTreeMap<String, FileView>) {
+/// `partial` diffs lack lines of the old file, so those are not counted.
+fn add_moved_from(files: &mut BTreeMap<String, FileView>, partial: bool) {
     let gone: Vec<(String, FileView)> = files
         .iter()
         .filter_map(|(path, file)| {
@@ -292,12 +301,18 @@ fn add_moved_from(files: &mut BTreeMap<String, FileView>) {
                     None,
                 ))
             });
+            let mut notes = vec![format!("moved to {path}")];
+            // The old lines a partial diff leaves out are not known.
+            if partial && file.hidden_old > 0 {
+                notes.push("more lines are not shown".into());
+            }
             let view = FileView {
                 change: Change::Deleted,
                 binary: file.binary,
                 rows: rows.collect(),
-                hidden: file.hidden,
-                notes: vec![format!("moved to {path}")],
+                hidden: if partial { 0 } else { file.hidden_old },
+                hidden_old: file.hidden_old,
+                notes,
                 unread: None,
             };
             Some((unquote(from), view))
@@ -372,6 +387,7 @@ fn load_commit(cwd: &Path, argv: &[String]) -> Result<BTreeMap<String, FileView>
             binary: false,
             rows: Vec::new(),
             hidden: 0,
+            hidden_old: 0,
             notes: vec!["interactive commit: what it takes is chosen when it runs".into()],
             unread: None,
         };
@@ -472,7 +488,7 @@ pub(super) fn load(
         ReviewKind::GhPrMerge => load_merge(cwd, argv, snapshot)?,
     };
     loaded.files.values_mut().for_each(remarks);
-    add_moved_from(&mut loaded.files);
+    add_moved_from(&mut loaded.files, loaded.partial);
     Ok(loaded)
 }
 
@@ -515,6 +531,118 @@ mod tests {
                 pair("", "4:e*"),
             ]
         );
+    }
+
+    #[test]
+    fn added_lines_beyond_the_removed_ones_each_get_a_row() {
+        let raw = "diff --git a/f b/f\n@@ -1 +1,3 @@\n-a\n+x\n+y\n+z\n";
+        assert_eq!(
+            shown(&file_views(raw)["f"].rows),
+            [pair("1:a*", "1:x*"), pair("", "2:y*"), pair("", "3:z*")]
+        );
+    }
+
+    /// A diff of one file, with the cells each side must show and the rows it must take.
+    #[derive(Default)]
+    struct Made {
+        raw: String,
+        old: Vec<(u32, String)>,
+        new: Vec<(u32, String)>,
+        rows: usize,
+        at: (u32, u32),
+    }
+
+    impl Made {
+        fn hunk(&mut self, start: u32) {
+            self.at = (start, start);
+            self.raw += &format!("@@ -{start} +{start} @@\n");
+        }
+
+        fn context(&mut self) {
+            let text = format!("c{}", self.rows);
+            self.raw += &format!(" {text}\n");
+            self.old.push((self.at.0, text.clone()));
+            self.new.push((self.at.1, text));
+            self.at = (self.at.0 + 1, self.at.1 + 1);
+            self.rows += 1;
+        }
+
+        fn run(&mut self, removed: usize, added: usize, marker: bool) {
+            let row = self.rows;
+            for i in 0..removed {
+                let text = format!("r{row}.{i}");
+                self.raw += &format!("-{text}\n");
+                self.old.push((self.at.0, text));
+                self.at.0 += 1;
+            }
+            if marker {
+                self.raw += "\\ No newline at end of file\n";
+            }
+            for i in 0..added {
+                let text = format!("a{row}.{i}");
+                self.raw += &format!("+{text}\n");
+                self.new.push((self.at.1, text));
+                self.at.1 += 1;
+            }
+            self.rows += removed.max(added);
+        }
+
+        /// Both sides hold their lines in order, and every row holds something.
+        fn check(&self) {
+            let file = &file_views(&format!("diff --git a/f b/f\n{}", self.raw))["f"];
+            let side = |pick: fn(&Row) -> Option<&Cell>| {
+                let cells = file.rows.iter().filter_map(pick);
+                cells.map(|c| (c.line, c.text.clone())).collect::<Vec<_>>()
+            };
+            let old = side(|r| r.0.as_ref());
+            let new = side(|r| r.1.as_ref());
+            if file.hidden == 0 {
+                assert_eq!(old, self.old, "{}", self.raw);
+                assert_eq!(new, self.new, "{}", self.raw);
+            }
+            assert!(file.rows.iter().all(|r| r.0.is_some() || r.1.is_some()));
+            assert_eq!(file.rows.len() + file.hidden, self.rows, "{}", self.raw);
+        }
+    }
+
+    #[test]
+    fn every_changed_line_is_shown_for_any_mix_of_removed_and_added() {
+        for (r, a) in (0..=6).flat_map(|r| (0..=6).map(move |a| (r, a))) {
+            for marker in [false, true] {
+                let mut one = Made::default();
+                one.hunk(1);
+                one.run(r, a, marker);
+                one.check();
+
+                let mut runs = Made::default();
+                runs.hunk(1);
+                runs.run(r, a, marker);
+                runs.context();
+                runs.run(a, r, marker);
+                runs.check();
+
+                let mut hunks = Made::default();
+                hunks.hunk(1);
+                hunks.run(r, a, marker);
+                hunks.hunk(100);
+                hunks.run(a, r, marker);
+                hunks.check();
+            }
+        }
+    }
+
+    #[test]
+    fn rows_past_the_cap_are_counted_exactly() {
+        for (r, a) in [
+            (1, MAX_ROWS + 3),
+            (MAX_ROWS + 3, 1),
+            (MAX_ROWS, MAX_ROWS + 3),
+        ] {
+            let mut made = Made::default();
+            made.hunk(1);
+            made.run(r, a, false);
+            made.check();
+        }
     }
 
     #[test]
@@ -584,6 +712,26 @@ mod tests {
         let raw = format!("diff --git a/f b/f\n@@ -0,0 +1,9999 @@\n{body}");
         let file = &file_views(&raw)["f"];
         assert_eq!((file.rows.len(), file.hidden), (MAX_ROWS, 5));
+    }
+
+    #[test]
+    fn the_old_path_of_a_capped_rename_counts_only_hidden_old_lines() {
+        let body = " c\n".repeat(MAX_ROWS) + "-r\n-r\n c\n+a\n+a\n+a\n+a\n";
+        let raw = format!("diff --git a/o b/n\nrename from o\nrename to n\n@@ -1 +1 @@\n{body}");
+        let more = "more lines are not shown";
+        for (partial, hidden, notes) in [
+            (false, 3, vec!["moved to n"]),
+            (true, 0, vec!["moved to n", more]),
+        ] {
+            let mut files = file_views(&raw);
+            add_moved_from(&mut files, partial);
+            assert_eq!(files["n"].hidden, 7);
+            assert_eq!(
+                (files["o"].rows.len(), files["o"].hidden),
+                (MAX_ROWS, hidden)
+            );
+            assert_eq!(files["o"].notes, notes, "partial: {partial}");
+        }
     }
 
     #[test]
