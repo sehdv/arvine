@@ -243,6 +243,13 @@ fn held_look(file: &TreeFile<Known>, t: Theme) -> (gpui::Rgba, bool) {
     }
 }
 
+/// None for a file whose status is unknown.
+fn held_letter(file: &TreeFile<Known>, t: Theme) -> Option<Div> {
+    file.item
+        .status
+        .then(|| edits_rail::status_letter(&file.status, t))
+}
+
 /// Repository and worktree name of a directory, without running git.
 fn lineage(dir: &Path) -> (String, String) {
     let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
@@ -314,7 +321,8 @@ impl RenderOnce for HeldTree {
                         held_look(file, t),
                         t,
                     );
-                    return held_row(cells, i, &entry.path, verdict, t, cx);
+                    let el = held_row(cells, i, &entry.path, verdict, t, cx);
+                    return el.children(held_letter(file, t));
                 }
                 let (folders, key) = (folders.clone(), row.key.clone());
                 edits_rail::folder_row(row, t).on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -881,11 +889,13 @@ mod tests {
             assert_eq!((&file.status, file.item.counts), (&status, counts));
             assert_eq!((file.added, file.removed), counts.unwrap_or_default());
             assert_eq!(held_look(&file, t), edits_rail::name_look(&status, t));
+            assert!(held_letter(&file, t).is_some(), "{path}");
         }
         // Not loaded yet, failed, or missing from the diff.
         for (path, loaded) in [("del", None), ("gone", Some(&loaded))] {
             let file = held_file(path, loaded, &names());
             assert_eq!(held_look(&file, t), (t.text_primary(), false), "{path}");
+            assert!(held_letter(&file, t).is_none(), "{path}");
             assert_eq!(file.item.counts, None, "{path}");
         }
     }

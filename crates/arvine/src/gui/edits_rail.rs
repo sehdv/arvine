@@ -92,6 +92,27 @@ pub(super) fn name_look(status: &FileStatus, t: Theme) -> (Rgba, bool) {
     }
 }
 
+fn letter(status: &FileStatus) -> &'static str {
+    match status {
+        FileStatus::Added => "A",
+        FileStatus::Modified => "M",
+        FileStatus::Deleted => "D",
+        FileStatus::Renamed { .. } => "R",
+    }
+}
+
+/// Names a file's status at the end of its row.
+pub(super) fn status_letter(status: &FileStatus, t: Theme) -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .justify_center()
+        .w(px(14.))
+        .text_size(px(12.))
+        .text_color(name_look(status, t).0)
+        .child(letter(status))
+}
+
 fn file_label(name: &str, status: &FileStatus) -> String {
     match status {
         FileStatus::Renamed { from } => {
@@ -331,6 +352,7 @@ fn file_row(
                 .child(icon_button(open, t, open_label(Os::current()))),
         )
     };
+    let el = el.child(status_letter(&file.status, t));
     let menu = id.clone();
     on_press(el, Action::Select(id.clone()), cx).on_mouse_down(
         MouseButton::Right,
@@ -550,7 +572,7 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::Visibility;
+    use gpui::{JustifyContent, Visibility};
 
     #[test]
     fn status_sets_the_name_colour_and_strike() {
@@ -563,6 +585,28 @@ mod tests {
             (FileStatus::Deleted, (t.diff_del(), true)),
         ] {
             assert_eq!(name_look(&status, t), look, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn each_status_has_its_letter_in_the_colour_of_its_name() {
+        let t = Theme::from_frosted(false);
+        let renamed = FileStatus::Renamed { from: "a".into() };
+        for (status, text, color) in [
+            (FileStatus::Added, "A", t.diff_add()),
+            (FileStatus::Modified, "M", t.warm_orange(0xff)),
+            (renamed, "R", t.warm_orange(0xff)),
+            (FileStatus::Deleted, "D", t.diff_del()),
+        ] {
+            assert_eq!(letter(&status), text);
+            let mut element = status_letter(&status, t);
+            let style = element.style();
+            assert_eq!(style.text.color, Some(color.into()), "{text}");
+            assert_eq!(style.text.strikethrough, None, "{text}");
+            assert_eq!(style.text.font_size, Some(px(12.).into()), "{text}");
+            assert_eq!(style.size.width, Some(px(14.).into()), "{text}");
+            assert_eq!(style.flex_shrink, Some(0.), "{text}");
+            assert_eq!(style.justify_content, Some(JustifyContent::Center));
         }
     }
 

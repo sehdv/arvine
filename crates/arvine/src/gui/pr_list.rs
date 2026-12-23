@@ -22,7 +22,9 @@ use super::code_peek_view::button;
 use super::diff_view::{load_error, pr_color};
 use super::edits::PeekView;
 use super::edits_diff::{DiffView, Plain};
-use super::edits_rail::{file_cells, folder_row, list_row, small, ROW_H, TREE_GROUP};
+use super::edits_rail::{
+    file_cells, folder_row, list_row, small, status_letter, ROW_H, TREE_GROUP,
+};
 use super::tooltips::tip;
 use super::{icons, ArvineView};
 use crate::edit_review::{self, Diff};
@@ -424,7 +426,8 @@ fn draw(list: &PrList, row: &Row, t: Theme, cx: &mut Context<ArvineView>) -> Any
                 return on_press(folder_row(row, t), folder, cx).into_any_element();
             };
             let selected = list.selected.as_ref().is_some_and(|f| f.item == file.item);
-            let el = file_cells(row, file, &row.key, selected, file.path.clone(), t);
+            let el = file_cells(row, file, &row.key, selected, file.path.clone(), t)
+                .child(status_letter(&file.status, t));
             on_press(el, Action::Select(file.item.clone()), cx).into_any_element()
         }
     }
