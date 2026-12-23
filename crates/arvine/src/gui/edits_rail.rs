@@ -13,13 +13,14 @@ use gpui::{
 };
 
 use super::code_peek_view::button;
-use super::edits::menu::open_file;
+use super::edits::menu::open_label;
 use super::edits::{action_button, acts};
 use super::tooltips::tip;
 use super::{icons, ArvineView};
 use crate::edit_review::{Act, Action, EditReview, File, Tab};
 use crate::opener::shell_path;
 use crate::theme::{Radius, Space, Theme};
+use crate::window_controls::Os;
 
 const ROW_H: f32 = 24.;
 
@@ -267,7 +268,7 @@ fn file_row(
             t,
             SharedString::from(format!("edit-open-{id}")),
             icons::icon(icons::EXTERNAL, 13., t.icon()),
-            move |_, _, cx| open_file(&root, &path, cx),
+            move |view, _, cx| view.open_file(&root, &path, cx),
             cx,
         );
         el.child(
@@ -275,7 +276,7 @@ fn file_row(
                 .flex()
                 .flex_shrink_0()
                 .children(buttons)
-                .child(icon_button(open, t, "Open file")),
+                .child(icon_button(open, t, open_label(Os::current()))),
         )
     };
     let menu = id.clone();

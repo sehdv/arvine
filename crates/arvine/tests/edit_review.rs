@@ -486,6 +486,21 @@ fn clearing_asks_when_a_change_arrived_unseen() {
 }
 
 #[test]
+fn a_said_message_is_replaced_by_the_next_one_or_the_next_action() {
+    let mut f = Fixture::with(&["a", "b"]);
+    f.review.say("a: one".into());
+    f.review.say("a: two".into());
+    assert_eq!(f.review.status(), ["a: two"]);
+    f.act(Action::Reload);
+    assert_eq!(f.review.status(), ["a: two"], "a reload is not the user's");
+    f.press(Act::Accept, "a");
+    assert_eq!(f.review.status(), ["Accepted a"]);
+    f.review.say("b: three".into());
+    f.review.say(String::new());
+    assert!(f.review.status().is_empty(), "{}", f.status());
+}
+
+#[test]
 fn with_history_off_clearing_deletes() {
     let mut f = Fixture::with(&["a"]);
     f.review.keep_history = false;

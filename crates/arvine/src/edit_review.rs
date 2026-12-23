@@ -247,6 +247,11 @@ impl EditReview {
         lines.into_iter().flatten().collect()
     }
 
+    /// Shows a message until the next one or the next action on a file; an empty one clears it.
+    pub fn say(&mut self, said: String) {
+        self.status = Some(said).filter(|s| !s.is_empty());
+    }
+
     pub fn handle(&mut self, action: Action) -> Vec<Job> {
         match action {
             Action::Reload => vec![self.load()],

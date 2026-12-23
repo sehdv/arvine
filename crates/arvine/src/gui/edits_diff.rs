@@ -713,8 +713,8 @@ fn end_labels(old: Option<&Line>, new: Option<&Line>) -> Option<(&'static str, &
     (old != new).then(|| (name(old), name(new)))
 }
 
-/// The tool line and the rows. It draws itself after the view that holds it, because the caller
-/// of [`render`] has only the review state at hand.
+/// The tool line and the rows. It draws itself after the view that holds it, because
+/// `render_diff` changes the view and needs the window; the caller of [`render`] has neither.
 #[derive(IntoElement)]
 struct Pane(Entity<ArvineView>);
 

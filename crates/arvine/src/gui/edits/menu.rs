@@ -1,5 +1,5 @@
 //! The right-click menu of a file row in the Edits rail. Paths are untrusted: files are only shown
-//! in the file manager, never executed, and nothing that could act as a key is typed.
+//! as text or in the file manager, never executed, and nothing that could act as a key is typed.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,20 +7,22 @@ use std::sync::Arc;
 use arvine_mux::pane_io::PaneIo;
 use arvine_mux::workspace::PaneId;
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, AnyElement, App, ClipboardItem, Context,
+    anchored, deferred, div, point, prelude::*, px, AnyElement, ClipboardItem, Context,
     KeyDownEvent, MouseButton, Pixels, Point, Size, Window,
 };
 
 use super::Edits;
 use crate::gui::pane_io::GuiPaneIo;
 use crate::gui::ArvineView;
-use crate::opener::{resolve_repo_file, shell_path, show_folder};
+use crate::opener::{
+    has_editor, on_disk, open_text, resolve_repo_file, reveal, shell_path, show_folder, text_file,
+};
 use crate::theme::{Radius, Space};
 use crate::window_controls::Os;
 
 const MENU_W: f32 = 180.;
 const ITEM_H: f32 = 24.;
-/// Four items, the divider with its margins, padding and border.
+/// At most four items, the divider with its margins, padding and border.
 const MENU_H: f32 = 4. * ITEM_H + 9. + 8. + 2.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +37,7 @@ pub(super) struct FileMenu {
     id: String,
     path: PathBuf,
     at: Point<Pixels>,
-    items: [(Item, bool); 4],
+    items: Vec<(Item, bool)>,
 }
 
 impl Edits {
@@ -47,11 +49,6 @@ impl Edits {
     }
 }
 
-/// The file on disk; None if it is gone or outside `root`.
-fn on_disk(root: &Path, path: &Path) -> Option<PathBuf> {
-    resolve_repo_file(root, path.strip_prefix(root).ok()?.to_str()?)
-}
-
 /// The nearest folder of a deleted file that is still there, at most up to `root`.
 fn folder_left(root: &Path, path: &Path) -> Option<PathBuf> {
     if path.symlink_metadata().is_ok() {
@@ -61,13 +58,6 @@ fn folder_left(root: &Path, path: &Path) -> Option<PathBuf> {
     folders
         .filter_map(|dir| resolve_repo_file(root, Path::new(".").join(dir).to_str()?))
         .find(|dir| dir.is_dir())
-}
-
-/// Selects the file in the file manager. The system's default action could run a script.
-pub(in crate::gui) fn open_file(root: &Path, path: &Path, cx: &App) {
-    if let Some(file) = on_disk(root, path) {
-        cx.reveal_path(&shell_path(&file));
-    }
 }
 
 /// What to type for a path: quoted if it needs to be, with a space after it. None if a character
@@ -87,14 +77,26 @@ fn chat_text(path: &Path) -> Option<String> {
 }
 
 /// The items in order, and whether each can be used.
-fn items(root: &Path, path: &Path, pane: bool) -> [(Item, bool); 4] {
-    let there = on_disk(root, path).is_some();
-    [
-        (Item::Open, there),
-        (Item::Reveal, there || folder_left(root, path).is_some()),
+fn items(root: &Path, path: &Path, pane: bool, os: Os) -> Vec<(Item, bool)> {
+    let shown = on_disk(root, path).is_ok() || folder_left(root, path).is_some();
+    let mut items = vec![
+        (Item::Reveal, shown),
         (Item::CopyPath, true),
         (Item::Chat, pane && chat_text(path).is_some()),
-    ]
+    ];
+    // Without an editor, opening is the same as revealing.
+    if has_editor(os) {
+        items.insert(0, (Item::Open, text_file(root, path).is_ok()));
+    }
+    items
+}
+
+/// What the button that opens a file does.
+pub(in crate::gui) fn open_label(os: Os) -> &'static str {
+    match has_editor(os) {
+        true => label(Item::Open, os),
+        false => label(Item::Reveal, os),
+    }
 }
 
 fn label(item: Item, os: Os) -> &'static str {
@@ -102,7 +104,7 @@ fn label(item: Item, os: Os) -> &'static str {
         (Item::Open, _) => "Open File",
         (Item::Reveal, Os::Windows) => "Reveal in Explorer",
         (Item::Reveal, Os::MacOs) => "Reveal in Finder",
-        (Item::Reveal, Os::Linux) => "Reveal in file manager",
+        (Item::Reveal, Os::Linux) => "Show in file manager",
         (Item::CopyPath, _) => "Copy Path",
         (Item::Chat, _) => "Add to agent chat",
     }
@@ -142,7 +144,7 @@ impl ArvineView {
             id: id.into(),
             path: file.item.path.clone(),
             at: inside(at, window.viewport_size()),
-            items: items(&file.item.root, &file.item.path, pane),
+            items: items(&file.item.root, &file.item.path, pane, Os::current()),
         });
         cx.notify();
     }
@@ -160,6 +162,19 @@ impl ArvineView {
         event.keystroke.key.eq_ignore_ascii_case("escape")
     }
 
+    pub(in crate::gui) fn open_file(&mut self, root: &Path, path: &Path, cx: &mut Context<Self>) {
+        let result = open_text(cx, root, path);
+        self.say_file(path, result, cx);
+    }
+
+    /// Shows why an action on a file failed; one that worked clears the last message.
+    fn say_file(&mut self, path: &Path, result: Result<(), &str>, cx: &mut Context<Self>) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let said = result.err().map(|why| format!("{name}: {why}"));
+        self.wiring.edits.review.say(said.unwrap_or_default());
+        cx.notify();
+    }
+
     fn run_file_item(&mut self, item: Item, cx: &mut Context<Self>) {
         cx.notify();
         let Some(menu) = self.wiring.edits.menu.take() else {
@@ -171,26 +186,34 @@ impl ArvineView {
             return;
         };
         let root = &file.item.root;
-        match item {
-            Item::Open => open_file(root, path, cx),
+        let result = match item {
+            Item::Open => open_text(cx, root, path),
             Item::Reveal => match folder_left(root, path) {
-                Some(folder) => show_folder(cx, &folder),
-                None => open_file(root, path, cx),
+                Some(folder) => {
+                    show_folder(cx, &folder);
+                    Ok(())
+                }
+                None => reveal(cx, root, path),
             },
             Item::CopyPath => {
                 let text = shell_path(path).to_string_lossy().into_owned();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                Ok(())
             }
-            Item::Chat => {
-                if let (Some(pane), Some(text)) = (self.chat_pane(), chat_text(path)) {
+            Item::Chat => match (self.chat_pane(), chat_text(path)) {
+                (Some(pane), Some(text)) => {
                     let io = GuiPaneIo {
                         ptys: Arc::clone(&self.ptys),
                         failures: Arc::clone(&self.spawn_failures),
                     };
-                    let _ = io.send(pane, &text, false);
+                    let sent = io.send(pane, &text, false);
+                    sent.map_err(|_| "it could not be added to the agent chat")
                 }
-            }
-        }
+                (None, _) => Err("the agent's pane has ended"),
+                (_, None) => Err("its path cannot be typed into a chat"),
+            },
+        };
+        self.say_file(path, result, cx);
     }
 
     pub(in crate::gui) fn render_file_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -212,7 +235,7 @@ impl ArvineView {
                 this.wiring.edits.menu = None;
                 cx.notify();
             }));
-        for (item, on) in menu.items {
+        for &(item, on) in &menu.items {
             if item == Item::Chat {
                 panel = panel.child(div().my(Space::xs()).h(px(1.)).bg(t.border()));
             }
@@ -261,7 +284,7 @@ mod tests {
     }
 
     fn on(root: &Path, path: &Path, pane: bool) -> Vec<Item> {
-        let items = items(root, path, pane).into_iter();
+        let items = items(root, path, pane, Os::Windows).into_iter();
         items.filter(|(_, on)| *on).map(|(item, _)| item).collect()
     }
 
@@ -292,6 +315,43 @@ mod tests {
         let all = [Item::Open, Item::Reveal, Item::CopyPath, Item::Chat];
         assert_eq!(on(&root, &file, true), all);
         assert_eq!(on(&root, &file, false), all[..3]);
+    }
+
+    #[test]
+    fn a_binary_file_is_not_offered_as_text() {
+        let (_dir, root) = repo();
+        let file = root.join("src").join("a.rs");
+        fs::write(&file, b"a\0b").unwrap();
+        assert_eq!(on(&root, &file, false), [Item::Reveal, Item::CopyPath]);
+    }
+
+    #[test]
+    fn a_system_without_an_editor_only_offers_the_file_manager() {
+        let (_dir, root) = repo();
+        let file = root.join("src").join("a.rs");
+        for (os, first, button) in [
+            (
+                Os::Windows,
+                vec!["Open File", "Reveal in Explorer"],
+                "Open File",
+            ),
+            (
+                Os::MacOs,
+                vec!["Open File", "Reveal in Finder"],
+                "Open File",
+            ),
+            (
+                Os::Linux,
+                vec!["Show in file manager"],
+                "Show in file manager",
+            ),
+        ] {
+            let items = items(&root, &file, true, os).into_iter();
+            let labels: Vec<_> = items.map(|(item, _)| label(item, os)).collect();
+            let rest = vec!["Copy Path", "Add to agent chat"];
+            assert_eq!(labels, [first, rest].concat());
+            assert_eq!(open_label(os), button);
+        }
     }
 
     #[test]
