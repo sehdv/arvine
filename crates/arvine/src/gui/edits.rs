@@ -1,6 +1,8 @@
 //! Connects the edit review state to Code Peek: which view shows, when the list loads, background
 //! jobs and keys.
 
+pub(super) mod menu;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use gpui::{prelude::*, Context, ElementId, KeyDownEvent, Modifiers};
 
 use super::code_peek_view::button;
 use super::edits_diff::{Colours, DiffView};
+use super::edits_rail::Scroll;
 use super::settings_overlay::pending_files;
 use super::ArvineView;
 use crate::edit_review::{run, Act, Action, EditReview, Job, Tab};
@@ -44,6 +47,9 @@ pub(super) struct Edits {
     pub review: EditReview,
     /// What is on screen of `review`; synced in `edits_changed`.
     pub diff: DiffView,
+    pub scroll: Scroll,
+    /// Open right-click menu of a file row.
+    menu: Option<menu::FileMenu>,
     store: Arc<EditStore>,
     loads: Loads,
     queue: Queue,
@@ -57,6 +63,8 @@ impl Edits {
             view: PeekView::default(),
             review: EditReview::new(prefs.auto_advance, prefs.keep_history),
             diff: DiffView::default(),
+            scroll: Scroll::default(),
+            menu: None,
             store: Arc::new(EditStore::new(home, LOCK_WAIT)),
             loads: Loads::default(),
             queue: Queue::default(),
@@ -65,6 +73,7 @@ impl Edits {
     }
 
     pub fn opened(&mut self, how: Opened) {
+        self.menu = None;
         self.view = match how {
             Opened::Button => PeekView::Edits,
             Opened::Review | Opened::NewReview => PeekView::Pr,
@@ -246,6 +255,7 @@ impl ArvineView {
 
     pub(super) fn do_edit_action(&mut self, action: Action, cx: &mut Context<Self>) {
         let jobs = self.wiring.edits.review.handle(action);
+        self.wiring.edits.drop_gone_menu();
         self.run_edit_jobs(jobs, cx);
         self.edits_changed(cx);
     }
@@ -273,6 +283,9 @@ impl ArvineView {
 
     /// True if the key was for the Edits view.
     pub(super) fn edits_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if self.key_closes_file_menu(event, cx) {
+            return true;
+        }
         let edits = &self.wiring.edits;
         let view = self.wiring.tab.shown().then_some(edits.view);
         let typing = self.wiring.code_peek.reason.is_some()
@@ -344,6 +357,7 @@ impl ArvineView {
             let _ = view.update(cx, |this, cx| {
                 let edits = &mut this.wiring.edits;
                 let jobs = edits.review.finish(done);
+                edits.drop_gone_menu();
                 if let Some(next) = entry.and_then(|id| edits.queue.next(&id)) {
                     this.spawn_edit_job(next, cx);
                 }
