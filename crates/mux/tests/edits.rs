@@ -250,6 +250,25 @@ fn a_user_edit_blocks_reject_until_forced_and_is_kept() {
 }
 
 #[test]
+fn only_a_forced_reject_of_a_users_change_makes_the_next_reject_ask() {
+    let f = Fixture::new();
+    let (path, id) = f.edited();
+    for force in [false, true] {
+        f.store.reject(&id, force).unwrap();
+        f.store.reapply(&id, false).unwrap();
+    }
+    // Both replaced only the agent's version, so this one needs no force either.
+    f.store.reject(&id, false).unwrap();
+    f.store.reapply(&id, false).unwrap();
+
+    fs::write(&path, USER).unwrap();
+    f.store.reject(&id, true).unwrap();
+    f.store.reapply(&id, false).unwrap();
+    assert_eq!(f.store.reject(&id, false), Err(EditError::Conflict));
+    assert_eq!(fs::read(&path).unwrap(), USER);
+}
+
+#[test]
 fn a_user_edit_blocks_reapply_until_forced_and_is_kept() {
     let f = Fixture::new();
     let (path, id) = f.edited();

@@ -512,6 +512,8 @@ impl Session {
         };
         if rejecting {
             entry.latest = Some(replaced.clone());
+            // Content that was not on record is not known to be the agent's.
+            entry.outside |= !expected;
         }
         let mut kept = None;
         if let (true, Stored::File(name)) = (force, replaced) {
