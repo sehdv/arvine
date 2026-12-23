@@ -5,6 +5,9 @@ mod code_peek_diff;
 mod code_peek_view;
 pub mod cwd;
 mod diff_view;
+mod edits;
+mod edits_diff;
+mod edits_rail;
 pub mod feed_view;
 mod icons;
 mod menu;
@@ -205,6 +208,7 @@ impl ArvineView {
                 .await;
             let keep_going = view
                 .update(cx, |this, cx| {
+                    this.poll_edits(cx);
                     if this.poll_dirty_events() | this.approval_changed() | this.poll_wiring() {
                         cx.notify();
                     }
@@ -243,6 +247,7 @@ impl ArvineView {
         .detach();
 
         Self {
+            wiring: wiring::Wiring::new(&home, prefs),
             home,
             manager,
             ptys,
@@ -297,7 +302,6 @@ impl ArvineView {
             last_pty_sizes: BTreeMap::new(),
             approvals,
             approval_seen: None,
-            wiring: Default::default(),
             _ipc: ipc,
             _runtime: runtime,
         }

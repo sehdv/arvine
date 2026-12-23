@@ -1,7 +1,7 @@
 //! Connects the Code Peek workspace to the app: state, background work, keys.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,17 +12,29 @@ use gpui::{div, prelude::*, px, AnyView, App, Context, KeyDownEvent, MouseButton
 
 use super::code_peek::{self, run_job, Action, CodePeekState, Done, Job, PeekTab};
 use super::diff_view::{DiffLineKind, ParsedDiffLine};
+use super::edits::{Edits, Opened, PeekView};
 use super::icons;
 use super::pane_io::GuiPaneIo;
 use super::ArvineView;
-use crate::theme::{Radius, Space, Theme};
+use crate::theme::{Radius, Space, Theme, UiPrefs};
 
-#[derive(Default)]
 pub(super) struct Wiring {
     pub code_peek: CodePeekState,
     pub tab: PeekTab,
+    pub edits: Edits,
     /// Reviews already announced.
     seen_reviews: HashSet<u64>,
+}
+
+impl Wiring {
+    pub fn new(home: &Path, prefs: UiPrefs) -> Self {
+        Self {
+            code_peek: CodePeekState::default(),
+            tab: PeekTab::default(),
+            edits: Edits::new(home, prefs),
+            seen_reviews: HashSet::new(),
+        }
+    }
 }
 
 pub(super) fn changed_lines(lines: &[ParsedDiffLine]) -> Rc<Vec<ParsedDiffLine>> {
@@ -62,23 +74,32 @@ impl ArvineView {
         let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         self.wiring.tab.follow(mgr.active_workspace_id());
         drop(mgr);
-        if !self.wiring.tab.shown() {
+        if !self.wiring.tab.shown() || self.wiring.edits.view != PeekView::Pr {
             self.wiring.code_peek.reason = None;
         }
     }
 
-    /// Opens or focuses Code Peek, on the review it showed last or else the oldest.
+    /// Opens or focuses Code Peek on the agents' edits.
     pub(super) fn open_peek(&mut self, cx: &mut Context<Self>) {
-        let (active, id) = {
+        let active = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let last = self.wiring.code_peek.review_id;
-            let last = last.filter(|id| mgr.review(*id).is_some());
-            let id = last.or_else(|| mgr.reviews().next().map(|r| r.id));
-            (mgr.active_workspace_id(), id)
+            mgr.active_workspace_id()
         };
         self.wiring.tab.open(active);
         self.overview_hover = false;
         self.rename_edit = None;
+        self.open_edits(cx);
+    }
+
+    /// Switches to the PR view, on the review it showed last or else the oldest.
+    pub(super) fn open_held(&mut self, cx: &mut Context<Self>) {
+        self.wiring.edits.opened(Opened::Review);
+        let id = {
+            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            let last = self.wiring.code_peek.review_id;
+            let last = last.filter(|id| mgr.review(*id).is_some());
+            last.or_else(|| mgr.reviews().next().map(|r| r.id))
+        };
         if let Some(id) = id {
             self.open_review(id, cx);
         }
@@ -98,6 +119,7 @@ impl ArvineView {
             (mgr.active_workspace_id(), mgr.review(id).cloned())
         };
         let Some(review) = review else { return };
+        self.wiring.edits.opened(Opened::Review);
         self.wiring.tab.open(active);
         self.overview_hover = false;
         if self.wiring.code_peek.review_id != Some(id) {
@@ -156,7 +178,8 @@ impl ArvineView {
         .detach();
     }
 
-    /// True while the deny reason input owns the keyboard.
+    /// True if the key was for Code Peek: the deny reason input owns the keyboard, and the Edits
+    /// view has keys of its own.
     pub(super) fn peek_key(
         &mut self,
         event: &KeyDownEvent,
@@ -165,7 +188,7 @@ impl ArvineView {
     ) -> bool {
         self.sync_pages();
         if self.wiring.code_peek.reason.is_none() {
-            return false;
+            return self.edits_key(event, cx);
         }
         let ks = &event.keystroke;
         let (ctrl, alt) = (ks.modifiers.control, ks.modifiers.alt);
@@ -193,6 +216,7 @@ impl ArvineView {
                 let body = format!("Review #{id}: {files} file(s) await approval");
                 // The pane may be gone already; the review stays listed in the Overview.
                 let _ = mgr.notify_pane(ws, pane, Some("review".to_string()), body);
+                self.wiring.edits.opened(Opened::NewReview);
                 changed = true;
             }
         }

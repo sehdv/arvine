@@ -2,24 +2,25 @@
 //! right. Paths and contents are untrusted and only ever drawn as text.
 
 use arvine_mux::review::{FileVerdict, PendingReview, ReviewKind};
-use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedString};
+use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedString, Window};
 
 use super::code_peek::{Action, CodePeekState};
 use super::code_peek_diff::{Cell, Change, FileView, Row};
-use super::icons;
+use super::edits::PeekView;
 use super::panels::{sidebar_card, sidebar_tile};
 use super::sheen::scroll_sheen;
 use super::tooltips::tip;
 use super::ArvineView;
+use super::{edits_diff, edits_rail, icons};
 use crate::theme::{Radius, Space, Theme};
 
 const RAIL_W_PX: f32 = 280.0;
 
-fn button(
+pub(super) fn button(
     t: Theme,
     id: impl Into<gpui::ElementId>,
     label: impl IntoElement,
-    action: Action,
+    press: impl Fn(&mut ArvineView, &mut Window, &mut Context<ArvineView>) + 'static,
     cx: &mut Context<ArvineView>,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -32,10 +33,32 @@ fn button(
             MouseButton::Left,
             cx.listener(move |view, _, window, cx| {
                 cx.stop_propagation();
-                view.on_peek_action(action.clone(), window, cx);
+                press(view, window, cx);
             }),
         )
         .child(label)
+}
+
+/// What a button of the PR view does.
+fn act(action: Action) -> impl Fn(&mut ArvineView, &mut Window, &mut Context<ArvineView>) {
+    move |view, window, cx| view.on_peek_action(action.clone(), window, cx)
+}
+
+fn view_switch(shown: PeekView, t: Theme, cx: &mut Context<ArvineView>) -> gpui::Div {
+    let edits = button(
+        t,
+        "peek-edits",
+        "Edits",
+        |view, _, cx| view.open_edits(cx),
+        cx,
+    );
+    let pr = button(t, "peek-pr", "PR", |view, _, cx| view.open_held(cx), cx);
+    let buttons = [(edits, PeekView::Edits), (pr, PeekView::Pr)];
+    div()
+        .flex()
+        .gap(Space::xs())
+        .p(Space::sm())
+        .children(buttons.map(|(el, view)| el.when(view == shown, |el| el.bg(t.bg_header()))))
 }
 
 fn side(t: Theme, cell: Option<&Cell>, tint: (gpui::Rgba, gpui::Rgba)) -> gpui::Div {
@@ -66,7 +89,7 @@ fn side(t: Theme, cell: Option<&Cell>, tint: (gpui::Rgba, gpui::Rgba)) -> gpui::
         )
 }
 
-fn row(t: Theme, (old, new): &Row) -> gpui::Div {
+pub(super) fn row(t: Theme, (old, new): &Row) -> gpui::Div {
     div()
         .flex()
         .gap(Space::sm())
@@ -117,7 +140,13 @@ fn rail_review(
                 .child(format!("Review #{id} · {kind} · {decided}/{total}")),
         )
         .when(shown, |el| {
-            el.child(button(t, "peek-all", "Accept all", Action::AcceptAll, cx))
+            el.child(button(
+                t,
+                "peek-all",
+                "Accept all",
+                act(Action::AcceptAll),
+                cx,
+            ))
         });
     let mut out = div().flex().flex_col().child(header);
     if !shown {
@@ -143,11 +172,17 @@ fn rail_review(
                 .child(icons::icon(mark, 12., color))
                 .child(icons::file_icon(t, &path))
                 .child(
-                    button(t, ("peek-file", i), name, Action::Select(path.clone()), cx)
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap(),
+                    button(
+                        t,
+                        ("peek-file", i),
+                        name,
+                        act(Action::Select(path.clone())),
+                        cx,
+                    )
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap(),
                 )
                 .child(
                     div()
@@ -158,14 +193,14 @@ fn rail_review(
                     t,
                     ("peek-ok", i),
                     icons::icon(icons::CHECK, 12., t.diff_add()),
-                    Action::Approve(path.clone()),
+                    act(Action::Approve(path.clone())),
                     cx,
                 ))
                 .child(button(
                     t,
                     ("peek-no", i),
                     icons::icon(icons::CLOSE, 12., t.diff_del()),
-                    Action::Deny(path),
+                    act(Action::Deny(path)),
                     cx,
                 )),
         );
@@ -212,7 +247,7 @@ fn compare(
     let loaded = match &state.diff {
         None => return body.child(note("Loading...".into())),
         Some(Err(e)) => {
-            let retry = button(t, "peek-retry", "Retry", Action::Retry, cx);
+            let retry = button(t, "peek-retry", "Retry", act(Action::Retry), cx);
             return body.child(note(e.clone())).child(div().flex().child(retry));
         }
         Some(Ok(loaded)) => loaded,
@@ -257,7 +292,27 @@ impl ArvineView {
             .overflow_y_scroll()
             .border_r_1()
             .border_color(t.border())
-            .child(scroll_sheen(px(0.), t.light));
+            .child(scroll_sheen(px(0.), t.light))
+            .child(view_switch(self.wiring.edits.view, t, cx));
+        let page = |rail: gpui::Stateful<gpui::Div>, right: AnyElement| {
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .flex()
+                .bg(t.bg_pane())
+                .text_xs()
+                // GPUI text defaults to black; names, buttons and notes inherit this.
+                .text_color(t.text_primary())
+                .child(rail)
+                .child(right)
+                .into_any_element()
+        };
+        if self.wiring.edits.view == PeekView::Edits {
+            let edits = &self.wiring.edits.review;
+            rail = rail.child(edits_rail::render(edits, t, cx));
+            return page(rail, edits_diff::render(edits, t, cx));
+        }
         for review in &reviews {
             rail = rail.child(rail_review(state, review, t, cx));
         }
@@ -269,8 +324,20 @@ impl ArvineView {
                 .border_b_1()
                 .border_color(t.border_focus())
                 .child(format!("Why deny {path}? {text}_"))
-                .child(button(t, "peek-send", "Deny", Action::SubmitReason, cx))
-                .child(button(t, "peek-cancel", "Cancel", Action::CancelReason, cx))
+                .child(button(
+                    t,
+                    "peek-send",
+                    "Deny",
+                    act(Action::SubmitReason),
+                    cx,
+                ))
+                .child(button(
+                    t,
+                    "peek-cancel",
+                    "Cancel",
+                    act(Action::CancelReason),
+                    cx,
+                ))
         });
         let title = |text| div().flex_1().px(Space::sm()).child(text);
         let right = div()
@@ -301,18 +368,7 @@ impl ArvineView {
                     )
                     .child(compare(state, t, cx))
             });
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .flex()
-            .bg(t.bg_pane())
-            .text_xs()
-            // GPUI text defaults to black; names, buttons and notes inherit this.
-            .text_color(t.text_primary())
-            .child(rail)
-            .child(right)
-            .into_any_element()
+        page(rail, right.into_any_element())
     }
 
     /// The workspace's sidebar button. It never carries a status ring or dot.
@@ -328,9 +384,11 @@ impl ArvineView {
         }
         let shown = tab.shown();
         let open = cx.listener(|this, _, _, cx| this.open_peek(cx));
+        let pending = Some(self.pending_number()).filter(|n| *n > 0);
         let entry = if compact {
             div()
                 .id("peek-tab")
+                .relative()
                 .size(px(32.))
                 .flex_shrink_0()
                 .rounded(Radius::sm())
@@ -346,6 +404,15 @@ impl ArvineView {
                 .tooltip(tip(t, "Code Peek".to_string()))
                 .on_mouse_down(MouseButton::Left, open)
                 .child(icons::code_peek(20.))
+                .children(pending.map(|n| {
+                    div()
+                        .absolute()
+                        .bottom(px(0.))
+                        .right(px(2.))
+                        .text_size(px(9.))
+                        .text_color(t.text_primary())
+                        .child(n.to_string())
+                }))
         } else {
             sidebar_card(t, shown)
                 .id("peek-tab")
@@ -359,6 +426,11 @@ impl ArvineView {
                         .child(sidebar_tile(t).child(icons::code_peek(16.)))
                         .child("Code Peek"),
                 )
+                .children(pending.map(|n| {
+                    div()
+                        .text_color(t.text_muted())
+                        .child(format!("{n} pending"))
+                }))
                 .child(
                     div()
                         .id("peek-tab-close")

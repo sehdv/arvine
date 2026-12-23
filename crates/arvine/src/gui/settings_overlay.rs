@@ -41,10 +41,14 @@ fn mode_row(
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_1()
+                .min_w(px(0.))
                 .gap(Space::sm())
                 .child(icons::icon(icon, 12., t.icon()))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .text_xs()
                         .text_color(if active {
                             t.text_primary()
@@ -124,6 +128,37 @@ impl ArvineView {
                     .child("APPEARANCE"),
             )
             .child(div().flex().flex_row().gap(px(4.)).children(buttons))
+    }
+
+    fn edit_review_rows(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        let (next, keep) = (t.auto_advance, t.keep_history);
+        let next_row = mode_row(
+            t,
+            "vs-auto-advance",
+            icons::ARROW_RIGHT,
+            "Go to the next file after a decision",
+            next,
+        );
+        let keep_row = mode_row(t, "vs-history", icons::FILE_TEXT, "Keep history", keep);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(t.text_muted())
+                    .child("EDIT REVIEW"),
+            )
+            .child(next_row.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.set_edit_prefs(!next, keep, cx)),
+            ))
+            .child(keep_row.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.set_edit_prefs(next, !keep, cx)),
+            ))
     }
 
     pub(super) fn set_review_mode(&mut self, mode: ReviewMode, cx: &mut Context<Self>) {
@@ -239,10 +274,7 @@ impl ArvineView {
     fn code_peek_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let shown = self.wiring.tab.shown();
-        let pending = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            pending_files(mgr.reviews())
-        };
+        let pending = self.pending_number();
         div()
             .id("status-peek-btn")
             .px(Space::xs())
@@ -554,7 +586,8 @@ impl ArvineView {
                             .child(icons::icon(icons::CLOSE, 12., t.icon())),
                     ),
             )
-            .child(self.view_section(cx));
+            .child(self.view_section(cx))
+            .child(self.edit_review_rows(cx));
 
         div()
             .id("view-settings-backdrop")
@@ -588,7 +621,7 @@ impl ArvineView {
 }
 
 /// Files still waiting for a verdict across every queued review.
-fn pending_files<'a>(reviews: impl Iterator<Item = &'a PendingReview>) -> usize {
+pub(super) fn pending_files<'a>(reviews: impl Iterator<Item = &'a PendingReview>) -> usize {
     reviews
         .flat_map(|r| r.files.iter().filter(|f| !r.verdicts.contains_key(&f.path)))
         .count()
