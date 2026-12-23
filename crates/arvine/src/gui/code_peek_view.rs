@@ -324,7 +324,8 @@ impl RenderOnce for HeldTree {
                     });
                 })
             });
-            div().px(px(6.)).children(rows.collect::<Vec<_>>())
+            let tree = div().group(edits_rail::TREE_GROUP).px(px(6.));
+            tree.children(rows.collect::<Vec<_>>())
         })
     }
 }

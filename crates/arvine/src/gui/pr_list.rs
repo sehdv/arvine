@@ -22,7 +22,7 @@ use super::code_peek_view::button;
 use super::diff_view::{load_error, pr_color};
 use super::edits::PeekView;
 use super::edits_diff::{DiffView, Plain};
-use super::edits_rail::{file_cells, folder_row, list_row, small, ROW_H};
+use super::edits_rail::{file_cells, folder_row, list_row, small, ROW_H, TREE_GROUP};
 use super::tooltips::tip;
 use super::{icons, ArvineView};
 use crate::edit_review::{self, Diff};
@@ -469,6 +469,7 @@ pub(super) fn render(
         rows.map(|row| draw(list, row, t, cx)).collect()
     });
     div()
+        .group(TREE_GROUP)
         .h(px(ROW_H * list.rows.len() as f32))
         .min_h(px(0.))
         .when(held, |el| el.max_h(relative(0.6)))

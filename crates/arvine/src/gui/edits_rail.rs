@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use arvine_mux::file_tree::{FileStatus, NodeKind, TreeFile, TreeRow};
 use gpui::{
     div, prelude::*, px, transparent_black, turns, uniform_list, AnyElement, Context, Div,
-    MouseButton, MouseDownEvent, Pixels, Rgba, ScrollStrategy, SharedString, Stateful,
+    FontWeight, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollStrategy, SharedString, Stateful,
     Transformation, UniformListScrollHandle,
 };
 
@@ -22,7 +22,12 @@ use crate::opener::shell_path;
 use crate::theme::{Radius, Space, Theme};
 use crate::window_controls::Os;
 
-pub(super) const ROW_H: f32 = 24.;
+pub(super) const ROW_H: f32 = 22.;
+/// Name of the group on an element that holds tree rows; their indent lines show while the
+/// pointer is over it.
+pub(super) const TREE_GROUP: &str = "edit-tree";
+/// Width of a tree row's first slot: a folder's chevron or a file's icon.
+const SLOT: f32 = 16.;
 
 /// What the list last showed: tab, open archive, selected file.
 type Shown = (Tab, Option<String>, Option<String>);
@@ -201,27 +206,44 @@ fn on_press(row: Stateful<Div>, action: Action, cx: &mut Context<ArvineView>) ->
 }
 
 pub(super) fn folder_row(row: &TreeRow, t: Theme) -> Stateful<Div> {
-    let icon = match row.kind {
-        NodeKind::Repo => icons::FOLDER_GIT,
-        NodeKind::Worktree => icons::BRANCH,
-        _ if row.open => icons::FOLDER_OPEN,
-        _ => icons::FOLDER,
-    };
-    let mut chevron = icons::icon(icons::CHEVRON_RIGHT, 10., t.icon());
+    let mut chevron = icons::icon(icons::CHEVRON_RIGHT, SLOT, t.icon());
     if row.open {
         chevron = chevron.with_transformation(Transformation::rotate(turns(0.25)));
     }
+    let name = div()
+        .min_w(px(0.))
+        .truncate()
+        .text_size(px(13.))
+        .when(row.kind == NodeKind::Repo, |el| {
+            el.font_weight(FontWeight::SEMIBOLD)
+        })
+        .child(row.name.clone());
     list_row(t, format!("edit-folder-{}", row.key), indent(row.depth))
+        .children(guides(row.depth, t))
         .child(chevron)
-        .child(icons::icon(icon, 14., t.icon()))
-        .child(div().min_w(px(0.)).truncate().child(row.name.clone()))
+        .child(name)
         .when(row.kind == NodeKind::Worktree, |el| {
             el.child(small(t, "worktree"))
         })
 }
 
 fn indent(depth: usize) -> Pixels {
-    Space::sm() + px(11.) * depth as f32
+    Space::sm() + px(8.) * depth as f32
+}
+
+/// A line for each level above a row, at the middle of that level's first slot.
+fn guides(depth: usize, t: Theme) -> impl Iterator<Item = Div> {
+    (0..depth).map(move |level| {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(indent(level) + px(SLOT / 2.))
+            .w(px(1.))
+            .bg(t.border())
+            .invisible()
+            .group_hover(TREE_GROUP, |s| s.visible())
+    })
 }
 
 /// A file's row up to its counts; `path` is for the tooltip.
@@ -251,6 +273,7 @@ pub(super) fn file_cells_as<T>(
         .flex_1()
         .min_w(px(0.))
         .truncate()
+        .text_size(px(13.))
         .text_color(color)
         .when(struck, |el| el.line_through())
         .tooltip(tip(t, path))
@@ -259,9 +282,10 @@ pub(super) fn file_cells_as<T>(
         let text = div().flex_shrink_0().text_color(color);
         (n > 0).then(|| text.child(format!("{sign}{n}")))
     };
-    list_row(t, format!("edit-file-{id}"), indent(row.depth) + px(14.))
+    list_row(t, format!("edit-file-{id}"), indent(row.depth))
         .when(selected, |el| el.bg(t.bg_card_active()))
-        .child(icons::file_icon(t, &file.path).size(px(14.)))
+        .children(guides(row.depth, t))
+        .child(icons::file_icon(t, &file.path))
         .child(name)
         .children(count(file.added, '+', t.diff_add()))
         .children(count(file.removed, '-', t.diff_del()))
@@ -512,6 +536,7 @@ pub(super) fn render(
         .children(empty_text(state).map(note))
         .child(
             div()
+                .group(TREE_GROUP)
                 .flex_1()
                 .min_h(px(0.))
                 .px(px(6.))
@@ -525,6 +550,7 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::Visibility;
 
     #[test]
     fn status_sets_the_name_colour_and_strike() {
@@ -591,6 +617,81 @@ mod tests {
             (shown(Tab::Pending, Some("x"), Some("b")), None),
         ] {
             assert_eq!(newly_selected(&last, &now), want, "{now:?}");
+        }
+    }
+
+    fn tree_row(kind: NodeKind, depth: usize) -> TreeRow {
+        TreeRow {
+            key: "k".into(),
+            depth,
+            name: "n".into(),
+            kind,
+            added: 0,
+            removed: 0,
+            open: true,
+        }
+    }
+
+    fn drawn(kind: NodeKind, depth: usize, t: Theme) -> Stateful<Div> {
+        let row = tree_row(kind, depth);
+        if kind != NodeKind::File(0) {
+            return folder_row(&row, t);
+        }
+        let file = TreeFile {
+            repo: "r".into(),
+            worktree: String::new(),
+            path: "a.rs".into(),
+            status: FileStatus::Modified,
+            added: 1,
+            removed: 1,
+            item: (),
+        };
+        file_cells(&row, &file, "f", false, "a.rs".into(), t)
+    }
+
+    #[test]
+    fn every_row_of_a_depth_has_one_indent_and_the_height_the_lists_count_on() {
+        let t = Theme::from_frosted(false);
+        assert_eq!(ROW_H, 22.);
+        for (depth, left) in [(0, 8.), (1, 16.), (3, 32.)] {
+            let kinds = [
+                NodeKind::Repo,
+                NodeKind::Worktree,
+                NodeKind::Folder,
+                NodeKind::File(0),
+            ];
+            for kind in kinds {
+                let mut row = drawn(kind, depth, t);
+                let style = row.style();
+                assert_eq!(
+                    style.padding.left,
+                    Some(px(left).into()),
+                    "{kind:?} {depth}"
+                );
+                assert_eq!(
+                    style.size.height,
+                    Some(px(ROW_H).into()),
+                    "{kind:?} {depth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_level_above_a_row_has_a_hidden_full_height_line_in_its_first_slot() {
+        let t = Theme::from_frosted(false);
+        for (depth, xs) in [(0, &[][..]), (1, &[16.]), (3, &[16., 24., 32.])] {
+            let lines: Vec<Div> = guides(depth, t).collect();
+            assert_eq!(lines.len(), xs.len(), "depth {depth}");
+            for (mut line, x) in lines.into_iter().zip(xs) {
+                let style = line.style();
+                assert_eq!(style.inset.left, Some(px(*x).into()), "depth {depth}");
+                assert_eq!(style.inset.top, Some(px(0.).into()));
+                assert_eq!(style.inset.bottom, Some(px(0.).into()));
+                assert_eq!(style.size.width, Some(px(1.).into()));
+                assert_eq!(style.background, Some(t.border().into()));
+                assert_eq!(style.visibility, Some(Visibility::Hidden));
+            }
         }
     }
 }
