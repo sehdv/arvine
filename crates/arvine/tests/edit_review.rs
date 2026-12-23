@@ -850,3 +850,202 @@ fn review_all_skips_to_a_survivor_when_a_reload_removes_several_files_at_once() 
         assert_eq!(f.selected(), Some(next), "{gone:?} removed");
     }
 }
+
+#[test]
+fn the_comparison_shows_the_outside_change_that_a_reject_would_undo() {
+    let mut f = Fixture::with(&["a"]);
+    f.put("a", Some("new\nmine\n"));
+    f.edit_again("a", Some("new\nmine\nagent\n"));
+    f.act(Action::Reload);
+    f.press(Act::Reject, "a");
+    assert!(f.asks());
+    f.act(Action::Compare);
+    let shown = f.compared();
+    assert!(shown.contains(&"mine".to_string()), "shown: {shown:?}");
+}
+
+#[test]
+fn no_question_about_other_changes_has_a_comparison_without_them() {
+    type Before = fn(&Fixture);
+    let between = |f: &Fixture| {
+        f.put("a", Some("new\nmine\n"));
+        f.edit_again("a", Some("new\nmine\nagent\n"));
+    };
+    let cases: [(&str, Act, Before); 7] = [
+        ("after the edit", Act::Reject, |f| {
+            f.put("a", Some("new\nmine\n"));
+        }),
+        ("between two edits", Act::Reject, between),
+        ("during a denied edit", Act::Reject, |f| {
+            f.begin("a");
+            f.put("a", Some("new\nmine\n"));
+            f.edit_again("a", Some("new\nmine\nagent\n"));
+        }),
+        ("before a forced revert and an edit", Act::Reject, |f| {
+            let id = f.id("a");
+            f.store.accept(&id, None).unwrap();
+            f.put("a", Some("new\nmine\n"));
+            f.store.revert(&id, true).unwrap();
+            f.edit_again("a", Some("new\nmine\nagent\n"));
+        }),
+        (
+            "between two edits, rejected and re-applied",
+            Act::Reject,
+            |f| {
+                f.put("a", Some("new\nmine\n"));
+                f.edit_again("a", Some("new\nmine\nagent\n"));
+                f.store.reject(&f.id("a"), true).unwrap();
+                f.store.reapply(&f.id("a"), false).unwrap();
+            },
+        ),
+        ("after the rejection", Act::Reapply, |f| {
+            f.store.reject(&f.id("a"), false).unwrap();
+            f.put("a", Some("old\nmine\n"));
+        }),
+        ("after the acceptance", Act::Revert, |f| {
+            f.store.accept(&f.id("a"), None).unwrap();
+            f.put("a", Some("new\nmine\n"));
+        }),
+    ];
+    let mut hidden = Vec::new();
+    for (case, act, before) in cases {
+        let mut f = Fixture::with(&["a"]);
+        before(&f);
+        f.act(Action::Reload);
+        f.act(Action::Tab(act.tab()));
+        f.press(act, "a");
+        assert!(f.asks(), "{case}: {}", f.status());
+        f.act(Action::Compare);
+        if !f.compared().contains(&"mine".to_string()) {
+            hidden.push(case);
+        }
+    }
+    assert!(hidden.is_empty(), "the change is not shown: {hidden:?}");
+}
+
+#[test]
+fn a_reject_after_a_comparison_asks_again_when_the_file_changed_since() {
+    let mut f = Fixture::with(&["a"]);
+    f.put("a", Some("mine\n"));
+    f.press(Act::Reject, "a");
+    f.act(Action::Compare);
+    assert_eq!(f.compared(), ["mine"]);
+    f.put("a", Some("mine\nlater\n"));
+    f.act(Action::Confirm);
+    assert!(f.asks(), "{}", f.status());
+    assert_eq!(f.disk("a"), "mine\nlater\n");
+}
+
+#[test]
+fn no_confirmed_comparison_overwrites_what_it_did_not_show() {
+    type Later = fn(&Fixture);
+    let by_user: Later = |f| f.put("a", Some("mine\nlater\n"));
+    let by_agent: Later = |f| f.edit_again("a", Some("mine\nlater\n"));
+    let mut lost = Vec::new();
+    for (act, later, who) in [
+        (Act::Reject, by_user, "user"),
+        (Act::Reject, by_agent, "agent"),
+        (Act::Reapply, by_user, "user"),
+        (Act::Reapply, by_agent, "agent"),
+    ] {
+        let mut f = Fixture::with(&["a"]);
+        if act == Act::Reapply {
+            f.press(Act::Reject, "a");
+            f.act(Action::Tab(Tab::Rejected));
+        }
+        f.put("a", Some("mine\n"));
+        f.press(act, "a");
+        f.act(Action::Compare);
+        assert_eq!(f.compared(), ["mine"]);
+        later(&f);
+        f.act(Action::Confirm);
+        if f.disk("a") != "mine\nlater\n" {
+            lost.push((act, who));
+        }
+    }
+    assert!(lost.is_empty(), "overwritten unseen: {lost:?}");
+}
+
+/// The agent changed "a" after its diff was drawn; the new list is in, its diff is not.
+fn rewritten_while_shown(review_all: bool, new: Option<&str>) -> Fixture {
+    let mut f = Fixture::with(&["a", "b"]);
+    if review_all {
+        f.act(Action::ToggleReviewAll);
+    } else {
+        f.select("a");
+    }
+    assert_eq!(f.new_lines("a"), ["new"]);
+    f.edit_again("a", new);
+    let load = f.review.handle(Action::Reload).remove(0);
+    let _not_run = f.review.finish(run(load, &f.store));
+    f
+}
+
+#[test]
+fn an_accept_while_the_new_diff_loads_does_not_take_it_unseen() {
+    let mut f = rewritten_while_shown(false, Some("new\nunseen\n"));
+    f.press(Act::Accept, "a");
+    assert_eq!(names(&f.review.pending), ["a", "b"], "{}", f.status());
+}
+
+#[test]
+fn no_view_accepts_a_rewrite_whose_diff_is_not_loaded() {
+    let mut taken = Vec::new();
+    for (review_all, new, case) in [
+        (false, Some("new\nunseen\n"), "one file, more lines"),
+        (false, None, "one file, deleted"),
+        (true, Some("new\nunseen\n"), "review all, more lines"),
+        (true, None, "review all, deleted"),
+    ] {
+        let mut f = rewritten_while_shown(review_all, new);
+        f.press(Act::Accept, "a");
+        if !names(&f.review.pending).contains(&"a") {
+            taken.push(case);
+        }
+    }
+    assert!(taken.is_empty(), "accepted unseen: {taken:?}");
+}
+
+#[test]
+fn clearing_keeps_a_change_that_arrived_after_the_question() {
+    let mut f = Fixture::with(&["a"]);
+    f.review.keep_history = false;
+    f.act(Action::ClearSession);
+    assert_eq!(f.review.ask, Some(Ask::Clear { pending: 1 }));
+    f.edit("b", Some("old\n"), Some("new\n"));
+    f.act(Action::Confirm);
+    let left = names(&f.review.pending);
+    assert!(left.contains(&"b"), "{left:?}: {}", f.status());
+}
+
+#[test]
+fn a_clear_takes_only_as_many_changes_as_the_question_named() {
+    let mut dropped = Vec::new();
+    for keep_history in [true, false] {
+        for files in [&["a"][..], &["a", "c", "d/x"]] {
+            let mut f = Fixture::with(files);
+            f.review.keep_history = keep_history;
+            f.act(Action::ClearSession);
+            f.edit("b", Some("old\n"), Some("new\n"));
+            f.act(Action::Confirm);
+            if !names(&f.review.pending).contains(&"b") {
+                dropped.push((keep_history, files.len()));
+            }
+
+            // Once the question counts it, the answer is for all of them.
+            let mut f = Fixture::with(files);
+            f.review.keep_history = keep_history;
+            f.act(Action::ClearSession);
+            f.edit("b", Some("old\n"), Some("new\n"));
+            f.act(Action::Reload);
+            let pending = files.len() + 1;
+            assert_eq!(f.review.ask, Some(Ask::Clear { pending }));
+            f.act(Action::Confirm);
+            assert!(f.review.pending.is_empty(), "{}", f.status());
+        }
+    }
+    assert!(
+        dropped.is_empty(),
+        "history, files asked about: {dropped:?}"
+    );
+}

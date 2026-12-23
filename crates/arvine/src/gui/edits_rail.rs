@@ -593,4 +593,63 @@ mod tests {
             assert_eq!(newly_selected(&last, &now), want, "{now:?}");
         }
     }
+
+    /// The names the rail draws once an agent has made these files.
+    fn drawn_names(files: &[String]) -> Vec<String> {
+        use crate::edit_review::run;
+        use arvine_mux::edits::{EditContext, EditStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let store = EditStore::new(&dir.path().join("home"), Duration::from_secs(20));
+        let pane = EditContext {
+            agent: "agent".into(),
+            workspace: 1,
+            pane: 1,
+        };
+        for name in files {
+            let path = repo.join(name);
+            store.begin_edit(&pane, &path).unwrap();
+            std::fs::write(&path, "new\n").unwrap();
+            store.finish_edit(&pane, &path).unwrap();
+        }
+        let mut review = EditReview::new(true, true);
+        for job in review.handle(Action::Reload) {
+            review.finish(run(job, &store));
+        }
+        let rows = review.rows();
+        let names = rows.iter().filter_map(|row| match row.kind {
+            NodeKind::File(i) => Some(file_label(&row.name, &review.files()[i].status)),
+            _ => None,
+        });
+        names.collect()
+    }
+
+    #[test]
+    fn a_name_that_reorders_its_letters_is_marked() {
+        // Drawn unmarked, this reads as "bill_exe.pdf".
+        let drawn = drawn_names(&["bill_\u{202e}fdp.exe".into()]);
+        assert!(drawn[0].contains("U+202E"), "{drawn:?}");
+    }
+
+    #[test]
+    fn no_name_is_drawn_with_a_character_that_hides_or_reorders() {
+        use crate::gui::code_peek_diff::hidden_char;
+
+        let hidden = "\u{ad}\u{61c}\u{200b}\u{200e}\u{202e}\u{2060}\u{2066}\u{3164}\u{feff}";
+        let mut files = Vec::new();
+        for c in hidden.chars() {
+            let at = u32::from(c);
+            files.extend([
+                format!("{c}a{at}"),
+                format!("a{c}{at}"),
+                format!("a{at}{c}"),
+            ]);
+        }
+        let drawn = drawn_names(&files);
+        assert_eq!(drawn.len(), files.len());
+        let raw: Vec<_> = drawn.iter().filter(|n| n.contains(hidden_char)).collect();
+        assert!(raw.is_empty(), "drawn as they are: {raw:?}");
+    }
 }

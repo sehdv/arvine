@@ -345,4 +345,36 @@ mod tests {
         let colours = Colours::of("x.rs", &text);
         assert!(colours.new.is_empty() && colours.widest > 86);
     }
+
+    #[test]
+    fn a_joiner_that_hides_in_a_name_is_marked() {
+        // Drawn unmarked, this looks the same as the name without it.
+        let (text, hidden) = drawn("па\u{200d}роль");
+        assert_eq!((&*text, &*hidden), ("па⟨U+200D⟩роль", "⟨U+200D⟩"));
+    }
+
+    #[test]
+    fn a_joiner_is_marked_wherever_it_builds_no_emoji() {
+        for emoji in [
+            "👩🏽\u{200d}🚀",
+            "🏳\u{fe0f}\u{200d}🌈",
+            "🧑\u{200d}🤝\u{200d}🧑",
+            "⛹🏻\u{200d}♀\u{fe0f}",
+            "👁\u{fe0f}\u{200d}🗨\u{fe0f}",
+            "🐻\u{200d}❄\u{fe0f}",
+        ] {
+            assert_eq!(drawn(emoji), (emoji.into(), String::new()));
+        }
+
+        let mut texts = vec!["é\u{200d}👩".to_string(), "👩\u{200d}é".to_string()];
+        for word in ["éé", "été", "λόγος", "пароль", "密码", "パス", "암호"] {
+            for (at, _) in word.char_indices().skip(1) {
+                let mut text = word.to_string();
+                text.insert(at, '\u{200d}');
+                texts.push(text);
+            }
+        }
+        texts.retain(|text| drawn(text).1 != "⟨U+200D⟩");
+        assert!(texts.is_empty(), "drawn as if clean: {texts:?}");
+    }
 }
