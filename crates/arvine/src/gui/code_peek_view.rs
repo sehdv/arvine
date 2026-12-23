@@ -7,6 +7,7 @@ use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedSt
 use super::code_peek::{Action, CodePeekState};
 use super::code_peek_diff::{Cell, Change, FileView, Row};
 use super::icons;
+use super::panels::{sidebar_card, sidebar_tile};
 use super::tooltips::tip;
 use super::ArvineView;
 use crate::theme::{Radius, Space, Theme};
@@ -324,55 +325,54 @@ impl ArvineView {
             return None;
         }
         let shown = tab.shown();
-        let close = div()
-            .id("peek-tab-close")
-            .px(px(3.))
-            .text_color(t.text_muted())
-            .cursor_pointer()
-            .tooltip(tip(t, "Close Code Peek".to_string()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.close_peek_tab(cx);
-                }),
-            )
-            .child("x");
-        let entry = div()
-            .id("peek-tab")
-            .rounded(Radius::sm())
-            .bg(if shown {
-                t.bg_card_active()
-            } else {
-                t.bg_card()
-            })
-            .border_1()
-            .border_color(if shown { t.border_focus() } else { t.border() })
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .text_xs()
-            .text_color(t.text_primary())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.open_peek(cx)),
-            )
-            .child(icons::icon(icons::CODE_PEEK, 14., t.text_primary()));
+        let open = cx.listener(|this, _, _, cx| this.open_peek(cx));
         let entry = if compact {
-            entry
-                .w(px(32.))
-                .h(px(32.))
+            div()
+                .id("peek-tab")
+                .size(px(32.))
+                .flex_shrink_0()
+                .rounded(Radius::sm())
+                .bg(if shown {
+                    t.bg_card_active()
+                } else {
+                    t.bg_card()
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
                 .justify_center()
-                .relative()
                 .tooltip(tip(t, "Code Peek".to_string()))
-                .child(close.absolute().top(px(-3.)).right(px(-1.)))
+                .on_mouse_down(MouseButton::Left, open)
+                .child(icons::code_peek(20.))
         } else {
-            entry
-                .px(Space::sm())
-                .py(px(6.))
-                .gap(px(6.))
-                .child(div().flex_1().child("Code Peek"))
-                .child(close)
+            sidebar_card(t, shown)
+                .id("peek-tab")
+                .on_mouse_down(MouseButton::Left, open)
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(sidebar_tile(t).child(icons::code_peek(16.)))
+                        .child("Code Peek"),
+                )
+                .child(
+                    div()
+                        .id("peek-tab-close")
+                        .px(px(3.))
+                        .text_color(t.text_muted())
+                        .cursor_pointer()
+                        .tooltip(tip(t, "Close Code Peek".to_string()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_peek_tab(cx);
+                            }),
+                        )
+                        .child("x"),
+                )
         };
         Some(entry.into_any_element())
     }

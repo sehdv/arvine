@@ -100,7 +100,6 @@ pub(super) struct ArvineView {
     last_rss_refresh: Instant,
     last_rss_bytes: u64,
     pub(super) last_activity: BTreeMap<PaneId, Instant>,
-    pulse: ring::Pulse,
     pane_diffs: pane_diffs::PaneDiffs,
     pub(super) cached_snapshots: BTreeMap<PaneId, (u64, Arc<ScreenSnapshot>)>,
     pub(super) palette_query: String,
@@ -234,10 +233,6 @@ impl ArvineView {
         })
         .detach();
 
-        // A restored window redraws, which restarts the ring pulse.
-        cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
-            .detach();
-
         cx.observe_window_activation(window, |this, window, _cx| {
             if window.is_window_active() {
                 this.git_focus_gained = true;
@@ -280,7 +275,6 @@ impl ArvineView {
             last_rss_refresh: Instant::now(),
             last_rss_bytes: process_rss_bytes().unwrap_or(0),
             last_activity: BTreeMap::new(),
-            pulse: Default::default(),
             pane_diffs: Default::default(),
             canvas_scroll: gpui::ScrollHandle::new(),
             overview_scroll: gpui::ScrollHandle::new(),
@@ -1261,7 +1255,6 @@ impl Render for ArvineView {
         }
 
         self.sync_pages();
-        self.sync_pulse(&workspaces, window.is_visible(), cx);
         self.sync_pr_diffs(active_ws.as_ref(), cx);
 
         let peek = self.wiring.tab.shown();
