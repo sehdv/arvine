@@ -58,6 +58,8 @@ pub enum Job {
     Clear {
         archive: bool,
         include_pending: bool,
+        /// Ids of the pending entries listed when it was confirmed.
+        listed: HashSet<String>,
     },
     OpenArchive(String),
     /// None deletes all.
@@ -179,9 +181,11 @@ pub fn run(job: Job, store: &EditStore) -> Done {
         Job::Clear {
             archive,
             include_pending,
+            listed,
         } => Done::Cleared {
             archive,
-            result: store.clear(archive, include_pending),
+            result: only_listed(store, &listed)
+                .and_then(|()| store.clear(archive, include_pending)),
         },
         Job::OpenArchive(id) => {
             let result = store.history_open(&id).map(|list| {
@@ -222,6 +226,17 @@ fn still_as_shown(store: &EditStore, target: &Target, force: bool) -> Result<(),
         .and_then(|e| read_disk(&e.path).ok());
     let same = disk.is_some_and(|disk| disk.fingerprint() == seen.fingerprint);
     same.then_some(()).ok_or(EditError::Conflict)
+}
+
+/// A clear covers only the pending entries listed when it was confirmed: with any other one it
+/// takes nothing, and the question is put again with the new number.
+// shortcut: `clear` locks the store again, so a change that arrives in between is still taken;
+// give `clear` the ids when the store is next changed.
+fn only_listed(store: &EditStore, listed: &HashSet<String>) -> Result<(), EditError> {
+    let pending = store.list()?.pending;
+    let all = pending.iter().all(|e| listed.contains(&e.id));
+    all.then_some(())
+        .ok_or(EditError::PendingLeft(pending.len()))
 }
 
 fn load(store: &EditStore, mut counts: HashMap<String, Counts>) -> Result<Loaded, EditError> {
@@ -412,6 +427,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{run, Act, Done, Job, Seen, Target};
+    use crate::edit_review::{Action, Ask, EditReview};
 
     #[test]
     fn a_later_change_is_compared_with_the_recorded_result() {
@@ -492,14 +508,19 @@ mod tests {
 
         /// Returns the entry of the change.
         fn agent_writes(&self, text: &str) -> String {
+            self.agent_writes_to("a", text)
+        }
+
+        fn agent_writes_to(&self, name: &str, text: &str) -> String {
+            let path = self.dir.path().join(name);
             let context = EditContext {
                 agent: "agent".into(),
                 workspace: 1,
                 pane: 2,
             };
-            let id = self.store.begin_edit(&context, &self.path()).unwrap();
-            self.put(Some(text));
-            self.store.finish_edit(&context, &self.path()).unwrap();
+            let id = self.store.begin_edit(&context, &path).unwrap();
+            fs::write(&path, text).unwrap();
+            self.store.finish_edit(&context, &path).unwrap();
             id
         }
 
@@ -607,6 +628,77 @@ mod tests {
         let result = entry.act(Act::Reapply, seen, true);
         assert!(matches!(result, Err(EditError::Conflict)), "{result:?}");
         assert_eq!(entry.disk().as_deref(), Some("later\n"));
+    }
+
+    #[test]
+    fn a_clear_takes_nothing_while_a_pending_entry_is_outside_its_ids() {
+        // Confirmed or not, the entries whose ids the job gets (0 is accepted, 1 and 2 are
+        // pending), and the number its refusal names.
+        let cases: [(bool, &[usize], Option<usize>); 6] = [
+            (true, &[1, 2], None),
+            // An id that is no longer pending does not stop it.
+            (true, &[0, 1, 2], None),
+            (true, &[1], Some(2)),
+            (true, &[], Some(2)),
+            (false, &[], Some(2)),
+            // Not confirmed, listed changes still wait.
+            (false, &[1, 2], Some(2)),
+        ];
+        for archive in [true, false] {
+            for (include_pending, given, refused) in cases {
+                let entry = Entry::new(Act::Revert);
+                let ids = [
+                    entry.id.clone(),
+                    entry.agent_writes_to("b", "new\n"),
+                    entry.agent_writes_to("c", "new\n"),
+                ];
+                let job = Job::Clear {
+                    archive,
+                    include_pending,
+                    listed: given.iter().map(|&i| ids[i].clone()).collect(),
+                };
+                let Done::Cleared { result, .. } = run(job, &entry.store) else {
+                    panic!("not a clear");
+                };
+
+                let case = format!("{archive}, {include_pending}, {given:?}: {result:?}");
+                let list = entry.store.list().unwrap();
+                let archives = entry.store.history().unwrap().len();
+                let left = (list.accepted.len(), list.pending.len(), archives);
+                match refused {
+                    None => assert_eq!(left, (0, 0, usize::from(archive)), "{case}"),
+                    Some(count) => {
+                        let said = matches!(result, Err(EditError::PendingLeft(n)) if n == count);
+                        assert!(said, "{case}");
+                        assert_eq!(left, (1, 2, 0), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_clear_is_asked_again_with_the_new_number() {
+        let entry = Entry::new(Act::Reject);
+        let mut review = EditReview::new(true, true);
+        // The question, the pending files and the archives after the action.
+        let mut press = |action| {
+            let mut jobs = review.handle(action);
+            while let Some(job) = jobs.pop() {
+                jobs.extend(review.finish(run(job, &entry.store)));
+            }
+            (
+                review.ask.clone(),
+                review.pending.len(),
+                review.archives.len(),
+            )
+        };
+        press(Action::Reload);
+        let asked = |pending| Some(Ask::Clear { pending });
+        assert_eq!(press(Action::ClearSession), (asked(1), 1, 0));
+        entry.agent_writes_to("b", "new\n");
+        assert_eq!(press(Action::Confirm), (asked(2), 2, 0));
+        assert_eq!(press(Action::Confirm), (None, 0, 1));
     }
 
     /// Keeps clippy's large_enum_variant quiet: a job result is moved by value.

@@ -717,6 +717,7 @@ impl EditReview {
         vec![Job::Clear {
             archive: self.keep_history,
             include_pending,
+            listed: self.pending.iter().map(|f| f.item.id.clone()).collect(),
         }]
     }
 
