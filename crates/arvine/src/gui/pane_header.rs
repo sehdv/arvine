@@ -86,10 +86,13 @@ impl ArvineView {
                                         // The page shows the focused pane's folder.
                                         let mut mgr =
                                             this.manager.lock().unwrap_or_else(|e| e.into_inner());
+                                        let shown = mgr
+                                            .workspace(ws_id)
+                                            .is_some_and(|ws| ws.active_pane == pid);
                                         let _ = mgr.focus_pane(ws_id, pid);
                                         drop(mgr);
                                         window.focus(&this.focus_handle, cx);
-                                        this.open_overview_page(OverviewPage::Diff, cx);
+                                        this.show_overview_page(OverviewPage::Diff, shown, cx);
                                     }),
                                 )
                                 .when(added > 0, |el| {

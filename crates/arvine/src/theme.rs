@@ -140,7 +140,7 @@ const NOTIFY_HEX: u32 = 0xe5e5e5;
 pub const WARM_ORANGE_HEX: u32 = 0xfb923c;
 pub const WARM_YELLOW_HEX: u32 = 0xfacc15;
 const ICON_ORANGE_HEX: u32 = 0xf7630c;
-const LIGHT_ICON_ORANGE_HEX: u32 = 0xe8590c;
+const LIGHT_ICON_ORANGE_HEX: u32 = 0xe2550b;
 const DIFF_ADD_HEX: u32 = 0x73c991;
 const DIFF_DEL_HEX: u32 = 0xe06c75;
 const DIFF_HUNK_HEX: u32 = 0xa3a3a3;
@@ -684,14 +684,20 @@ mod tests {
     }
 
     #[test]
-    fn icon_colour_stands_out_on_chrome_surfaces() {
-        for (appearance, hex) in [(Appearance::Dark, 0xf7630c), (Appearance::Light, 0xe8590c)] {
+    fn icon_colour_stands_out_on_every_surface() {
+        for (appearance, hex) in [(Appearance::Dark, 0xf7630c), (Appearance::Light, 0xe2550b)] {
             let t = themed(appearance);
             assert_eq!(t.icon(), with_alpha(hex, 0xff));
             for (name, bg) in [
                 ("sidebar", t.bg_sidebar()),
                 ("header", t.bg_header()),
                 ("floating", t.bg_floating()),
+                ("base", t.bg_base()),
+                ("menubar", t.bg_menubar()),
+                ("panel", t.bg_panel()),
+                ("dropdown", t.bg_dropdown()),
+                ("card", t.bg_card()),
+                ("active card", t.bg_card_active()),
             ] {
                 let ratio = contrast(t.icon(), bg);
                 assert!(ratio >= 3.0, "{appearance:?} {name}: {ratio}");
