@@ -101,15 +101,16 @@ pub struct Target {
     pub act: Act,
     pub id: String,
     pub name: String,
-    /// Accept: the content the user means.
+    /// The content the user means: an accept takes only this, and so does an act confirmed in
+    /// a comparison.
     seen: Option<Seen>,
 }
 
 /// A question that waits for `Confirm` or `Cancel`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    /// The file differs from what its entry recorded or, for an accept, from what was seen, so the
-    /// action changed nothing.
+    /// The file differs from what its entry recorded or from what was seen, so the action changed
+    /// nothing.
     Conflict(Target),
     Clear {
         pending: usize,
@@ -623,9 +624,15 @@ impl EditReview {
     }
 
     /// The result of a pending file as its diff shows it while it is on screen, where no diff
-    /// yet means not seen. Off screen, as last counted.
+    /// yet means not seen. Off screen, as last counted. An open comparison is drawn in place of
+    /// the diffs, and may be older than its own file, so neither is seen then.
     fn seen(&self, id: &str) -> Option<Seen> {
-        if self.shown().iter().any(|shown| shown == id) {
+        let shown = self.shown().iter().any(|shown| shown == id);
+        let compare = self.compare.as_ref();
+        if compare.is_some_and(|c| shown || c.target.id == id) {
+            return None;
+        }
+        if shown {
             return self.diffs.get(id)?.seen.clone();
         }
         let file = self.pending.iter().find(|f| f.item.id == id)?;
@@ -659,21 +666,16 @@ impl EditReview {
         vec![Job::Act { target, force }]
     }
 
-    /// Goes ahead after a comparison. An accept is for the disk side it showed, nothing newer.
+    /// Goes ahead after a comparison, for the disk side it showed and nothing newer.
     fn confirm_compared(&mut self) -> Vec<Job> {
-        let accept = |c: &Compare| c.target.act == Act::Accept;
-        if self
-            .compare
-            .as_ref()
-            .is_some_and(|c| accept(c) && c.seen.is_none())
-        {
-            self.status = Some("Not accepted: the comparison is not shown yet".into());
-            return Vec::new();
-        }
-        let Some(compare) = self.compare.take() else {
+        let Some(compare) = self.compare.take_if(|c| c.seen.is_some()) else {
+            if let Some(Compare { target, .. }) = &self.compare {
+                let (act, name) = (target.act.label(), &target.name);
+                self.status = Some(format!("{act} {name}: the comparison is not shown yet"));
+            }
             return Vec::new();
         };
-        let force = !accept(&compare);
+        let force = compare.target.act != Act::Accept;
         self.act(compare.target.act, compare.target.id, force, compare.seen)
     }
 

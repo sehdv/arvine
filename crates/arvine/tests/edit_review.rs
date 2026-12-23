@@ -606,6 +606,68 @@ fn a_comparison_still_loading_cannot_be_confirmed() {
     assert_eq!(f.accepted("a"), "one\n");
 }
 
+/// "a" in the state that offers `act`, changed by the user since, with the comparison of the
+/// question asked for and not loaded yet.
+fn comparing(act: Act) -> (Fixture, Vec<Job>) {
+    let mut f = Fixture::with(&["a"]);
+    match act {
+        Act::Reapply => f.press(Act::Reject, "a"),
+        Act::Revert => f.press(Act::Accept, "a"),
+        Act::Accept | Act::Reject => {}
+    }
+    f.act(Action::Tab(act.tab()));
+    f.put("a", Some("mine\n"));
+    f.press(act, "a");
+    assert!(f.asks(), "{act:?}: {}", f.status());
+    let loading = f.review.handle(Action::Compare);
+    (f, loading)
+}
+
+#[test]
+fn a_comparison_that_is_not_shown_confirms_no_act() {
+    // The act, and what it leaves on disk once confirmed.
+    for (act, left) in [
+        (Act::Reject, "old\n"),
+        (Act::Reapply, "new\n"),
+        (Act::Revert, "mine\n"),
+        (Act::Accept, "mine\n"),
+    ] {
+        for failed in [false, true] {
+            let case = format!("{act:?}, failed {failed}");
+            let (mut f, mut loading) = comparing(act);
+            if failed {
+                // A folder in the file's place leaves nothing to compare with.
+                fs::remove_file(f.path("a")).unwrap();
+                fs::create_dir(f.path("a")).unwrap();
+                f.drive(std::mem::take(&mut loading));
+                fs::remove_dir(f.path("a")).unwrap();
+                f.put("a", Some("mine\n"));
+            }
+
+            f.act(Action::Confirm);
+            let said = f.status();
+            assert!(said.contains(act.label()), "{case}: {said}");
+            assert!(said.contains("not shown yet"), "{case}: {said}");
+            assert_eq!(f.disk("a"), "mine\n", "{case}");
+            assert!(f.review.compare.is_some(), "{case}");
+            assert_eq!(f.review.files().len(), 1, "{case}");
+
+            if failed {
+                // The question can be had again and answered without comparing. An accept needs
+                // none: the file is on screen as it now is.
+                f.act(Action::Cancel);
+                f.press(act, "a");
+                assert_eq!(f.asks(), act != Act::Accept, "{case}: {}", f.status());
+            } else {
+                f.drive(loading);
+            }
+            f.act(Action::Confirm);
+            assert_eq!(f.disk("a"), left, "{case}");
+            assert!(f.review.files().is_empty(), "{case}: {}", f.status());
+        }
+    }
+}
+
 #[test]
 fn cancelling_an_accept_leaves_the_new_content_on_screen() {
     let mut f = Fixture::with(&["a"]);
@@ -799,6 +861,56 @@ fn review_all_accepts_each_file_as_it_was_shown() {
     f.press(Act::Accept, "b");
     assert_eq!(f.accepted("b"), "unseen\n");
     assert_eq!(names(&f.review.pending), ["c"]);
+}
+
+#[test]
+fn no_accept_from_the_list_takes_what_an_open_comparison_covers() {
+    // Review all, the selected file, the compared one. "a" is rewritten behind the comparison.
+    let mut taken = Vec::new();
+    for (review_all, selected, compared) in [
+        (false, "a", "a"),
+        (false, "a", "b"),
+        (false, "b", "a"),
+        (true, "a", "a"),
+        (true, "a", "b"),
+    ] {
+        let case = format!("review all {review_all}, on {selected}, comparing {compared}");
+        let mut f = Fixture::with(&["a", "b"]);
+        if review_all {
+            f.act(Action::ToggleReviewAll);
+        }
+        f.select(selected);
+        f.put(compared, Some("mine\n"));
+        f.press(Act::Reject, compared);
+        f.act(Action::Compare);
+        assert!(f.review.compare.is_some(), "{case}");
+        f.edit_again("a", Some("unseen\n"));
+        f.act(Action::Reload);
+
+        f.press(Act::Accept, "a");
+        if !f.status().contains("not shown yet") {
+            taken.push(case);
+            continue;
+        }
+        assert!(f.review.compare.is_none(), "{case}");
+        assert_eq!(f.selected(), Some("a"), "{case}");
+        assert_eq!(f.new_lines("a"), ["unseen"], "{case}");
+        f.press(Act::Accept, "a");
+        assert_eq!(f.accepted("a"), "unseen\n", "{case}");
+    }
+    assert!(taken.is_empty(), "accepted unseen: {taken:?}");
+}
+
+#[test]
+fn an_open_comparison_leaves_the_other_files_off_screen_to_the_list() {
+    let mut f = Fixture::with(&["a", "b", "c"]);
+    f.select("a");
+    f.put("b", Some("mine\n"));
+    f.press(Act::Reject, "b");
+    f.act(Action::Compare);
+    f.press(Act::Accept, "c");
+    assert_eq!(f.accepted("c"), "new\n");
+    assert!(f.review.compare.is_some(), "{}", f.status());
 }
 
 #[test]
