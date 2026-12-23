@@ -268,7 +268,7 @@ impl ArvineView {
             .flex_row()
             .items_center()
             .justify_between()
-            .child(sheen())
+            .child(sheen(px(0.)))
             .child(
                 div()
                     .flex()
@@ -562,7 +562,7 @@ impl ArvineView {
             .flex_col()
             .gap(px(2.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(scroll_sheen())
+            .child(scroll_sheen(Radius::lg() - px(1.)))
             .child(
                 div()
                     .px(Space::sm())
@@ -780,7 +780,7 @@ impl ArvineView {
             .border_color(t.border_focus())
             .flex()
             .flex_col()
-            .child(sheen())
+            .child(sheen(Radius::lg() - px(1.)))
             .children(rows);
         beside_row(flyout)
     }

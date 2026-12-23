@@ -257,7 +257,7 @@ impl ArvineView {
             .overflow_y_scroll()
             .border_r_1()
             .border_color(t.border())
-            .child(scroll_sheen());
+            .child(scroll_sheen(px(0.)));
         for review in &reviews {
             rail = rail.child(rail_review(state, review, t, cx));
         }

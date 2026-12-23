@@ -121,6 +121,10 @@ pub(super) fn sidebar_card(t: Theme, lit: bool) -> Div {
         .text_color(t.text_primary())
 }
 
+fn workspaces_label(count: usize) -> String {
+    format!("Workspaces\u{2002}{count}")
+}
+
 /// The 24px logo tile on a sidebar card.
 pub(super) fn sidebar_tile(t: Theme) -> Div {
     div()
@@ -189,7 +193,7 @@ impl ArvineView {
                     .flex()
                     .flex_col()
                     .gap(Space::sm())
-                    .child(sheen())
+                    .child(sheen(Radius::lg() - px(1.)))
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(
                         MouseButton::Left,
@@ -493,7 +497,7 @@ impl ArvineView {
             .flex_col()
             .p(Space::sm())
             .gap(Space::xs())
-            .child(sheen())
+            .child(sheen(px(0.)))
             .child(
                 div()
                     .px(Space::xs())
@@ -503,7 +507,7 @@ impl ArvineView {
                     .justify_between()
                     .text_xs()
                     .text_color(t.text_muted())
-                    .child(format!("{} workspaces", workspaces.len()))
+                    .child(workspaces_label(workspaces.len()))
                     .child(
                         div()
                             .id("ws-new")
@@ -628,7 +632,7 @@ impl ArvineView {
             .items_center()
             .py(Space::sm())
             .gap(Space::xs())
-            .child(sheen())
+            .child(sheen(px(0.)))
             .child(
                 div()
                     .id("compact-sidebar-scroll")
@@ -713,7 +717,17 @@ impl ArvineView {
 
 #[cfg(test)]
 mod tests {
-    use super::workspace_initials;
+    use super::{workspace_initials, workspaces_label};
+
+    #[test]
+    fn workspaces_label_shows_the_count() {
+        for count in [0, 1, 12] {
+            assert_eq!(
+                workspaces_label(count),
+                format!("Workspaces\u{2002}{count}")
+            );
+        }
+    }
 
     #[test]
     fn workspace_initials_derives_two_letter_monograms() {

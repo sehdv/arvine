@@ -20,13 +20,14 @@ static SPRITE: LazyLock<Arc<Image>> = LazyLock::new(|| {
 });
 
 /// The highlight layer of a surface: add it as the first child, so content paints above it.
-pub(super) fn sheen() -> Canvas<Hitbox> {
-    layer(false)
+/// `radius` is the surface's inner corner radius (its outer radius less the border).
+pub(super) fn sheen(radius: Pixels) -> Canvas<Hitbox> {
+    layer(false, radius)
 }
 
 /// `sheen` for a surface that scrolls, where the layer's own bounds move with the content.
-pub(super) fn scroll_sheen() -> Canvas<Hitbox> {
-    layer(true)
+pub(super) fn scroll_sheen(radius: Pixels) -> Canvas<Hitbox> {
+    layer(true, radius)
 }
 
 /// Where the sprite lands, in logical pixels, to be centred on the pointer at 1:1 physical size.
@@ -43,7 +44,7 @@ fn needs_repaint(over: bool, lit: bool) -> bool {
     over || lit
 }
 
-fn layer(scrolls: bool) -> Canvas<Hitbox> {
+fn layer(scrolls: bool, radius: Pixels) -> Canvas<Hitbox> {
     canvas(
         move |bounds, window: &mut Window, _| {
             // A scroll container's content mask is the surface itself.
@@ -54,10 +55,8 @@ fn layer(scrolls: bool) -> Canvas<Hitbox> {
             };
             window.insert_hitbox(surface, HitboxBehavior::Normal)
         },
-        |_, hitbox, window, cx| {
+        move |_, hitbox, window, cx| {
             let lit = window.is_window_hovered() && hitbox.is_hovered(window);
-            // shortcut: clipped to a rectangle, so it spills into rounded corners; pass the
-            // surface's radii if that ever shows.
             if lit {
                 if let Some(sprite) = SPRITE.clone().use_render_image(window, cx) {
                     let area = sprite_bounds(window.mouse_position(), window.scale_factor());
@@ -65,7 +64,7 @@ fn layer(scrolls: bool) -> Canvas<Hitbox> {
                     let _ = window.paint_image(
                         hitbox.bounds,
                         area,
-                        Corners::default(),
+                        Corners::all(radius),
                         sprite,
                         0,
                         false,

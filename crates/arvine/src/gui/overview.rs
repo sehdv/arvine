@@ -49,13 +49,15 @@ impl Section {
     }
 }
 
-/// Every right-side panel starts below the pane headers (1px pane border + header), leaving
-/// them the same gap it leaves to the status bar.
+/// Every right-side panel leaves the same gap to the pane header line above, the pane border
+/// below and the pane border beside it.
 const PANEL_GAP_PX: f32 = 10.0;
-pub(super) const PANEL_TOP_PX: f32 = MENUBAR_PX + 1.0 + HEADER_PX + PANEL_GAP_PX;
-pub(super) const PANEL_BOTTOM_PX: f32 = STATUS_BAR_PX + PANEL_GAP_PX;
-
-pub(super) const PANEL_RIGHT_PX: f32 = 12.0;
+/// Panes are framed by this border, which sits between the header, status bar or window edge
+/// and the panel.
+const PANE_BORDER_PX: f32 = 1.0;
+pub(super) const PANEL_TOP_PX: f32 = MENUBAR_PX + PANE_BORDER_PX + HEADER_PX + PANEL_GAP_PX;
+pub(super) const PANEL_BOTTOM_PX: f32 = STATUS_BAR_PX + PANE_BORDER_PX + PANEL_GAP_PX;
+pub(super) const PANEL_RIGHT_PX: f32 = PANE_BORDER_PX + PANEL_GAP_PX;
 /// Pull requests listed before "Show all".
 pub(super) const PR_PREVIEW: usize = 3;
 
@@ -673,7 +675,7 @@ impl ArvineView {
             .flex_col()
             .overflow_hidden()
             .text_xs()
-            .child(sheen())
+            .child(sheen(Radius::lg() - px(1.)))
             .on_mouse_move(cx.listener(Self::peek_card_move))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -804,13 +806,15 @@ mod tests {
     }
 
     #[test]
-    fn panel_clears_pane_headers_with_the_same_gap_as_the_status_bar() {
-        let header_bottom = MENUBAR_PX + 1.0 + HEADER_PX;
-        assert_eq!(
-            PANEL_TOP_PX - header_bottom,
-            PANEL_BOTTOM_PX - STATUS_BAR_PX
-        );
-        assert!(PANEL_TOP_PX > header_bottom);
+    fn panel_gaps_to_header_and_pane_borders_are_even() {
+        let header_line = MENUBAR_PX + PANE_BORDER_PX + HEADER_PX;
+        let bottom_border = STATUS_BAR_PX + PANE_BORDER_PX;
+        let gaps = [
+            PANEL_TOP_PX - header_line,
+            PANEL_BOTTOM_PX - bottom_border,
+            PANEL_RIGHT_PX - PANE_BORDER_PX,
+        ];
+        assert_eq!(gaps, [10.0; 3]);
     }
 
     #[test]
