@@ -18,6 +18,7 @@ pub(super) use colour::Colours;
 use colour::{paint, token_colour};
 
 use super::edits::{acts, PeekView};
+use super::pr_list::badge;
 use super::tooltips::tip;
 use super::wiring::Wiring;
 use super::{icons, ArvineView};
@@ -650,7 +651,7 @@ fn read_only_line<T>(
     bar(t)
         .child(title(file, lines, t).flex_1().min_w(px(0.)))
         .children(whole)
-        .child(div().text_color(t.text_muted()).child("read only"))
+        .child(badge(t, "read only"))
 }
 
 fn whole_pill(section: &Section, t: Theme, cx: &mut Context<ArvineView>) -> Option<Stateful<Div>> {

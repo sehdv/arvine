@@ -19,14 +19,14 @@ use gpui::{
 };
 
 use super::code_peek_view::button;
-use super::diff_view::pr_color;
+use super::diff_view::{load_error, pr_color};
 use super::edits::PeekView;
 use super::edits_diff::{DiffView, Plain};
 use super::edits_rail::{file_cells, folder_row, list_row, small, ROW_H};
 use super::tooltips::tip;
 use super::{icons, ArvineView};
 use crate::edit_review::{self, Diff};
-use crate::theme::{Space, Theme};
+use crate::theme::{Radius, Space, Theme};
 
 /// Pull requests whose file lists are kept.
 const MAX_LISTS: usize = 5;
@@ -78,6 +78,8 @@ enum Row {
 pub(super) struct PrList<F = PrFile> {
     cwd: PathBuf,
     prs: Vec<PullRequestInfo>,
+    /// Why the last listing failed.
+    error: Option<String>,
     open: Option<u64>,
     /// The last opened one at the end.
     lists: Vec<(Key, Files<F>)>,
@@ -103,6 +105,7 @@ impl<F> Default for PrList<F> {
         Self {
             cwd: PathBuf::new(),
             prs: Vec::new(),
+            error: None,
             open: None,
             lists: Vec::new(),
             closed: HashSet::new(),
@@ -128,6 +131,12 @@ impl<F: Clone + PartialEq> PrList<F> {
         let key = key(&self.cwd, pr);
         let mut lists = self.lists.iter();
         lists.find(|(of, _)| *of == key).map(|(_, files)| files)
+    }
+
+    /// Of the loaded list, else what the listing said.
+    fn file_count(&self, pr: &PullRequestInfo) -> Option<u64> {
+        let loaded = self.list(pr).and_then(|files| files.as_ref().ok());
+        loaded.map(|files| files.len() as u64).or(pr.changed_files)
     }
 
     fn files(&self) -> &[TreeFile<F>] {
@@ -361,7 +370,6 @@ fn pr_row(
     if list.open == Some(pr.number) {
         chevron = chevron.with_transformation(Transformation::rotate(turns(0.25)));
     }
-    let count = list.list(pr).and_then(|files| files.as_ref().ok());
     let title = format!("#{} {}", pr.number, pr.title);
     let el = list_row(t, format!("pr-{}", pr.number), Space::sm())
         .child(chevron)
@@ -371,8 +379,8 @@ fn pr_row(
             pr_color(t, pr.checks_state),
         ))
         .child(div().flex_1().min_w(px(0.)).truncate().child(title))
-        .when(pr.is_draft, |el| el.child(small(t, "draft")))
-        .children(count.map(|files| small(t, files.len().to_string())));
+        .when(pr.is_draft, |el| el.child(badge(t, "draft")))
+        .children(list.file_count(pr).map(|count| small(t, count.to_string())));
     on_press(el, Action::Toggle(pr.number), cx)
 }
 
@@ -422,6 +430,15 @@ fn draw(list: &PrList, row: &Row, t: Theme, cx: &mut Context<ArvineView>) -> Any
     }
 }
 
+/// A small rounded label; not a button.
+pub(super) fn badge(t: Theme, text: &'static str) -> Div {
+    small(t, text)
+        .px(px(6.))
+        .rounded(Radius::pill())
+        .border_1()
+        .border_color(t.border())
+}
+
 /// Name of a section of the rail.
 pub(super) fn heading(t: Theme, name: &'static str) -> Div {
     small(t, name)
@@ -440,6 +457,10 @@ pub(super) fn render(
     if list.prs.is_empty() {
         let none = div().flex_shrink_0().px(Space::md());
         let none = none.text_color(t.text_muted());
+        if let Some(why) = &list.error {
+            let why = load_error(t, "pr-load-error", why);
+            return none.child(why).into_any_element();
+        }
         return none.child("No open pull requests").into_any_element();
     }
     let rows = cx.processor(move |view: &mut ArvineView, range: Range<usize>, _, cx| {
@@ -468,6 +489,7 @@ impl ArvineView {
         let ws = mgr.active_workspace_id().and_then(|id| mgr.workspace(id));
         let (cwd, prs) = ws.map_or((Path::new(""), &[][..]), |ws| (&ws.cwd, &ws.prs));
         let list = &mut self.wiring.pr_list;
+        list.error = ws.and_then(|ws| ws.prs_error.clone());
         if list.cwd == cwd && list.prs == prs {
             return;
         }
@@ -532,7 +554,17 @@ mod tests {
             is_draft: false,
             review_decision: None,
             checks_state: Default::default(),
+            changed_files: None,
         }
+    }
+
+    #[test]
+    fn the_file_count_is_of_the_loaded_list_else_of_the_listing() {
+        let mut listing = pr(1, "a");
+        assert_eq!(synced(&[listing.clone()]).file_count(&listing), None);
+        listing.changed_files = Some(9);
+        assert_eq!(synced(&[listing.clone()]).file_count(&listing), Some(9));
+        assert_eq!(opened(&["x", "y"]).file_count(&listing), Some(2));
     }
 
     fn at(head: &str) -> Key {

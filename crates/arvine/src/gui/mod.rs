@@ -151,7 +151,7 @@ impl ArvineView {
         let (ws_id, pane_id) = mgr.create_workspace(ws_name, cwd.clone());
         mgr.set_review_mode(prefs.review_mode);
         if let Ok(git) = inspect_git(&cwd) {
-            mgr.set_workspace_git(ws_id, git);
+            mgr.set_workspace_git(ws_id, &cwd, git);
         }
 
         let mut ptys = BTreeMap::new();
@@ -489,15 +489,19 @@ impl ArvineView {
                             return;
                         }
                         if let Ok(git) = git {
-                            m.set_workspace_git(id, git);
+                            m.set_workspace_git(id, &cwd, git);
                         }
-                        m.set_workspace_worktrees(id, wts.unwrap_or_default());
+                        m.set_workspace_worktrees(id, &cwd, wts.unwrap_or_default());
                     }
                     let prs = list_pull_requests(&cwd);
                     let mut m = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
                     // A failed listing keeps the last one; an empty answer empties it.
-                    if let (true, Ok(prs)) = (git_gen.load(Ordering::SeqCst) == gen, prs) {
-                        m.set_workspace_prs(id, prs);
+                    if git_gen.load(Ordering::SeqCst) == gen {
+                        m.set_workspace_prs(
+                            id,
+                            &cwd,
+                            prs.map_err(|e| arvine_feed::redact_output(&e)),
+                        );
                     }
                 });
             }
@@ -576,7 +580,7 @@ impl ArvineView {
         let idx = mgr.workspaces().len() + 1;
         let (ws_id, _) = mgr.create_workspace(format!("workspace-{idx}"), cwd.clone());
         if let Ok(git) = inspect_git(&cwd) {
-            mgr.set_workspace_git(ws_id, git);
+            mgr.set_workspace_git(ws_id, &cwd, git);
         }
         drop(mgr);
         self.poll_dirty_events();

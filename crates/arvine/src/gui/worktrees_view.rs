@@ -264,10 +264,10 @@ impl ArvineView {
                             ws.worktree_branch = alloc.branch;
                         }
                         if let Some(g) = git {
-                            mgr.set_workspace_git(ws_id, g);
+                            mgr.set_workspace_git(ws_id, &alloc.path, g);
                         }
                         if let Some(w) = wts {
-                            mgr.set_workspace_worktrees(ws_id, w);
+                            mgr.set_workspace_worktrees(ws_id, &alloc.path, w);
                         }
                         drop(mgr);
                         this.worktree_status = None;
@@ -332,7 +332,7 @@ impl ArvineView {
                 ws.worktree_branch = wt.branch.clone();
             }
             if let Ok(git) = inspect_git(&wt.path) {
-                mgr.set_workspace_git(ws_id, git);
+                mgr.set_workspace_git(ws_id, &wt.path, git);
             }
             drop(mgr);
             self.poll_dirty_events();
@@ -513,6 +513,7 @@ impl ArvineView {
             self.worktree_status = None;
             return;
         };
+        let from = cwd.clone();
         cx.spawn(async move |view, cx| {
             let res = cx
                 .background_executor()
@@ -528,7 +529,7 @@ impl ArvineView {
                     Ok(wts) => {
                         let mut mgr = this.manager.lock().unwrap_or_else(|e| e.into_inner());
                         this.git_gen.fetch_add(1, Ordering::SeqCst);
-                        mgr.set_workspace_worktrees(ws_id, wts);
+                        mgr.set_workspace_worktrees(ws_id, &from, wts);
                         drop(mgr);
                         this.worktree_status = None;
                         this.wake.notify();
@@ -880,6 +881,7 @@ mod tests {
         let (ws, pane) = mgr.create_workspace("a".to_string(), PathBuf::from("/r/wt"));
         mgr.set_workspace_worktrees(
             ws,
+            Path::new("/r/wt"),
             parse_worktree_porcelain("worktree /r\n\nworktree /r/wt\n"),
         );
         if let Some(p) = mgr.workspace_mut(ws).and_then(|w| w.panes.get_mut(&pane)) {

@@ -97,8 +97,8 @@ fn a_directory_change_drops_the_lists_of_the_old_one() {
     let prs = parse_pull_requests_json(
         r#"[{"number":1,"title":"t","state":"OPEN","url":"u","headRefName":"h"}]"#,
     );
-    m.set_workspace_prs(ws, prs.expect("prs"));
-    m.set_workspace_worktrees(ws, parse_worktree_porcelain("worktree /a\n"));
+    m.set_workspace_prs(ws, &a, prs);
+    m.set_workspace_worktrees(ws, &a, parse_worktree_porcelain("worktree /a\n"));
     let lens = |m: &WorkspaceManager| {
         let w = m.workspace(ws).expect("ws");
         (w.prs.len(), w.worktrees.len())

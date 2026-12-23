@@ -585,6 +585,7 @@ mod tests {
             head_ref: String::new(),
             head_oid: head.into(),
             is_draft: false,
+            changed_files: None,
             review_decision: None,
             checks_state: Default::default(),
         }

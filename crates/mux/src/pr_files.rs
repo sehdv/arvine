@@ -329,6 +329,7 @@ mod tests {
             head_ref: "topic".into(),
             head_oid: head.into(),
             is_draft: false,
+            changed_files: None,
             review_decision: None,
             checks_state: CheckState::None,
         }

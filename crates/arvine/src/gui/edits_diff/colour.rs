@@ -97,7 +97,7 @@ fn expanded(text: &str) -> impl Iterator<Item = (usize, char, bool)> + '_ {
     text.char_indices().flat_map(|(i, c)| {
         let (first, times, rest, hidden) = match c {
             '\t' => (' ', 4, Vec::new(), false),
-            '\r' => ('␍', 1, Vec::new(), true),
+            '\r' => ('⟨', 1, "CR⟩".chars().collect(), true),
             c if marked_as_hidden(text, i, c) => {
                 let code = format!("U+{:04X}⟩", u32::from(c));
                 ('⟨', 1, code.chars().collect(), true)
@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn a_lone_carriage_return_is_drawn() {
-        assert_eq!(drawn("a\rb"), ("a␍b".into(), "␍".into()));
+        assert_eq!(drawn("a\rb"), ("a⟨CR⟩b".into(), "⟨CR⟩".into()));
     }
 
     #[test]

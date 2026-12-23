@@ -299,7 +299,7 @@ fn pane_is_attributed_to_the_deepest_worktree_holding_its_cwd() {
     };
     // A name prefix ("w") is not a path prefix.
     let trees = [dir.path(), &nested, &dir.path().join("w")].map(tree);
-    mgr.set_workspace_worktrees(ws, trees.to_vec());
+    mgr.set_workspace_worktrees(ws, dir.path(), trees.to_vec());
     mgr.set_pane_cwd(ws, pane, nested.join("src"));
     let of = |m: &WorkspaceManager, p| m.pane_worktree(ws, p).map(|w| w.path.clone());
     assert_eq!(of(&mgr, pane), Some(nested));

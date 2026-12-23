@@ -263,7 +263,7 @@ impl ArvineView {
             self._runtime.spawn_blocking(move || {
                 if let Ok(worktrees) = list_worktrees(&cwd) {
                     let mut mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
-                    mgr.set_workspace_worktrees(id, worktrees);
+                    mgr.set_workspace_worktrees(id, &cwd, worktrees);
                 }
             });
         }

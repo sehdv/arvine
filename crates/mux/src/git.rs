@@ -457,6 +457,8 @@ pub struct PullRequestInfo {
     pub is_draft: bool,
     pub review_decision: Option<String>,
     pub checks_state: CheckState,
+    #[serde(default)]
+    pub changed_files: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -475,6 +477,8 @@ struct GhPrRow {
     review_decision: Option<String>,
     #[serde(default)]
     status_check_rollup: Option<Vec<GhCheckRow>>,
+    #[serde(default)]
+    changed_files: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -521,6 +525,7 @@ pub fn parse_pull_requests_json(raw: &str) -> Result<Vec<PullRequestInfo>, Strin
                 is_draft: r.is_draft,
                 review_decision: r.review_decision.filter(|s| !s.is_empty()),
                 checks_state,
+                changed_files: r.changed_files,
             }
         })
         .collect())
@@ -588,7 +593,7 @@ pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
         "--limit",
         "20",
         "--json",
-        "number,title,state,url,headRefName,headRefOid,isDraft,reviewDecision,statusCheckRollup",
+        "number,title,state,url,headRefName,headRefOid,isDraft,reviewDecision,statusCheckRollup,changedFiles",
     ]);
     let out = match output_with_timeout(&mut gh, Duration::from_secs(20)) {
         Ok(o) => o,
