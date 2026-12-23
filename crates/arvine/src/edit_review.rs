@@ -3,16 +3,15 @@
 //! State changes happen in [`EditReview::handle`]; everything that touches the disk is a [`Job`]
 //! the caller runs off the UI thread with [`run`] and hands back to [`EditReview::finish`].
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+mod jobs;
 
-use arvine_mux::edits::{
-    Archive, Cleared, Content, EditContents, EditEntry, EditError, EditStore, MAX_CONTENT_BYTES,
-};
+use std::collections::{HashMap, HashSet};
+
+use arvine_mux::edits::{Archive, Cleared, EditEntry, EditError, Fingerprint};
 use arvine_mux::file_tree::{tree_rows, FileStatus, NodeKind, TreeFile, TreeRow};
-use arvine_mux::text_diff::{diff, FileDiff};
+use arvine_mux::text_diff::FileDiff;
+
+pub use jobs::{run, Done, Job, Loaded, Seen};
 
 pub type File = TreeFile<EditEntry>;
 pub type Diff = Result<FileDiff, String>;
@@ -98,12 +97,15 @@ pub struct Target {
     pub act: Act,
     pub id: String,
     pub name: String,
+    /// Accept: the content the user means.
+    seen: Option<Seen>,
 }
 
 /// A question that waits for `Confirm` or `Cancel`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    /// The file differs from what its entry recorded, so the action changed nothing.
+    /// The file differs from what its entry recorded or, for an accept, from what was seen, so the
+    /// action changed nothing.
     Conflict(Target),
     Clear {
         pending: usize,
@@ -111,13 +113,15 @@ pub enum Ask {
     DeleteArchives,
 }
 
-/// What an entry recorded (old) against what is on disk (new).
+/// What an entry recorded or, for an accept, what was shown (old) against what is on disk (new).
 #[derive(Debug)]
 pub struct Compare {
     pub target: Target,
     /// None while loading.
     pub diff: Option<Diff>,
     pub open: HashSet<usize>,
+    /// The disk side.
+    seen: Option<Seen>,
     seq: u64,
 }
 
@@ -135,78 +139,10 @@ pub struct Counts {
     status: FileStatus,
     added: usize,
     removed: usize,
-}
-
-#[derive(Debug)]
-pub enum Job {
-    Load {
-        seq: u64,
-        counts: HashMap<String, Counts>,
-    },
-    Diff {
-        archive: Option<String>,
-        entry: EditEntry,
-    },
-    Act {
-        target: Target,
-        force: bool,
-    },
-    Compare {
-        seq: u64,
-        target: Target,
-        path: PathBuf,
-    },
-    Clear {
-        archive: bool,
-        include_pending: bool,
-    },
-    OpenArchive(String),
-    /// None deletes all.
-    DeleteArchive(Option<String>),
-}
-
-#[derive(Debug)]
-pub struct Loaded {
-    pending: Vec<File>,
-    accepted: Vec<File>,
-    rejected: Vec<File>,
-    archives: Vec<Archive>,
-    skipped: usize,
-    counts: HashMap<String, Counts>,
-}
-
-#[derive(Debug)]
-pub enum Done {
-    Loaded {
-        seq: u64,
-        result: Result<Loaded, EditError>,
-    },
-    Diff {
-        archive: Option<String>,
-        entry: EditEntry,
-        diff: Diff,
-    },
-    Acted {
-        target: Target,
-        /// Where replaced content was kept.
-        result: Result<Option<PathBuf>, EditError>,
-    },
-    Compared {
-        seq: u64,
-        diff: Diff,
-    },
-    Cleared {
-        archive: bool,
-        result: Result<Cleared, EditError>,
-    },
-    ArchiveOpened {
-        id: String,
-        result: Result<(Vec<File>, usize), EditError>,
-    },
-    ArchiveDeleted {
-        id: Option<String>,
-        result: Result<(), EditError>,
-    },
+    /// Of the result counted.
+    fingerprint: Fingerprint,
+    /// The result was read from the disk, so these are not reused.
+    live: bool,
 }
 
 #[derive(Debug, Default)]
@@ -214,6 +150,10 @@ struct Slot {
     /// Of the entry the diff was asked for.
     updated_ms: Option<u64>,
     diff: Option<Diff>,
+    /// The result side of `diff`.
+    seen: Option<Seen>,
+    /// The result is taken from the disk, where a change leaves no trace in the entry.
+    live: bool,
 }
 
 #[derive(Debug, Default)]
@@ -327,19 +267,18 @@ impl EditReview {
                 }
                 self.load_diffs(false)
             }
-            Action::Act(act, id) if act.tab() == self.tab => self.act(act, id, false),
+            Action::Act(act, id) if act.tab() == self.tab => {
+                let seen = self.seen(&id);
+                self.act(act, id, false, seen)
+            }
             Action::Act(..) => Vec::new(),
             Action::Compare => self.start_compare(),
-            Action::Confirm => {
-                let compare = &mut self.compare;
-                let compared = || Some(Ask::Conflict(compare.take()?.target));
-                match self.ask.take().or_else(compared) {
-                    Some(Ask::Conflict(c)) => self.act(c.act, c.id, true),
-                    Some(Ask::Clear { pending }) => self.clear(pending > 0),
-                    Some(Ask::DeleteArchives) => self.delete_archive(None),
-                    None => Vec::new(),
-                }
-            }
+            Action::Confirm => match self.ask.take() {
+                Some(Ask::Conflict(c)) => self.act(c.act, c.id, true, None),
+                Some(Ask::Clear { pending }) => self.clear(pending > 0),
+                Some(Ask::DeleteArchives) => self.delete_archive(None),
+                None => self.confirm_compared(),
+            },
             Action::Cancel => {
                 if self.ask.take().is_none() {
                     self.compare = None;
@@ -382,11 +321,15 @@ impl EditReview {
                 archive,
                 entry,
                 diff,
+                seen,
+                live,
             } => {
                 let shown = self.archive.as_ref().map(|a| &a.id) == archive.as_ref();
                 let slot = self.diffs.get_mut(&entry.id).filter(|_| shown);
                 if let Some(slot) = slot.filter(|s| s.updated_ms == Some(entry.updated_ms)) {
                     slot.diff = Some(diff);
+                    slot.seen = seen;
+                    slot.live |= live;
                 }
                 Vec::new()
             }
@@ -402,14 +345,22 @@ impl EditReview {
                         self.status = Some(said);
                         self.leave(act.tab(), &target.id);
                     }
-                    Err(EditError::Conflict) => self.ask = Some(Ask::Conflict(target)),
+                    Err(EditError::Conflict) => {
+                        // The load that follows then shows what is on disk.
+                        let slot = self.diffs.get_mut(&target.id);
+                        if let Some(slot) = slot.filter(|_| act == Act::Accept) {
+                            slot.live = true;
+                        }
+                        self.ask = Some(Ask::Conflict(target));
+                    }
                     Err(e) => self.status = Some(format!("{} {name}: {e}", act.label())),
                 }
                 self.settled()
             }
-            Done::Compared { seq, diff } => {
+            Done::Compared { seq, diff, seen } => {
                 if let Some(compare) = self.compare.as_mut().filter(|c| c.seq == seq) {
                     compare.diff = Some(diff);
+                    compare.seen = seen;
                 }
                 Vec::new()
             }
@@ -494,7 +445,7 @@ impl EditReview {
     }
 
     /// Asks for the diffs on screen that are missing or outdated. `again` also repeats those that
-    /// failed or that read the disk, where a change leaves no trace in the entry.
+    /// failed or that read the disk.
     fn load_diffs(&mut self, again: bool) -> Vec<Job> {
         let shown = self.shown();
         self.diffs.retain(|id, _| shown.contains(id));
@@ -507,16 +458,22 @@ impl EditReview {
         for entry in entries {
             let slot = self.diffs.entry(entry.id.clone()).or_default();
             let current = slot.updated_ms == Some(entry.updated_ms);
-            let unsure = matches!(slot.diff, Some(Err(_))) || !entry.agent_version_known();
+            let unsure =
+                matches!(slot.diff, Some(Err(_))) || slot.live || !entry.agent_version_known();
             if current && !(again && unsure) {
                 continue;
             }
             if !current {
-                slot.updated_ms = Some(entry.updated_ms);
-                slot.diff = None;
+                *slot = Slot {
+                    updated_ms: Some(entry.updated_ms),
+                    ..Slot::default()
+                };
             }
-            let archive = archive.clone();
-            jobs.push(Job::Diff { archive, entry });
+            jobs.push(Job::Diff {
+                archive: archive.clone(),
+                entry,
+                live: slot.live,
+            });
         }
         jobs
     }
@@ -594,16 +551,58 @@ impl EditReview {
         started
     }
 
-    fn act(&mut self, act: Act, id: String, force: bool) -> Vec<Job> {
+    /// The result of a pending file as last shown, else as last counted.
+    fn seen(&self, id: &str) -> Option<Seen> {
+        let shown = self.diffs.get(id).and_then(|slot| slot.seen.clone());
+        shown.or_else(|| {
+            let file = self.pending.iter().find(|f| f.item.id == id)?;
+            let counts = self.counts.get(id)?;
+            (counts.updated_ms == file.item.updated_ms).then_some(Seen {
+                fingerprint: counts.fingerprint,
+                content: None,
+            })
+        })
+    }
+
+    fn act(&mut self, act: Act, id: String, force: bool, seen: Option<Seen>) -> Vec<Job> {
         let file = self.list(act.tab()).iter().find(|f| f.item.id == id);
         let Some(name) = file.map(|f| f.path.clone()) else {
             return Vec::new();
         };
+        if act == Act::Accept && !force && seen.is_none() {
+            self.status = Some(format!("{name} was not accepted: it was not shown yet"));
+            self.compare = None;
+            self.selected = Some(id);
+            return self.load_diffs(true);
+        }
         if !self.start(&id) {
             return Vec::new();
         }
-        let target = Target { act, id, name };
+        let target = Target {
+            act,
+            id,
+            name,
+            seen,
+        };
         vec![Job::Act { target, force }]
+    }
+
+    /// Goes ahead after a comparison. An accept is for the disk side it showed, nothing newer.
+    fn confirm_compared(&mut self) -> Vec<Job> {
+        let accept = |c: &Compare| c.target.act == Act::Accept;
+        if self
+            .compare
+            .as_ref()
+            .is_some_and(|c| accept(c) && c.seen.is_none())
+        {
+            self.status = Some("Not accepted: the comparison is not shown yet".into());
+            return Vec::new();
+        }
+        let Some(compare) = self.compare.take() else {
+            return Vec::new();
+        };
+        let force = !accept(&compare);
+        self.act(compare.target.act, compare.target.id, force, compare.seen)
     }
 
     fn start_compare(&mut self) -> Vec<Job> {
@@ -621,6 +620,7 @@ impl EditReview {
             target: target.clone(),
             diff: None,
             open: HashSet::new(),
+            seen: None,
             seq,
         });
         vec![Job::Compare { seq, target, path }]
@@ -672,228 +672,4 @@ fn said_cleared(archive: bool, cleared: &Cleared) -> String {
         said += &format!(". Still being edited, so not cleared: {editing}");
     }
     said
-}
-
-/// Blocking: call off the UI thread.
-pub fn run(job: Job, store: &EditStore) -> Done {
-    match job {
-        Job::Load { seq, counts } => Done::Loaded {
-            seq,
-            result: load(store, counts),
-        },
-        Job::Diff { archive, entry } => {
-            let contents = match &archive {
-                Some(archive) => store.history_contents(archive, &entry.id),
-                None => store.contents(&entry.id),
-            };
-            let diff = contents
-                .map_err(|e| e.to_string())
-                .and_then(|c| sides(&entry, c, archive.is_some()))
-                .map(|(old, new)| diff_contents(&old, &new));
-            Done::Diff {
-                archive,
-                entry,
-                diff,
-            }
-        }
-        Job::Act { target, force } => {
-            let id = &target.id;
-            let result = match target.act {
-                // Accepting never writes the file, so there is nothing to force.
-                Act::Accept => store.accept(id).map(|()| None),
-                Act::Reject => store.reject(id, force),
-                Act::Reapply => store.reapply(id, force),
-                Act::Revert => store.revert(id, force).map(|()| None),
-            };
-            Done::Acted { target, result }
-        }
-        Job::Compare { seq, target, path } => {
-            let contents = store.contents(&target.id).map_err(|e| e.to_string());
-            let diff = contents.and_then(|c| {
-                let recorded = match target.act {
-                    Act::Reapply => c.baseline,
-                    _ => c.proposed.unwrap_or(c.baseline),
-                };
-                Ok(diff_contents(&recorded, &read_disk(&path)?))
-            });
-            Done::Compared { seq, diff }
-        }
-        Job::Clear {
-            archive,
-            include_pending,
-        } => Done::Cleared {
-            archive,
-            result: store.clear(archive, include_pending),
-        },
-        Job::OpenArchive(id) => {
-            let result = store.history_open(&id).map(|list| {
-                let entries = [list.pending, list.accepted, list.rejected].concat();
-                let contents = |entry: &str| store.history_contents(&id, entry);
-                let files = describe(entries, &mut HashMap::new(), &contents, true);
-                (files, list.skipped.len())
-            });
-            Done::ArchiveOpened { id, result }
-        }
-        Job::DeleteArchive(id) => {
-            let result = match &id {
-                Some(id) => store.history_delete(id),
-                None => store.history_delete_all(),
-            };
-            Done::ArchiveDeleted { id, result }
-        }
-    }
-}
-
-fn load(store: &EditStore, mut counts: HashMap<String, Counts>) -> Result<Loaded, EditError> {
-    let list = store.list()?;
-    let archives = store.history()?;
-    let contents = |id: &str| store.contents(id);
-    let mut files = |entries| describe(entries, &mut counts, &contents, false);
-    let (pending, accepted) = (files(list.pending), files(list.accepted));
-    let rejected = files(list.rejected);
-    let listed: HashSet<&str> = [&pending, &accepted, &rejected]
-        .into_iter()
-        .flatten()
-        .map(|f| f.item.id.as_str())
-        .collect();
-    counts.retain(|id, _| listed.contains(id.as_str()));
-    Ok(Loaded {
-        pending,
-        accepted,
-        rejected,
-        archives,
-        skipped: list.skipped.len(),
-        counts,
-    })
-}
-
-/// Adds the tree names, status and counts. An entry that cannot be read is listed without counts.
-// shortcut: each uncached entry opens the store, which reads all entries; batch it in the store
-// if first loads of many hundred files get slow.
-fn describe(
-    entries: Vec<EditEntry>,
-    counts: &mut HashMap<String, Counts>,
-    contents: &dyn Fn(&str) -> Result<EditContents, EditError>,
-    archived: bool,
-) -> Vec<File> {
-    let mut names: HashMap<PathBuf, (String, String)> = HashMap::new();
-    let mut files = Vec::new();
-    for entry in entries {
-        let known = counts.get(&entry.id);
-        let known = known.filter(|c| c.updated_ms == entry.updated_ms).cloned();
-        let found = known.or_else(|| {
-            let (old, new) = sides(&entry, contents(&entry.id).ok()?, archived).ok()?;
-            let found = count(&entry, &old, &new);
-            // Otherwise the result is read from disk, which can change under the same time.
-            if entry.agent_version_known() {
-                counts.insert(entry.id.clone(), found.clone());
-            }
-            Some(found)
-        });
-        let (status, added, removed) = found.map_or((FileStatus::Modified, 0, 0), |c| {
-            (c.status, c.added, c.removed)
-        });
-        let (repo, worktree) = names
-            .entry(entry.root.clone())
-            .or_insert_with(|| root_names(&entry.root))
-            .clone();
-        let path = entry.path.strip_prefix(&entry.root).unwrap_or(&entry.path);
-        files.push(TreeFile {
-            repo,
-            worktree,
-            path: path.to_string_lossy().into_owned(),
-            status,
-            added,
-            removed,
-            item: entry,
-        });
-    }
-    files
-}
-
-fn count(entry: &EditEntry, old: &Content, new: &Content) -> Counts {
-    let (added, removed) = match diff_contents(old, new) {
-        FileDiff::Text(text) => (text.added, text.removed),
-        FileDiff::Binary | FileDiff::TooLarge => (0, 0),
-    };
-    Counts {
-        updated_ms: entry.updated_ms,
-        status: match (old, new) {
-            (Content::Absent, _) => FileStatus::Added,
-            (_, Content::Absent) => FileStatus::Deleted,
-            _ => FileStatus::Modified,
-        },
-        added,
-        removed,
-    }
-}
-
-/// The original and the result. Until the result is recorded, the disk has it.
-fn sides(
-    entry: &EditEntry,
-    contents: EditContents,
-    archived: bool,
-) -> Result<(Content, Content), String> {
-    let new = match contents.proposed {
-        Some(proposed) => proposed,
-        None if archived => return Err("the result of this edit was not recorded".into()),
-        None => read_disk(&entry.path)?,
-    };
-    Ok((contents.baseline, new))
-}
-
-fn diff_contents(old: &Content, new: &Content) -> FileDiff {
-    match (old, new) {
-        (Content::Absent, Content::Absent) => diff(None, None),
-        (Content::Absent, Content::Bytes(new)) => diff(None, Some(new)),
-        (Content::Bytes(old), Content::Absent) => diff(Some(old), None),
-        (Content::Bytes(old), Content::Bytes(new)) => diff(Some(old), Some(new)),
-        _ => FileDiff::TooLarge,
-    }
-}
-
-/// For display only; the store does its own checked reads before it acts.
-fn read_disk(path: &Path) -> Result<Content, String> {
-    let said = |e: std::io::Error| format!("the file could not be read: {e}");
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Content::Absent),
-        Err(e) => return Err(said(e)),
-    };
-    if !meta.is_file() {
-        return Err("not a regular file".into());
-    }
-    if meta.len() > MAX_CONTENT_BYTES {
-        return Ok(Content::TooLarge {
-            len: meta.len(),
-            modified_ns: 0,
-        });
-    }
-    fs::read(path).map(Content::Bytes).map_err(said)
-}
-
-/// Repository and worktree name of a root.
-fn root_names(root: &Path) -> (String, String) {
-    let name = root.file_name().unwrap_or(root.as_os_str());
-    let name = name.to_string_lossy().into_owned();
-    (main_repo(root).unwrap_or_else(|| name.clone()), name)
-}
-
-/// Name of the repository a linked worktree belongs to: its `.git` file names
-/// `<repository>/.git/worktrees/<name>`. None for anything else, such as a submodule.
-fn main_repo(root: &Path) -> Option<String> {
-    let link = root.join(".git");
-    if !link.is_file() {
-        return None;
-    }
-    let text = fs::read_to_string(link).ok()?;
-    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    let target = root.join(target);
-    // Resolves the `..` of a relative link.
-    let target = fs::canonicalize(&target).unwrap_or(target);
-    let worktrees = target.parent().filter(|p| p.ends_with("worktrees"))?;
-    let git = worktrees.parent()?;
-    let inside = git.parent().filter(|_| git.ends_with(".git"));
-    let repo = inside.unwrap_or(git);
-    Some(repo.file_name()?.to_string_lossy().into_owned())
 }

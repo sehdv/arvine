@@ -174,14 +174,14 @@ fn accept_keeps_disk_and_the_next_edit_starts_a_new_entry() {
     let f = Fixture::new();
     let (path, first) = f.edited();
     fs::write(&path, USER).unwrap();
-    f.store.accept(&first).unwrap();
+    f.store.accept(&first, None).unwrap();
     assert_eq!(fs::read(&path).unwrap(), USER);
     assert_eq!(f.store.contents(&first).unwrap(), contents(OLD, USER));
 
     let second = f.edit(&path, NEW);
     assert_eq!(f.store.contents(&second).unwrap(), contents(USER, NEW));
     assert_eq!(f.ids(), [vec![second.clone()], vec![first.clone()], none()]);
-    f.store.accept(&second).unwrap();
+    f.store.accept(&second, None).unwrap();
     assert_eq!(f.ids()[1], [second, first], "newest first");
 }
 
@@ -189,7 +189,7 @@ fn accept_keeps_disk_and_the_next_edit_starts_a_new_entry() {
 fn revert_returns_to_pending_with_the_original_baseline() {
     let f = Fixture::new();
     let (path, id) = f.edited();
-    f.store.accept(&id).unwrap();
+    f.store.accept(&id, None).unwrap();
     f.store.revert(&id, false).unwrap();
     assert_eq!(fs::read(&path).unwrap(), NEW);
     assert_eq!(f.ids()[0], vec![id.clone()]);
@@ -201,7 +201,7 @@ fn revert_returns_to_pending_with_the_original_baseline() {
 fn forced_revert_does_not_hide_the_users_change() {
     let f = Fixture::new();
     let (path, id) = f.edited();
-    f.store.accept(&id).unwrap();
+    f.store.accept(&id, None).unwrap();
     fs::write(&path, USER).unwrap();
     assert_eq!(f.store.revert(&id, false), Err(EditError::Conflict));
     f.store.revert(&id, true).unwrap();
@@ -300,7 +300,7 @@ fn only_the_latest_rejection_of_a_file_is_listed() {
 fn a_file_never_gets_two_pending_entries() {
     let f = Fixture::new();
     let (path, accepted) = f.edited();
-    f.store.accept(&accepted).unwrap();
+    f.store.accept(&accepted, None).unwrap();
     let rejected = f.edit(&path, b"second");
     f.store.reject(&rejected, false).unwrap();
     let pending = f.edit(&path, b"third");
@@ -330,7 +330,7 @@ fn a_decision_during_an_edit_does_not_lose_that_edit() {
         let first = f.edit(&path, NEW);
         assert_eq!(f.begin(&path), first);
         if accept {
-            f.store.accept(&first).unwrap();
+            f.store.accept(&first, None).unwrap();
         } else {
             f.store.reject(&first, false).unwrap();
         }
@@ -342,7 +342,7 @@ fn a_decision_during_an_edit_does_not_lose_that_edit() {
             f.store.contents(&second).unwrap(),
             contents(baseline, b"late")
         );
-        f.store.accept(&second).unwrap();
+        f.store.accept(&second, None).unwrap();
     }
 }
 
@@ -358,7 +358,7 @@ fn finish_without_begin_records_nothing() {
 fn calls_check_the_id_and_the_state() {
     let f = Fixture::new();
     let (_, id) = f.edited();
-    assert_eq!(f.store.accept("../review"), Err(EditError::NotFound));
+    assert_eq!(f.store.accept("../review", None), Err(EditError::NotFound));
     assert!(matches!(
         f.store.reapply(&id, true),
         Err(EditError::WrongState(_))
@@ -367,7 +367,7 @@ fn calls_check_the_id_and_the_state() {
         f.store.revert(&id, true),
         Err(EditError::WrongState(_))
     ));
-    f.store.accept(&id).unwrap();
+    f.store.accept(&id, None).unwrap();
     assert!(matches!(
         f.store.reject(&id, true),
         Err(EditError::WrongState(_))
@@ -388,7 +388,7 @@ fn a_file_over_the_limit_can_be_accepted_but_not_rejected() {
         assert!(f.list().pending[0].too_large());
         assert_eq!(f.store.reject(&id, true), Err(EditError::TooLarge));
         assert!(fs::read(path).unwrap() == after);
-        f.store.accept(&id).unwrap();
+        f.store.accept(&id, None).unwrap();
         for item in fs::read_dir(f.entry_dir(&id)).unwrap() {
             assert!(item.unwrap().metadata().unwrap().len() < 10_000);
         }
@@ -569,7 +569,7 @@ fn unreadable_entries_are_reported_and_never_deleted() {
 fn clear_refuses_while_changes_wait_and_archives_when_told() {
     let f = Fixture::new();
     let (path, accepted) = f.edited();
-    f.store.accept(&accepted).unwrap();
+    f.store.accept(&accepted, None).unwrap();
     let pending = f.edit(&path, USER);
     for archive in [true, false] {
         assert_eq!(
@@ -599,7 +599,7 @@ fn clear_refuses_while_changes_wait_and_archives_when_told() {
 fn clear_without_archive_deletes_the_content() {
     let f = Fixture::new();
     let (_, id) = f.edited();
-    f.store.accept(&id).unwrap();
+    f.store.accept(&id, None).unwrap();
     let cleared = f.store.clear(false, false).unwrap();
     assert_eq!((cleared.archive, cleared.in_flight), (None, 0));
     assert!(!f.entry_dir(&id).exists());
@@ -645,4 +645,71 @@ fn archives_are_deleted_one_at_a_time_or_all_at_once() {
     f.store.history_delete_all().unwrap();
     assert_eq!(f.store.history().unwrap(), []);
     assert_eq!(fs::read_dir(&history).unwrap().count(), 1, "only 'mine'");
+}
+
+#[test]
+fn accept_takes_only_the_content_that_was_seen() {
+    let f = Fixture::new();
+    let (path, id) = f.edited();
+    let seen = bytes(NEW).fingerprint();
+    // The second one has the length of NEW.
+    for other in [USER, b"now\nline\n", b""] {
+        fs::write(&path, other).unwrap();
+        assert_eq!(f.store.accept(&id, Some(&seen)), Err(EditError::Conflict));
+        assert_eq!(fs::read(&path).unwrap(), other);
+    }
+    fs::remove_file(&path).unwrap();
+    assert_eq!(f.store.accept(&id, Some(&seen)), Err(EditError::Conflict));
+    assert!(!path.exists());
+    assert_eq!(f.ids(), [vec![id.clone()], none(), none()]);
+    assert_eq!(f.store.contents(&id).unwrap(), contents(OLD, NEW));
+
+    fs::write(&path, NEW).unwrap();
+    f.store.accept(&id, Some(&seen)).unwrap();
+    assert_eq!(f.ids(), [none(), vec![id], none()]);
+}
+
+#[test]
+fn accepting_a_deletion_fails_once_the_file_is_back() {
+    let f = Fixture::new();
+    let (path, id) = f.edited();
+    fs::remove_file(&path).unwrap();
+    let seen = Content::Absent.fingerprint();
+    fs::write(&path, b"").unwrap();
+    assert_eq!(f.store.accept(&id, Some(&seen)), Err(EditError::Conflict));
+    fs::remove_file(&path).unwrap();
+    f.store.accept(&id, Some(&seen)).unwrap();
+    assert_eq!(
+        f.store.contents(&id).unwrap().proposed,
+        Some(Content::Absent)
+    );
+}
+
+#[test]
+fn a_file_over_the_limit_is_accepted_only_while_unchanged() {
+    let f = Fixture::new();
+    let path = f.file("big.bin");
+    let id = f.edit(&path, &vec![b'x'; MAX_CONTENT_BYTES as usize + 1]);
+    let seen = f.store.contents(&id).unwrap().proposed.unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    file.set_modified(modified + Duration::from_secs(1))
+        .unwrap();
+    let accept = || f.store.accept(&id, Some(&seen.fingerprint()));
+    assert_eq!(accept(), Err(EditError::Conflict));
+    file.set_modified(modified).unwrap();
+    accept().unwrap();
+}
+
+#[test]
+fn contents_reads_one_entry_and_checks_its_id() {
+    let f = Fixture::new();
+    let (_, id) = f.edited();
+    let broken = f.edit(&f.file("b"), NEW);
+    fs::write(f.entry_dir(&broken).join("entry.json"), "{").unwrap();
+    assert_eq!(f.store.contents(&id).unwrap(), contents(OLD, NEW));
+    let nested = format!("../review/{id}");
+    for bad in [&broken, "../review", &nested, "", ".", "00", "lock"] {
+        assert_eq!(f.store.contents(bad), Err(EditError::NotFound), "{bad}");
+    }
 }

@@ -1,7 +1,9 @@
 //! Types of the edit store.
 
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +17,8 @@ pub enum EditError {
     NotFound,
     /// The entry is not in the state the call needs.
     WrongState(EditState),
-    /// Disk differs from what the entry last recorded, or that is unknown. Nothing changed.
+    /// Disk differs from what the entry last recorded or the caller saw, or that is unknown.
+    /// Nothing changed.
     Conflict,
     /// The file has a newer change waiting for review.
     AlreadyPending(String),
@@ -60,6 +63,19 @@ pub enum EditState {
     Pending,
     Accepted,
     Rejected,
+}
+
+/// Stands in for a [`Content`], to tell later whether it is still the same one. Keyed with a
+/// random key of this process, so it is never stored or passed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fingerprint([u64; 2]);
+
+impl Content {
+    /// Equal for equal contents; 128 bits, so different ones do not collide in practice.
+    pub fn fingerprint(&self) -> Fingerprint {
+        static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        Fingerprint([0u8, 1].map(|half| KEY.hash_one((half, self))))
+    }
 }
 
 /// Who makes the edit.

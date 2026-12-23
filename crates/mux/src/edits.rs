@@ -89,11 +89,15 @@ impl EditStore {
         Ok(group(shown, std::mem::take(&mut store.skipped)))
     }
 
-    /// Keeps what is on disk now.
-    pub fn accept(&self, id: &str) -> Result<()> {
+    /// Keeps what is on disk now. With `seen`, only if that is still the content it was taken
+    /// from; None accepts whatever is there.
+    pub fn accept(&self, id: &str, seen: Option<&Fingerprint>) -> Result<()> {
         let store = self.open()?;
         let mut entry = store.get(id, EditState::Pending)?;
         let disk = store.disk(&entry)?;
+        if seen.is_some_and(|seen| disk.content.fingerprint() != *seen) {
+            return Err(EditError::Conflict);
+        }
         store.record(&mut entry, &disk)?;
         store.close(entry, EditState::Accepted)
     }
@@ -136,8 +140,21 @@ impl EditStore {
         store.reopen(entry, idle)
     }
 
+    /// Reads only this entry's folder, so another broken entry does not matter.
     pub fn contents(&self, id: &str) -> Result<EditContents> {
-        self.open()?.contents(id)
+        let lock = self.lock()?;
+        let dir = self.review.join(id);
+        // Ids are ours: hex only, so one can never lead to another folder.
+        let ours = id.bytes().all(|b| b.is_ascii_hexdigit())
+            && fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir());
+        let entry = ours.then(|| load_entry(&dir, id).ok()).flatten();
+        let store = Session {
+            _lock: lock,
+            dir: self.review.clone(),
+            entries: entry.into_iter().collect(),
+            skipped: Vec::new(),
+        };
+        store.contents(id)
     }
 
     /// Empties the review list into a new archive, or deletes it. Unreadable entries stay.
@@ -247,6 +264,18 @@ impl EditStore {
     }
 
     fn open(&self) -> Result<Session> {
+        let lock = self.lock()?;
+        let (entries, skipped) = load(&self.review)?;
+        Ok(Session {
+            _lock: lock,
+            dir: self.review.clone(),
+            entries,
+            skipped,
+        })
+    }
+
+    /// Held until the file is dropped.
+    fn lock(&self) -> Result<File> {
         create_private_dir(&self.review)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -256,7 +285,7 @@ impl EditStore {
         let start = Instant::now();
         loop {
             match lock.try_lock() {
-                Ok(()) => break,
+                Ok(()) => return Ok(lock),
                 Err(TryLockError::Error(e)) => return Err(e.into()),
                 Err(TryLockError::WouldBlock) => {}
             }
@@ -266,17 +295,10 @@ impl EditStore {
             }
             std::thread::sleep(left.min(Duration::from_millis(10)));
         }
-        let (entries, skipped) = load(&self.review)?;
-        Ok(Session {
-            _lock: lock,
-            dir: self.review.clone(),
-            entries,
-            skipped,
-        })
     }
 }
 
-/// The store's entries as read under the lock, which is held until this is dropped.
+/// The entries a call needs, as read under the lock, which is held until this is dropped.
 struct Session {
     _lock: File,
     dir: PathBuf,

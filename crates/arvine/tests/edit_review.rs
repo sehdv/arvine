@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use arvine::edit_review::{run, Act, Action, Ask, Done, EditReview, File, Job, Tab};
-use arvine_mux::edits::{EditContext, EditStore};
+use arvine_mux::edits::{Content, EditContext, EditStore, MAX_CONTENT_BYTES};
 use arvine_mux::file_tree::FileStatus;
 use arvine_mux::text_diff::{FileDiff, Row};
 use tempfile::TempDir;
@@ -95,6 +95,25 @@ impl Fixture {
 
     fn press(&mut self, act: Act, name: &str) {
         self.act(Action::Act(act, self.id(name)));
+    }
+
+    fn asks(&self) -> bool {
+        matches!(self.review.ask, Some(Ask::Conflict(_)))
+    }
+
+    /// Text of the changed new lines in the comparison.
+    fn compared(&self) -> Vec<String> {
+        let compare = self.review.compare.as_ref().expect("comparison open");
+        changed(compare.diff.as_ref().expect("comparison loaded"))
+    }
+
+    /// What was accepted for a file.
+    fn accepted(&self, name: &str) -> String {
+        assert!(names(&self.review.accepted).contains(&name));
+        match self.store.contents(&self.id(name)).unwrap().proposed {
+            Some(Content::Bytes(bytes)) => String::from_utf8(bytes).unwrap(),
+            other => panic!("expected bytes, got {other:?}"),
+        }
     }
 
     /// Name of the selected file.
@@ -326,7 +345,7 @@ fn a_reload_keeps_selection_and_folds() {
     assert_eq!(f.new_lines("a"), ["newer"]);
 
     // Accepted from elsewhere: nothing else gets selected.
-    f.store.accept(&f.id("a")).unwrap();
+    f.store.accept(&f.id("a"), None).unwrap();
     f.act(Action::Reload);
     assert_eq!(f.review.selected, None);
 }
@@ -369,7 +388,7 @@ fn cancelling_a_conflict_changes_nothing() {
 #[test]
 fn other_errors_become_a_status_line_and_reload() {
     let mut f = Fixture::with(&["a", "b"]);
-    f.store.accept(&f.id("a")).unwrap();
+    f.store.accept(&f.id("a"), None).unwrap();
     f.press(Act::Reject, "a");
     assert!(f.status().starts_with("Reject a: "), "{}", f.status());
     assert_eq!(names(&f.review.pending), ["b"]);
@@ -520,4 +539,141 @@ fn unreadable_entries_give_one_line() {
     f.act(Action::Reload);
     assert_eq!(f.review.status(), ["Entries that could not be read: 2"]);
     assert_eq!(names(&f.review.pending), ["a"]);
+}
+
+#[test]
+fn an_accept_after_a_rewrite_is_compared_and_takes_what_was_compared() {
+    let mut f = Fixture::with(&["a"]);
+    f.select("a");
+    f.edit_again("a", Some("new\nunseen\n"));
+    f.press(Act::Accept, "a");
+    assert!(f.asks());
+    assert_eq!(names(&f.review.pending), ["a"]);
+    f.act(Action::Compare);
+    // Against what was shown, not against the entry, which has the rewrite by now.
+    assert_eq!(f.compared(), ["unseen"]);
+
+    f.put("a", Some("new\nunseen\nagain\n"));
+    f.act(Action::Confirm);
+    assert!(f.asks());
+    f.act(Action::Compare);
+    assert_eq!(f.compared(), ["again"]);
+    f.act(Action::Confirm);
+    assert_eq!(f.accepted("a"), "new\nunseen\nagain\n");
+}
+
+#[test]
+fn confirming_an_accept_without_a_comparison_takes_the_disk() {
+    let mut f = Fixture::with(&["a"]);
+    f.select("a");
+    f.put("a", Some("one\n"));
+    f.press(Act::Accept, "a");
+    f.put("a", Some("two\n"));
+    f.act(Action::Confirm);
+    assert_eq!(f.accepted("a"), "two\n");
+}
+
+#[test]
+fn a_comparison_still_loading_cannot_be_confirmed() {
+    let mut f = Fixture::with(&["a"]);
+    f.put("a", Some("one\n"));
+    f.press(Act::Accept, "a");
+    let loading = f.review.handle(Action::Compare);
+    assert!(f.review.handle(Action::Confirm).is_empty());
+    assert!(f.status().contains("not shown yet"), "{}", f.status());
+    f.drive(loading);
+    f.act(Action::Confirm);
+    assert_eq!(f.accepted("a"), "one\n");
+}
+
+#[test]
+fn cancelling_an_accept_leaves_the_new_content_on_screen() {
+    let mut f = Fixture::with(&["a"]);
+    f.select("a");
+    f.put("a", Some("unrecorded\n"));
+    f.press(Act::Accept, "a");
+    f.act(Action::Cancel);
+    assert_eq!(f.new_lines("a"), ["unrecorded"]);
+    f.put("a", Some("later\n"));
+    f.act(Action::Reload);
+    assert_eq!(f.new_lines("a"), ["later"]);
+    f.press(Act::Accept, "a");
+    assert_eq!(f.accepted("a"), "later\n");
+}
+
+#[test]
+fn a_file_never_opened_is_accepted_as_it_was_counted() {
+    let mut f = Fixture::with(&["a", "b"]);
+    f.press(Act::Accept, "a");
+    assert_eq!(f.accepted("a"), "new\n");
+    f.edit_again("b", Some("unseen\n"));
+    f.press(Act::Accept, "b");
+    assert!(f.asks());
+    f.act(Action::Compare);
+    assert_eq!(f.compared(), ["unseen"]);
+    f.act(Action::Confirm);
+    assert_eq!(f.accepted("b"), "unseen\n");
+}
+
+#[test]
+fn a_file_that_could_not_be_read_is_shown_before_it_is_accepted() {
+    let mut f = Fixture::new();
+    f.begin("a");
+    // A folder in its place: listed, but with nothing to count.
+    fs::create_dir(f.path("a")).unwrap();
+    f.act(Action::Reload);
+    fs::remove_dir(f.path("a")).unwrap();
+    f.put("a", Some("new\n"));
+    f.press(Act::Accept, "a");
+    assert!(f.status().contains("not shown yet"), "{}", f.status());
+    assert_eq!(
+        (f.selected(), f.new_lines("a")),
+        (Some("a"), vec!["new".into()])
+    );
+    f.press(Act::Accept, "a");
+    assert_eq!(f.accepted("a"), "new\n");
+}
+
+#[test]
+fn review_all_accepts_each_file_as_it_was_shown() {
+    let mut f = Fixture::with(&["a", "b", "c"]);
+    f.act(Action::ToggleReviewAll);
+    f.edit_again("b", Some("unseen\n"));
+    f.press(Act::Accept, "a");
+    assert_eq!(f.accepted("a"), "new\n");
+    // Accepting a loaded the list again, so b is now shown as it is.
+    assert_eq!(f.new_lines("b"), ["unseen"]);
+    f.edit_again("c", Some("unseen\n"));
+    f.press(Act::Accept, "c");
+    assert!(f.asks());
+    f.act(Action::Cancel);
+    f.press(Act::Accept, "b");
+    assert_eq!(f.accepted("b"), "unseen\n");
+    assert_eq!(names(&f.review.pending), ["c"]);
+}
+
+#[test]
+fn a_change_made_after_an_edit_that_changed_nothing_is_shown() {
+    let mut f = Fixture::new();
+    f.edit("a", Some("old\n"), Some("old\n"));
+    for text in ["one\n", "one\ntwo\n"] {
+        f.put("a", Some(text));
+        f.act(Action::Reload);
+        f.select("a");
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(f.new_lines("a"), lines);
+        assert_eq!(f.review.pending[0].added, lines.len());
+    }
+    f.press(Act::Accept, "a");
+    assert_eq!(f.accepted("a"), "one\ntwo\n");
+}
+
+#[test]
+fn a_file_over_the_limit_without_a_recorded_result_can_be_accepted() {
+    let mut f = Fixture::new();
+    f.begin("a");
+    f.put("a", Some(&"x".repeat(MAX_CONTENT_BYTES as usize + 1)));
+    f.act(Action::Reload);
+    f.press(Act::Accept, "a");
+    assert_eq!(names(&f.review.accepted), ["a"], "{}", f.status());
 }

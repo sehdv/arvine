@@ -1,0 +1,377 @@
+//! The disk work behind the edit review screen.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use arvine_mux::edits::{
+    Archive, Cleared, Content, EditContents, EditEntry, EditError, EditState, EditStore,
+    Fingerprint, MAX_CONTENT_BYTES,
+};
+use arvine_mux::file_tree::{FileStatus, TreeFile};
+use arvine_mux::text_diff::{diff, FileDiff};
+
+use super::{Act, Counts, Diff, File, Target};
+
+/// A result side as it was read: what an accept is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub(super) fingerprint: Fingerprint,
+    /// None when it was only counted, not shown.
+    pub(super) content: Option<Arc<Content>>,
+}
+
+impl Seen {
+    fn shown(content: Content) -> Self {
+        Self {
+            fingerprint: content.fingerprint(),
+            content: Some(Arc::new(content)),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Job {
+    Load {
+        seq: u64,
+        counts: HashMap<String, Counts>,
+    },
+    Diff {
+        archive: Option<String>,
+        entry: EditEntry,
+        /// Take the result from the disk even if one is recorded.
+        live: bool,
+    },
+    Act {
+        target: Target,
+        /// Go ahead whatever is on disk.
+        force: bool,
+    },
+    Compare {
+        seq: u64,
+        target: Target,
+        path: PathBuf,
+    },
+    Clear {
+        archive: bool,
+        include_pending: bool,
+    },
+    OpenArchive(String),
+    /// None deletes all.
+    DeleteArchive(Option<String>),
+}
+
+#[derive(Debug)]
+pub struct Loaded {
+    pub(super) pending: Vec<File>,
+    pub(super) accepted: Vec<File>,
+    pub(super) rejected: Vec<File>,
+    pub(super) archives: Vec<Archive>,
+    pub(super) skipped: usize,
+    pub(super) counts: HashMap<String, Counts>,
+}
+
+#[derive(Debug)]
+pub enum Done {
+    Loaded {
+        seq: u64,
+        result: Result<Loaded, EditError>,
+    },
+    Diff {
+        archive: Option<String>,
+        entry: EditEntry,
+        diff: Diff,
+        /// The result side; None if the diff failed.
+        seen: Option<Seen>,
+        /// The result was read from the disk.
+        live: bool,
+    },
+    Acted {
+        target: Target,
+        /// Where replaced content was kept.
+        result: Result<Option<PathBuf>, EditError>,
+    },
+    Compared {
+        seq: u64,
+        diff: Diff,
+        /// The disk side; None if the comparison failed.
+        seen: Option<Seen>,
+    },
+    Cleared {
+        archive: bool,
+        result: Result<Cleared, EditError>,
+    },
+    ArchiveOpened {
+        id: String,
+        result: Result<(Vec<File>, usize), EditError>,
+    },
+    ArchiveDeleted {
+        id: Option<String>,
+        result: Result<(), EditError>,
+    },
+}
+
+/// Blocking: call off the UI thread.
+pub fn run(job: Job, store: &EditStore) -> Done {
+    match job {
+        Job::Load { seq, counts } => Done::Loaded {
+            seq,
+            result: load(store, counts),
+        },
+        Job::Diff {
+            archive,
+            entry,
+            live,
+        } => {
+            let contents = match &archive {
+                Some(archive) => store.history_contents(archive, &entry.id),
+                None => store.contents(&entry.id),
+            };
+            let sides = contents
+                .map_err(|e| e.to_string())
+                .and_then(|c| sides(&entry, c, archive.is_some(), live));
+            let live = sides.as_ref().map_or(live, |s| s.live);
+            let (diff, seen) = compared(sides.map(|s| (s.old, s.new)));
+            Done::Diff {
+                archive,
+                entry,
+                diff,
+                seen,
+                live,
+            }
+        }
+        Job::Act { target, force } => {
+            let id = &target.id;
+            let result = match target.act {
+                Act::Accept => {
+                    let seen = target.seen.as_ref().filter(|_| !force);
+                    store
+                        .accept(id, seen.map(|s| &s.fingerprint))
+                        .map(|()| None)
+                }
+                Act::Reject => store.reject(id, force),
+                Act::Reapply => store.reapply(id, force),
+                Act::Revert => store.revert(id, force).map(|()| None),
+            };
+            Done::Acted { target, result }
+        }
+        Job::Compare { seq, target, path } => {
+            let contents = store.contents(&target.id).map_err(|e| e.to_string());
+            let sides = contents.and_then(|c| {
+                let shown = target.seen.and_then(|s| s.content);
+                let old = match target.act {
+                    // Never shown: all of the change is new to the user.
+                    Act::Accept => shown.map_or(c.baseline, Arc::unwrap_or_clone),
+                    Act::Reapply => c.baseline,
+                    _ => c.proposed.unwrap_or(c.baseline),
+                };
+                Ok((old, read_disk(&path)?))
+            });
+            let (diff, seen) = compared(sides);
+            Done::Compared { seq, diff, seen }
+        }
+        Job::Clear {
+            archive,
+            include_pending,
+        } => Done::Cleared {
+            archive,
+            result: store.clear(archive, include_pending),
+        },
+        Job::OpenArchive(id) => {
+            let result = store.history_open(&id).map(|list| {
+                let entries = [list.pending, list.accepted, list.rejected].concat();
+                let contents = |entry: &str| store.history_contents(&id, entry);
+                let files = describe(entries, &mut HashMap::new(), &contents, true);
+                (files, list.skipped.len())
+            });
+            Done::ArchiveOpened { id, result }
+        }
+        Job::DeleteArchive(id) => {
+            let result = match &id {
+                Some(id) => store.history_delete(id),
+                None => store.history_delete_all(),
+            };
+            Done::ArchiveDeleted { id, result }
+        }
+    }
+}
+
+fn load(store: &EditStore, mut counts: HashMap<String, Counts>) -> Result<Loaded, EditError> {
+    let list = store.list()?;
+    let archives = store.history()?;
+    let contents = |id: &str| store.contents(id);
+    let mut files = |entries| describe(entries, &mut counts, &contents, false);
+    let (pending, accepted) = (files(list.pending), files(list.accepted));
+    let rejected = files(list.rejected);
+    let listed: HashSet<&str> = [&pending, &accepted, &rejected]
+        .into_iter()
+        .flatten()
+        .map(|f| f.item.id.as_str())
+        .collect();
+    counts.retain(|id, _| listed.contains(id.as_str()));
+    Ok(Loaded {
+        pending,
+        accepted,
+        rejected,
+        archives,
+        skipped: list.skipped.len(),
+        counts,
+    })
+}
+
+/// Adds the tree names, status and counts. An entry that cannot be read is listed without counts.
+// shortcut: each entry of an archive reads the whole archive; read one folder there too if opening
+// archives of many hundred files gets slow.
+fn describe(
+    entries: Vec<EditEntry>,
+    counts: &mut HashMap<String, Counts>,
+    contents: &dyn Fn(&str) -> Result<EditContents, EditError>,
+    archived: bool,
+) -> Vec<File> {
+    let mut names: HashMap<PathBuf, (String, String)> = HashMap::new();
+    let mut files = Vec::new();
+    for entry in entries {
+        // A result read from the disk can change under the same time.
+        let known = counts.remove(&entry.id);
+        let known = known.filter(|c| c.updated_ms == entry.updated_ms && !c.live);
+        let found = known.or_else(|| {
+            let sides = sides(&entry, contents(&entry.id).ok()?, archived, false).ok()?;
+            Some(count(&entry, &sides))
+        });
+        if let Some(found) = &found {
+            counts.insert(entry.id.clone(), found.clone());
+        }
+        let (status, added, removed) = found.map_or((FileStatus::Modified, 0, 0), |c| {
+            (c.status, c.added, c.removed)
+        });
+        let (repo, worktree) = names
+            .entry(entry.root.clone())
+            .or_insert_with(|| root_names(&entry.root))
+            .clone();
+        let path = entry.path.strip_prefix(&entry.root).unwrap_or(&entry.path);
+        files.push(TreeFile {
+            repo,
+            worktree,
+            path: path.to_string_lossy().into_owned(),
+            status,
+            added,
+            removed,
+            item: entry,
+        });
+    }
+    files
+}
+
+fn count(entry: &EditEntry, Sides { old, new, live }: &Sides) -> Counts {
+    let (added, removed) = match diff_contents(old, new) {
+        FileDiff::Text(text) => (text.added, text.removed),
+        FileDiff::Binary | FileDiff::TooLarge => (0, 0),
+    };
+    Counts {
+        updated_ms: entry.updated_ms,
+        status: match (old, new) {
+            (Content::Absent, _) => FileStatus::Added,
+            (_, Content::Absent) => FileStatus::Deleted,
+            _ => FileStatus::Modified,
+        },
+        added,
+        removed,
+        fingerprint: new.fingerprint(),
+        live: *live,
+    }
+}
+
+/// The original and the result.
+struct Sides {
+    old: Content,
+    new: Content,
+    /// The result was read from the disk.
+    live: bool,
+}
+
+/// The disk has the result until one is recorded, and when `live` asks for it. A pending entry
+/// whose recorded result changes nothing is listed because the disk differs, so there too.
+fn sides(
+    entry: &EditEntry,
+    contents: EditContents,
+    archived: bool,
+    live: bool,
+) -> Result<Sides, String> {
+    let old = contents.baseline;
+    let unchanged = |new: &Content| entry.state == EditState::Pending && *new == old;
+    let (new, live) = match contents.proposed {
+        Some(new) if archived || !(live || unchanged(&new)) => (new, false),
+        None if archived => return Err("the result of this edit was not recorded".into()),
+        _ => (read_disk(&entry.path)?, true),
+    };
+    Ok(Sides { old, new, live })
+}
+
+/// The diff of two sides, and the newer one as seen.
+fn compared(sides: Result<(Content, Content), String>) -> (Diff, Option<Seen>) {
+    match sides {
+        Ok((old, new)) => (Ok(diff_contents(&old, &new)), Some(Seen::shown(new))),
+        Err(e) => (Err(e), None),
+    }
+}
+
+fn diff_contents(old: &Content, new: &Content) -> FileDiff {
+    match (old, new) {
+        (Content::Absent, Content::Absent) => diff(None, None),
+        (Content::Absent, Content::Bytes(new)) => diff(None, Some(new)),
+        (Content::Bytes(old), Content::Absent) => diff(Some(old), None),
+        (Content::Bytes(old), Content::Bytes(new)) => diff(Some(old), Some(new)),
+        _ => FileDiff::TooLarge,
+    }
+}
+
+/// For display; the store does its own checked reads before it acts.
+fn read_disk(path: &Path) -> Result<Content, String> {
+    let said = |e: std::io::Error| format!("the file could not be read: {e}");
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Content::Absent),
+        Err(e) => return Err(said(e)),
+    };
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    if meta.len() > MAX_CONTENT_BYTES {
+        // The same values as the store takes, or the fingerprints would differ.
+        let modified = meta.modified().map_err(said)?.duration_since(UNIX_EPOCH);
+        return Ok(Content::TooLarge {
+            len: meta.len(),
+            modified_ns: modified.map_or(0, |d| d.as_nanos() as u64),
+        });
+    }
+    fs::read(path).map(Content::Bytes).map_err(said)
+}
+
+/// Repository and worktree name of a root.
+fn root_names(root: &Path) -> (String, String) {
+    let name = root.file_name().unwrap_or(root.as_os_str());
+    let name = name.to_string_lossy().into_owned();
+    (main_repo(root).unwrap_or_else(|| name.clone()), name)
+}
+
+/// Name of the repository a linked worktree belongs to: its `.git` file names
+/// `<repository>/.git/worktrees/<name>`. None for anything else, such as a submodule.
+fn main_repo(root: &Path) -> Option<String> {
+    let link = root.join(".git");
+    if !link.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(link).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let target = root.join(target);
+    // Resolves the `..` of a relative link.
+    let target = fs::canonicalize(&target).unwrap_or(target);
+    let worktrees = target.parent().filter(|p| p.ends_with("worktrees"))?;
+    let git = worktrees.parent()?;
+    let inside = git.parent().filter(|_| git.ends_with(".git"));
+    let repo = inside.unwrap_or(git);
+    Some(repo.file_name()?.to_string_lossy().into_owned())
+}

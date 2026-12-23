@@ -11,7 +11,7 @@ use super::{EditError, Result};
 /// Files over this size are recorded without their content.
 pub const MAX_CONTENT_BYTES: u64 = 10 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Content {
     Absent,
     Bytes(Vec<u8>),
