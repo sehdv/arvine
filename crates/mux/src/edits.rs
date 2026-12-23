@@ -88,9 +88,16 @@ impl EditStore {
             return Ok(None);
         };
         let disk = store.disk(&entry)?;
+        let under_way = entry.editing.len();
+        entry.end_edit(context);
+        // With the begin missed, a user's change before the edit would pass as the agent's.
+        // shortcut: a begin left by a denied edit still matches, until the hook input tells
+        // edits apart.
+        if entry.editing.len() == under_way {
+            store.mark_unrecorded(&mut entry, &disk.content)?;
+        }
         let previous = entry.latest.clone();
         store.record(&mut entry, &disk)?;
-        entry.end_edit(context);
         entry.updated_ms = store.stamp();
         store.save(&entry)?;
         store.drop_content(&entry, previous);
@@ -122,9 +129,7 @@ impl EditStore {
         if seen.is_some_and(|seen| disk.content.fingerprint() != *seen) {
             return Err(EditError::Conflict);
         }
-        // What was not on record is not known to be the agent's, so a later reject must ask.
-        let known = entry.latest.as_ref().unwrap_or(&entry.baseline);
-        entry.outside |= store.load_content(&entry, known)? != disk.content;
+        store.mark_unrecorded(&mut entry, &disk.content)?;
         store.record(&mut entry, &disk)?;
         store.close(entry, EditState::Accepted)
     }
@@ -445,6 +450,14 @@ impl Session {
             Some(latest) => Ok(self.load_content(entry, latest)? == *content),
             None => Ok(false),
         }
+    }
+
+    /// What was not on record is not known to be the agent's, so a later reject must ask. Call
+    /// before `record`.
+    fn mark_unrecorded(&self, entry: &mut EditEntry, disk: &Content) -> Result<()> {
+        let known = entry.latest.as_ref().unwrap_or(&entry.baseline);
+        entry.outside |= self.load_content(entry, known)? != *disk;
+        Ok(())
     }
 
     /// Makes what is on disk the entry's latest content.

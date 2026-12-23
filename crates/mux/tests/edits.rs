@@ -399,6 +399,38 @@ fn finish_without_begin_records_nothing() {
 }
 
 #[test]
+fn a_finish_without_a_begin_asks_before_undoing_content_not_on_record() {
+    let other = EditContext {
+        pane: 3,
+        ..context()
+    };
+    // Whether an agent version is on record, what the file holds at the finish, whether a
+    // reject must ask.
+    for (recorded, disk, asks) in [(true, NEW, false), (true, USER, true), (false, USER, true)] {
+        let f = Fixture::new();
+        let path = f.file("a.txt");
+        fs::write(&path, OLD).unwrap();
+        let id = if recorded {
+            f.edit(&path, NEW)
+        } else {
+            f.store.begin_edit(&other, &path).unwrap()
+        };
+        fs::write(&path, disk).unwrap();
+        assert_eq!(
+            f.store.finish_edit(&context(), &path).unwrap(),
+            Some(id.clone())
+        );
+        let (result, left) = if asks {
+            (Err(EditError::Conflict), disk)
+        } else {
+            (Ok(None), OLD)
+        };
+        assert_eq!(f.store.reject(&id, false), result, "{recorded} {asks}");
+        assert_eq!(fs::read(&path).unwrap(), left, "{recorded} {asks}");
+    }
+}
+
+#[test]
 fn calls_check_the_id_and_the_state() {
     let f = Fixture::new();
     let (_, id) = f.edited();
