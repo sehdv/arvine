@@ -478,6 +478,7 @@ impl DiffView {
                 behind
             };
             let colour = run.token.map_or(t.text_secondary(), |k| token_colour(t, k));
+            let colour = if run.hidden { t.diff_del() } else { colour };
             let look = HighlightStyle {
                 color: Some(t.readable(colour, behind).into()),
                 background_color: run.marked.then(|| strong.into()),

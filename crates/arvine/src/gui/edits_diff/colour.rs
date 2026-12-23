@@ -8,6 +8,7 @@ use gpui::Rgba;
 use unicode_width::UnicodeWidthChar;
 
 use crate::edit_review::Diff;
+use crate::gui::code_peek_diff::hidden_char;
 use crate::theme::Theme;
 
 /// Characters drawn of a line.
@@ -51,7 +52,7 @@ impl Colours {
         };
         let width = |line: &&Line| {
             let drawn = expanded(&line.text).take(MAX_CHARS);
-            drawn.map(|(_, c)| c.width().unwrap_or(0)).sum()
+            drawn.map(|(_, c, _)| c.width().unwrap_or(0)).sum()
         };
         Self {
             widest: old.iter().chain(&new).map(width).max().unwrap_or(0),
@@ -67,11 +68,37 @@ impl Colours {
     }
 }
 
-/// The characters to draw, each with its place in `text`: a tab is four spaces.
-fn expanded(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
-    text.char_indices().flat_map(|(i, c)| match c {
-        '\t' => std::iter::repeat_n((i, ' '), 4),
-        c => std::iter::repeat_n((i, c), 1),
+/// Whether `c`, at `i` of `text`, is drawn as its code point. Joiners and selectors that
+/// build an emoji are not.
+fn marked_as_hidden(text: &str, i: usize, c: char) -> bool {
+    let before = text[..i].chars().next_back();
+    let after = text[i + c.len_utf8()..].chars().next();
+    let wide = |c: Option<char>| c.is_some_and(|c| !c.is_ascii());
+    let in_emoji = match c {
+        '\u{200d}' => wide(before) && wide(after),
+        '\u{fe0f}' => {
+            wide(before) || before.is_some_and(|b| b.is_ascii_digit() || matches!(b, '#' | '*'))
+        }
+        _ => false,
+    };
+    !in_emoji && hidden_char(c)
+}
+
+/// The characters to draw, each with its place in `text` and whether it stands for a hidden
+/// one: a tab is four spaces.
+fn expanded(text: &str) -> impl Iterator<Item = (usize, char, bool)> + '_ {
+    text.char_indices().flat_map(|(i, c)| {
+        let (first, times, rest, hidden) = match c {
+            '\t' => (' ', 4, Vec::new(), false),
+            '\r' => ('␍', 1, Vec::new(), true),
+            c if marked_as_hidden(text, i, c) => {
+                let code = format!("U+{:04X}⟩", u32::from(c));
+                ('⟨', 1, code.chars().collect(), true)
+            }
+            c => (c, 1, Vec::new(), false),
+        };
+        let drawn = std::iter::repeat_n(first, times).chain(rest);
+        drawn.map(move |c| (i, c, hidden))
     })
 }
 
@@ -81,6 +108,8 @@ pub(super) struct Run {
     pub range: Range<usize>,
     pub token: Option<Token>,
     pub marked: bool,
+    /// Stands for a character that would hide or reorder text.
+    pub hidden: bool,
 }
 
 /// What is drawn of a line, and the runs that cover it up to the "…" of a cut one.
@@ -89,7 +118,7 @@ pub(super) fn paint(line: &Line, spans: &[(Range<usize>, Token)]) -> (String, Ve
     let (mut spans, mut marks) = (spans.iter().peekable(), line.marks.iter().peekable());
     let mut text = String::new();
     let mut runs: Vec<Run> = Vec::new();
-    for (i, c) in chars.by_ref().take(MAX_CHARS) {
+    for (i, c, hidden) in chars.by_ref().take(MAX_CHARS) {
         while spans.next_if(|(range, _)| range.end <= i).is_some() {}
         while marks.next_if(|range| range.end <= i).is_some() {}
         let token = spans.peek().filter(|(range, _)| range.start <= i);
@@ -98,11 +127,14 @@ pub(super) fn paint(line: &Line, spans: &[(Range<usize>, Token)]) -> (String, Ve
         let start = text.len();
         text.push(c);
         match runs.last_mut() {
-            Some(run) if (run.token, run.marked) == (token, marked) => run.range.end = text.len(),
+            Some(run) if (run.token, run.marked, run.hidden) == (token, marked, hidden) => {
+                run.range.end = text.len();
+            }
             _ => runs.push(Run {
                 range: start..text.len(),
                 token,
                 marked,
+                hidden,
             }),
         }
     }
@@ -159,6 +191,79 @@ mod tests {
                 (" x", None, false),
             ]
         );
+    }
+
+    /// The drawn text, and the parts of it that are flagged as hidden, marked or tokens.
+    fn parts(
+        source: &Line,
+        spans: &[(Range<usize>, Token)],
+        of: fn(&Run) -> bool,
+    ) -> (String, String) {
+        let (text, runs) = paint(source, spans);
+        let picked = runs.iter().filter(|r| of(r));
+        let picked = picked.map(|r| &text[r.range.clone()]).collect();
+        (text, picked)
+    }
+
+    fn drawn(text: &str) -> (String, String) {
+        parts(&line(text, vec![]), &[], |r| r.hidden)
+    }
+
+    #[test]
+    fn characters_that_hide_or_reorder_text_are_drawn_as_hidden_marks() {
+        // Both are 3 bytes long, at 2..5.
+        for (c, mark) in [('\u{202e}', "⟨U+202E⟩"), ('\u{200b}', "⟨U+200B⟩")] {
+            let source = format!("ab{c}cd");
+            let whole = format!("ab{mark}cd");
+            assert_eq!(drawn(&source), (whole.clone(), mark.into()));
+
+            let changed = line(&source, std::iter::once(2..5).collect());
+            let spans = [(2..5, Token::Keyword)];
+            for of in [
+                (|r| r.marked) as fn(&Run) -> bool,
+                |r| r.token.is_some(),
+                |r| r.hidden,
+            ] {
+                assert_eq!(parts(&changed, &spans, of), (whole.clone(), mark.into()));
+            }
+            // Marks and tokens beside it stay off the drawn code.
+            let beside = line(&source, vec![0..2, 5..7]);
+            assert_eq!(parts(&beside, &[], |r| r.marked).1, "abcd");
+        }
+    }
+
+    #[test]
+    fn a_lone_carriage_return_is_drawn() {
+        assert_eq!(drawn("a\rb"), ("a␍b".into(), "␍".into()));
+    }
+
+    #[test]
+    fn joiners_and_selectors_are_marked_only_outside_emoji() {
+        for emoji in [
+            "👨\u{200d}👩\u{200d}👧",
+            "❤\u{fe0f}",
+            "❤\u{fe0f}\u{200d}🔥",
+            "1\u{fe0f}⃣ #\u{fe0f} *\u{fe0f}",
+        ] {
+            assert_eq!(drawn(emoji), (emoji.into(), String::new()));
+        }
+        for (text, mark) in [
+            ("a\u{200d}b", "⟨U+200D⟩"),
+            ("a\u{200d}é", "⟨U+200D⟩"),
+            ("é\u{200d}b", "⟨U+200D⟩"),
+            ("é\u{200d}", "⟨U+200D⟩"),
+            ("\u{200d}é", "⟨U+200D⟩"),
+            ("a\u{fe0f}", "⟨U+FE0F⟩"),
+            ("\u{fe0f}", "⟨U+FE0F⟩"),
+        ] {
+            assert_eq!(drawn(text).1, mark, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_widest_line_counts_the_marks() {
+        let text = Ok(diff(None, Some("a\u{200b}b\nabc\n".as_bytes())));
+        assert_eq!(Colours::of("x", &text).widest, 10);
     }
 
     #[test]

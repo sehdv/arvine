@@ -60,7 +60,7 @@ pub(super) struct Loaded {
 
 /// Characters that draw as nothing, or reorder what is around them: controls, Unicode's
 /// default-ignorables (bidi controls and tags included) and the line and paragraph separators.
-fn hidden_char(c: char) -> bool {
+pub(super) fn hidden_char(c: char) -> bool {
     (c.is_control() && c != '\t')
         || matches!(c,
             '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
