@@ -112,8 +112,10 @@ pub struct EditEntry {
     pub(super) saved: Vec<String>,
     /// Last rejection; kept after a re-apply so an older rejection does not resurface.
     pub(super) rejected_ms: Option<u64>,
-    /// An edit began and has not finished.
-    pub(super) editing: bool,
+    /// Who began an edit that has not finished.
+    pub(super) editing: Vec<EditContext>,
+    /// Holds a change made between two edits, not by an agent; rejecting would undo that too.
+    pub(super) outside: bool,
     /// Unix permissions of the file when last seen, for restoring it after a deletion.
     pub(super) mode: Option<u32>,
 }
@@ -125,6 +127,13 @@ impl EditEntry {
             .into_iter()
             .flatten()
             .any(|c| matches!(c, Stored::TooLarge { .. }))
+    }
+
+    /// shortcut: two edits of one file at the same moment inside one pane count as one, until
+    /// the hook input tells them apart.
+    pub(super) fn end_edit(&mut self, by: &EditContext) {
+        self.editing
+            .retain(|e| (e.workspace, e.pane) != (by.workspace, by.pane));
     }
 
     /// False until an edit's result was recorded.
@@ -159,7 +168,7 @@ pub struct EditContents {
 pub struct Cleared {
     /// The new archive, if anything was archived.
     pub archive: Option<String>,
-    /// Entries left in place because an edit had begun but changed nothing yet.
+    /// Entries left in place because an edit of the file is under way.
     pub in_flight: usize,
 }
 

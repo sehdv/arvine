@@ -38,7 +38,10 @@ impl Fixture {
     fn edit(&self, path: &Path, bytes: &[u8]) -> String {
         let id = self.begin(path);
         fs::write(path, bytes).unwrap();
-        assert_eq!(self.store.finish_edit(path).unwrap(), Some(id.clone()));
+        assert_eq!(
+            self.store.finish_edit(&context(), path).unwrap(),
+            Some(id.clone())
+        );
         id
     }
 
@@ -145,7 +148,10 @@ fn rejecting_a_new_file_deletes_it_and_reapply_recreates_it() {
     assert_eq!(f.ids()[0], none());
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, NEW).unwrap();
-    assert_eq!(f.store.finish_edit(&path).unwrap(), Some(id.clone()));
+    assert_eq!(
+        f.store.finish_edit(&context(), &path).unwrap(),
+        Some(id.clone())
+    );
 
     f.store.reject(&id, false).unwrap();
     assert!(!path.exists());
@@ -161,7 +167,7 @@ fn a_deletion_can_be_rejected() {
     fs::write(&path, OLD).unwrap();
     let id = f.begin(&path);
     fs::remove_file(&path).unwrap();
-    f.store.finish_edit(&path).unwrap();
+    f.store.finish_edit(&context(), &path).unwrap();
     assert_eq!(f.ids()[0], vec![id.clone()]);
     f.store.reject(&id, false).unwrap();
     assert_eq!(fs::read(&path).unwrap(), OLD);
@@ -314,7 +320,10 @@ fn a_file_never_gets_two_pending_entries() {
     f.begin(&path);
     f.store.reapply(&pending, false).unwrap();
     fs::write(&path, b"fourth").unwrap();
-    assert_eq!(f.store.finish_edit(&path).unwrap(), Some(pending.clone()));
+    assert_eq!(
+        f.store.finish_edit(&context(), &path).unwrap(),
+        Some(pending.clone())
+    );
     assert_eq!(
         f.store.contents(&pending).unwrap(),
         contents(NEW, b"fourth")
@@ -336,7 +345,7 @@ fn a_decision_during_an_edit_does_not_lose_that_edit() {
         }
         assert_eq!(f.ids()[0], none());
         fs::write(&path, b"late").unwrap();
-        let second = f.store.finish_edit(&path).unwrap().unwrap();
+        let second = f.store.finish_edit(&context(), &path).unwrap().unwrap();
         assert_ne!(second, first);
         assert_eq!(
             f.store.contents(&second).unwrap(),
@@ -350,7 +359,10 @@ fn a_decision_during_an_edit_does_not_lose_that_edit() {
 fn finish_without_begin_records_nothing() {
     let f = Fixture::new();
     fs::write(f.file("a.txt"), NEW).unwrap();
-    assert_eq!(f.store.finish_edit(&f.file("a.txt")).unwrap(), None);
+    assert_eq!(
+        f.store.finish_edit(&context(), &f.file("a.txt")).unwrap(),
+        None
+    );
     assert_eq!(f.ids(), [none(), none(), none()]);
 }
 
@@ -461,7 +473,7 @@ fn permissions_survive_a_restore_and_a_recreation() {
     let id = f.begin(&script);
     fs::write(&script, NEW).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    f.store.finish_edit(&script).unwrap();
+    f.store.finish_edit(&context(), &script).unwrap();
     f.store.reject(&id, false).unwrap();
     f.store.reapply(&id, false).unwrap();
     assert_eq!(mode(&script), 0o700);
@@ -511,7 +523,7 @@ fn threads_beginning_the_same_file_share_one_entry() {
     });
     assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
     fs::write(&path, NEW).unwrap();
-    f.store.finish_edit(&path).unwrap();
+    f.store.finish_edit(&context(), &path).unwrap();
     assert_eq!(f.store.contents(&ids[0]).unwrap(), contents(OLD, NEW));
 }
 
@@ -615,7 +627,10 @@ fn clear_keeps_the_baseline_of_an_edit_under_way() {
     let id = f.begin(&path);
     assert_eq!(f.store.clear(false, false).unwrap().in_flight, 1);
     fs::write(&path, NEW).unwrap();
-    assert_eq!(f.store.finish_edit(&path).unwrap(), Some(id.clone()));
+    assert_eq!(
+        f.store.finish_edit(&context(), &path).unwrap(),
+        Some(id.clone())
+    );
     assert_eq!(f.store.contents(&id).unwrap(), contents(OLD, NEW));
 }
 

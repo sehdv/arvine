@@ -44,16 +44,44 @@ impl EditStore {
     pub fn begin_edit(&self, context: &EditContext, path: &Path) -> Result<String> {
         let (path, root) = resolve(path)?;
         let store = self.open()?;
-        if let Some(mut entry) = store.pending(&path) {
-            entry.editing = true;
+        let editing = vec![context.clone()];
+        let Some(mut entry) = store.pending(&path) else {
+            return store.create(editing, &path, &root);
+        };
+        // An edit this pane still has under way was denied or failed.
+        entry.end_edit(context);
+        let disk = store.disk(&entry)?.content;
+        let baseline = store.load_content(&entry, &entry.baseline)?;
+        let edited = entry.latest.is_some() && !store.is_latest(&entry, &baseline)?;
+        let idle = entry.editing.is_empty() && !edited;
+        if idle && disk == baseline {
+            let previous = entry.latest.take();
+            entry.context = context.clone();
+            entry.outside = false;
+            entry.editing = editing;
             store.save(&entry)?;
+            store.drop_content(&entry, previous);
             return Ok(entry.id);
         }
-        store.create(context, &path, &root)
+        entry.outside |= if edited {
+            !store.is_latest(&entry, &disk)?
+        } else {
+            disk != baseline
+        };
+        entry.editing.push(context.clone());
+        // Saved before it is replaced too: should a crash leave both, the older one is used.
+        store.save(&entry)?;
+        if !idle {
+            return Ok(entry.id);
+        }
+        let id = store.create(editing, &path, &root)?;
+        store.retire(entry)?;
+        Ok(id)
     }
 
-    /// Call after an edit. Returns None when the file has no pending entry.
-    pub fn finish_edit(&self, path: &Path) -> Result<Option<String>> {
+    /// Call after an edit, with the context it began with. Returns None when the file has no
+    /// pending entry.
+    pub fn finish_edit(&self, context: &EditContext, path: &Path) -> Result<Option<String>> {
         let (path, _) = resolve(path)?;
         let store = self.open()?;
         let Some(mut entry) = store.pending(&path) else {
@@ -62,14 +90,10 @@ impl EditStore {
         let disk = store.disk(&entry)?;
         let previous = entry.latest.clone();
         store.record(&mut entry, &disk)?;
-        entry.editing = false;
+        entry.end_edit(context);
         entry.updated_ms = store.stamp();
         store.save(&entry)?;
-        if let Some(Stored::File(name)) = previous.filter(|p| Some(p) != entry.latest.as_ref()) {
-            if !entry.saved.contains(&name) {
-                let _ = fs::remove_file(store.dir.join(&entry.id).join(name));
-            }
-        }
+        store.drop_content(&entry, previous);
         Ok(Some(entry.id))
     }
 
@@ -131,11 +155,15 @@ impl EditStore {
     /// check that the file is still as accepted.
     pub fn revert(&self, id: &str, force: bool) -> Result<()> {
         let store = self.open()?;
-        let entry = store.get(id, EditState::Accepted)?;
+        let mut entry = store.get(id, EditState::Accepted)?;
         let idle = store.idle_pending(&entry.path)?;
         let disk = store.disk(&entry)?;
-        if !force && !store.is_latest(&entry, &disk.content)? {
-            return Err(EditError::Conflict);
+        if !store.is_latest(&entry, &disk.content)? {
+            if !force {
+                return Err(EditError::Conflict);
+            }
+            // An edit under way would otherwise record this change as the agent's.
+            entry.outside = true;
         }
         store.reopen(entry, idle)
     }
@@ -155,10 +183,15 @@ impl EditStore {
         if changed > 0 && !include_pending {
             return Err(EditError::PendingLeft(changed));
         }
-        // An agent may be about to write these; dropping the baseline would lose the edit.
+        // An agent may be about to write these; dropping the baseline would lose the edit. One
+        // that also holds a change can go once a new entry has taken over the edit.
+        let taken_over = |e: &EditEntry| {
+            let create = |_| store.create(e.editing.clone(), &e.path, &e.root);
+            include_pending && store.changed(e) && store.disk(e).and_then(create).is_ok()
+        };
         let (in_flight, idle): (Vec<_>, Vec<_>) = pending
             .into_iter()
-            .partition(|e| e.editing && !include_pending);
+            .partition(|e| !e.editing.is_empty() && !taken_over(e));
         let moving: Vec<_> = done.into_iter().chain(idle).collect();
         let mut cleared = Cleared {
             archive: None,
@@ -320,14 +353,15 @@ impl Session {
         now.max(newest.map_or(0, |ms| ms + 1))
     }
 
-    fn create(&self, context: &EditContext, path: &Path, root: &Path) -> Result<String> {
+    /// A new entry for the edits under way, at least one; it carries the first one's context.
+    fn create(&self, editing: Vec<EditContext>, path: &Path, root: &Path) -> Result<String> {
         let disk = read(path)?;
         let now = self.stamp();
         let mut entry = EditEntry {
             id: random_id()?,
             path: path.to_path_buf(),
             root: root.to_path_buf(),
-            context: context.clone(),
+            context: editing[0].clone(),
             created_ms: now,
             updated_ms: now,
             state: EditState::Pending,
@@ -335,7 +369,8 @@ impl Session {
             latest: None,
             saved: Vec::new(),
             rejected_ms: None,
-            editing: true,
+            editing,
+            outside: false,
             mode: disk.mode,
         };
         let dir = self.dir.join(&entry.id);
@@ -418,6 +453,15 @@ impl Session {
         Ok(())
     }
 
+    /// Deletes a former latest content, unless the entry still names it.
+    fn drop_content(&self, entry: &EditEntry, previous: Option<Stored>) {
+        if let Some(Stored::File(name)) = previous.filter(|p| Some(p) != entry.latest.as_ref()) {
+            if !entry.saved.contains(&name) {
+                let _ = fs::remove_file(self.dir.join(&entry.id).join(name));
+            }
+        }
+    }
+
     /// Whether there is anything to review. A file that cannot be read counts, so it is seen.
     fn changed(&self, entry: &EditEntry) -> bool {
         let differs = || -> Result<bool> {
@@ -446,7 +490,7 @@ impl Session {
             return Ok(None);
         }
         let expected = recorded.as_ref() == Some(&disk.content);
-        if !force && !expected {
+        if !force && (!expected || rejecting && entry.outside) {
             return Err(EditError::Conflict);
         }
         if matches!(disk.content, Content::TooLarge { .. }) {
@@ -504,16 +548,16 @@ impl Session {
         }
     }
 
-    /// Saves the review decision. If an edit is under way, its baseline is taken now, because
-    /// its begin_edit came before the decision.
+    /// Saves the review decision. For edits under way the baseline is taken now, because their
+    /// begin_edit came before the decision.
     fn close(&self, mut entry: EditEntry, state: EditState) -> Result<()> {
         let editing = std::mem::take(&mut entry.editing);
         entry.state = state;
         entry.updated_ms = self.stamp();
         self.save(&entry)?;
-        if editing {
+        if !editing.is_empty() {
             // The decision is saved; failing here must not report it as failed.
-            let _ = self.create(&entry.context, &entry.path, &entry.root);
+            let _ = self.create(editing, &entry.path, &entry.root);
         }
         Ok(())
     }
@@ -522,17 +566,20 @@ impl Session {
     fn reopen(&self, mut entry: EditEntry, idle: Option<EditEntry>) -> Result<()> {
         entry.state = EditState::Pending;
         entry.updated_ms = self.stamp();
-        entry.editing = idle.as_ref().is_some_and(|i| i.editing);
+        entry.editing = idle.as_ref().map_or(Vec::new(), |i| i.editing.clone());
         self.save(&entry)?;
-        match idle {
-            // It keeps content the user may want back.
-            Some(mut idle) if !idle.saved.is_empty() => {
-                idle.state = EditState::Accepted;
-                self.save(&idle)
-            }
-            Some(idle) => delete_dir(&self.dir.join(idle.id)),
-            None => Ok(()),
+        idle.map_or(Ok(()), |idle| self.retire(idle))
+    }
+
+    /// Takes a pending entry without a change off the list.
+    fn retire(&self, mut idle: EditEntry) -> Result<()> {
+        if idle.saved.is_empty() {
+            return delete_dir(&self.dir.join(idle.id));
         }
+        // It keeps content the user may want back.
+        idle.state = EditState::Accepted;
+        idle.editing.clear();
+        self.save(&idle)
     }
 }
 

@@ -51,12 +51,7 @@ impl Fixture {
     }
 
     fn begin(&self, name: &str) {
-        let context = EditContext {
-            agent: "agent".into(),
-            workspace: 1,
-            pane: 2,
-        };
-        self.store.begin_edit(&context, &self.path(name)).unwrap();
+        self.store.begin_edit(&context(), &self.path(name)).unwrap();
     }
 
     fn edit(&self, name: &str, old: Option<&str>, new: Option<&str>) {
@@ -67,7 +62,9 @@ impl Fixture {
     fn edit_again(&self, name: &str, new: Option<&str>) {
         self.begin(name);
         self.put(name, new);
-        self.store.finish_edit(&self.path(name)).unwrap();
+        self.store
+            .finish_edit(&context(), &self.path(name))
+            .unwrap();
     }
 
     fn drive(&mut self, jobs: Vec<Job>) {
@@ -134,6 +131,14 @@ impl Fixture {
     /// Text of the changed new lines in the shown diff of a file.
     fn new_lines(&self, name: &str) -> Vec<String> {
         changed(self.review.diff(&self.id(name)).expect("diff loaded"))
+    }
+}
+
+fn context() -> EditContext {
+    EditContext {
+        agent: "agent".into(),
+        workspace: 1,
+        pane: 2,
     }
 }
 

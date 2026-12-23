@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use arvine_mux::edits::{Content, EditContext, EditStore};
+use arvine_mux::edits::{Content, EditContents, EditContext, EditError, EditStore};
 use tempfile::TempDir;
 
 const OLD: &[u8] = b"old\n";
@@ -34,18 +34,13 @@ impl Fixture {
     }
 
     fn begin(&self, path: &Path, pane: u64) {
-        let context = EditContext {
-            agent: "agent".into(),
-            workspace: 1,
-            pane,
-        };
-        self.store.begin_edit(&context, path).unwrap();
+        self.store.begin_edit(&context(pane), path).unwrap();
     }
 
     fn edit(&self, path: &Path, content: &[u8]) {
         self.begin(path, 1);
         fs::write(path, content).unwrap();
-        self.store.finish_edit(path).unwrap();
+        self.store.finish_edit(&context(1), path).unwrap();
     }
 
     fn pending(&self, path: &Path) -> Option<String> {
@@ -71,11 +66,19 @@ impl Fixture {
     /// Writes the content of an edit that began earlier, which must then wait for review.
     fn lands(&self, path: &Path, case: &str) {
         fs::write(path, AGENT).unwrap();
-        self.store.finish_edit(path).unwrap();
+        self.store.finish_edit(&context(2), path).unwrap();
         let id = self.pending(path);
         let id = id.unwrap_or_else(|| panic!("{case}: the edit is not listed"));
         let proposed = self.store.contents(&id).unwrap().proposed;
         assert_eq!(proposed, Some(Content::Bytes(AGENT.to_vec())), "{case}");
+    }
+}
+
+fn context(pane: u64) -> EditContext {
+    EditContext {
+        agent: "agent".into(),
+        workspace: 1,
+        pane,
     }
 }
 
@@ -210,4 +213,221 @@ fn no_decision_after_one_agent_finished_loses_an_edit_still_under_way() {
         }
     }
     assert!(lost.is_empty(), "the edit was lost: {lost:?}");
+}
+
+#[test]
+fn a_reject_never_silently_drops_a_change_made_between_two_agent_edits() {
+    type Between = fn(&Fixture, &Path);
+    let cases: [(&str, Between); 3] = [
+        ("user or formatter after the finish", |_, path| {
+            fs::write(path, USER).unwrap();
+        }),
+        ("then a denied edit", |f, path| {
+            fs::write(path, USER).unwrap();
+            f.begin(path, 1);
+        }),
+        ("during a denied edit", |f, path| {
+            f.begin(path, 1);
+            fs::write(path, USER).unwrap();
+        }),
+    ];
+    for (case, between) in cases {
+        let f = Fixture::new();
+        let path = f.file("a.txt", Some(OLD));
+        f.edit(&path, NEW);
+        between(&f, &path);
+        f.edit(&path, AGENT);
+        let id = f.pending(&path).unwrap();
+        // The mark stays through a rejection and a re-apply.
+        for _ in 0..2 {
+            let refused = f.store.reject(&id, false);
+            assert_eq!(refused, Err(EditError::Conflict), "{case}");
+            assert_eq!(fs::read(&path).unwrap(), AGENT, "{case}");
+            let kept = f.store.reject(&id, true).unwrap().unwrap();
+            assert_eq!(fs::read(kept).unwrap(), AGENT, "{case}");
+            assert_eq!(fs::read(&path).unwrap(), OLD, "{case}");
+            f.store.reapply(&id, false).unwrap();
+        }
+        // Accept and revert are not affected, and the next entry starts without the mark.
+        f.store.accept(&id, None).unwrap();
+        f.store.revert(&id, false).unwrap();
+        f.store.accept(&id, None).unwrap();
+        f.edit(&path, NEW);
+        f.store.reject(&f.pending(&path).unwrap(), false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), AGENT, "{case}");
+    }
+}
+
+#[test]
+fn edits_without_a_change_between_them_can_be_rejected_unforced() {
+    let f = Fixture::new();
+    let path = f.file("a.txt", Some(OLD));
+    f.edit(&path, NEW);
+    f.begin(&path, 2); // denied
+    f.edit(&path, AGENT);
+    f.store.reject(&f.pending(&path).unwrap(), false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), OLD);
+}
+
+#[test]
+fn a_marked_entry_back_at_its_baseline_needs_no_force() {
+    let f = Fixture::new();
+    let path = f.file("a.txt", Some(OLD));
+    f.edit(&path, NEW);
+    fs::write(&path, USER).unwrap();
+    f.edit(&path, AGENT);
+    let id = f.pending(&path).unwrap();
+    fs::write(&path, OLD).unwrap();
+    assert_eq!(f.store.reject(&id, false), Ok(None));
+}
+
+#[test]
+fn an_idle_entry_that_still_fits_the_disk_starts_afresh_in_place() {
+    let f = Fixture::new();
+    let path = f.file("a.txt", Some(OLD));
+    let id = f.store.begin_edit(&context(2), &path).unwrap();
+    fs::write(&path, USER).unwrap();
+    f.begin(&path, 3); // marks it
+    fs::write(&path, OLD).unwrap();
+    for pane in [2, 3] {
+        f.store.finish_edit(&context(pane), &path).unwrap();
+    }
+    f.edit(&path, NEW);
+    let entry = f.store.list().unwrap().pending.remove(0);
+    assert_eq!((&entry.id, entry.context), (&id, context(1)));
+    // The baseline, the latest version and the metadata.
+    let folder = f.dir.path().join("home/review").join(&id);
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 3);
+    f.store.reject(&id, false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), OLD);
+}
+
+#[test]
+fn replacing_an_idle_entry_keeps_its_saved_content() {
+    let f = Fixture::new();
+    let path = f.file("a.txt", Some(OLD));
+    f.edit(&path, NEW);
+    let id = f.pending(&path).unwrap();
+    fs::write(&path, USER).unwrap();
+    let kept = f.store.reject(&id, true).unwrap().unwrap();
+    f.store.reapply(&id, false).unwrap();
+    f.edit(&path, OLD);
+    fs::write(&path, AGENT).unwrap();
+    f.edit(&path, NEW);
+    let next = f.pending(&path).unwrap();
+    assert_ne!(next, id);
+    assert_eq!(fs::read(kept).unwrap(), USER);
+    assert_eq!(f.store.list().unwrap().accepted[0].id, id);
+    f.store.reject(&next, false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), AGENT);
+}
+
+#[test]
+fn a_forced_revert_during_an_edit_does_not_hide_the_users_change() {
+    let f = Fixture::new();
+    let path = f.file("a.txt", Some(OLD));
+    f.edit(&path, NEW);
+    let id = f.pending(&path).unwrap();
+    f.store.accept(&id, None).unwrap();
+    fs::write(&path, USER).unwrap();
+    f.begin(&path, 2);
+    f.store.revert(&id, true).unwrap();
+    f.lands(&path, "revert");
+    assert_eq!(f.store.reject(&id, false), Err(EditError::Conflict));
+    assert_eq!(fs::read(&path).unwrap(), AGENT);
+}
+
+#[test]
+fn a_finish_by_a_pane_that_never_began_leaves_the_others_under_way() {
+    let f = Fixture::new();
+    let path = f.file("a.txt", Some(OLD));
+    f.begin(&path, 2);
+    fs::write(&path, NEW).unwrap();
+    // The same pane number in another workspace is another pane.
+    let stranger = EditContext {
+        workspace: 9,
+        ..context(2)
+    };
+    let id = f.store.finish_edit(&stranger, &path).unwrap().unwrap();
+    let proposed = f.store.contents(&id).unwrap().proposed;
+    assert_eq!(proposed, Some(Content::Bytes(NEW.to_vec())));
+    f.store.accept(&id, None).unwrap();
+    f.lands(&path, "never began");
+}
+
+#[test]
+fn clear_counts_only_the_entries_it_leaves_in_place() {
+    let f = Fixture::new();
+    let changed = f.file("changed.txt", Some(OLD));
+    f.edit(&changed, NEW);
+    f.begin(&changed, 2);
+    f.begin(&f.file("untouched.txt", Some(OLD)), 2);
+    // No new entry can be made for a folder, so the old one must stay.
+    let folder = f.file("folder", Some(OLD));
+    f.edit(&folder, NEW);
+    f.begin(&folder, 2);
+    fs::remove_file(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let id = f.pending(&folder).unwrap();
+
+    let cleared = f.store.clear(true, true).unwrap();
+    assert_eq!(cleared.in_flight, 2);
+    let archived = f.store.history_open(&cleared.archive.unwrap()).unwrap();
+    assert_eq!(archived.pending.len(), 1);
+    assert_eq!(f.pending(&folder), Some(id));
+    f.lands(&changed, "clear");
+}
+
+/// Every order of two edits, pane 1 first: its begin, write and finish are the 1s, in turn.
+#[test]
+fn two_panes_in_any_order_with_a_decision_between_lose_nothing() {
+    type Decide = fn(&Fixture, &Path) -> bool;
+    let decisions: [(&str, Decide); 4] = [
+        ("accept", |f, path| {
+            let id = f.pending(path);
+            id.is_some_and(|id| f.store.accept(&id, None).is_ok())
+        }),
+        ("reject", |f, path| {
+            let id = f.pending(path);
+            id.is_some_and(|id| f.store.reject(&id, false).is_ok())
+        }),
+        ("clear", |f, _| f.store.clear(true, false).is_ok()),
+        ("clear all", |f, _| f.store.clear(false, true).is_ok()),
+    ];
+    let orders = (0..64u32).filter(|o| o.count_ones() == 3 && o & 1 == 1);
+    for order in orders {
+        for at in 1..6 {
+            for (name, decide) in decisions {
+                let case = format!("{order:06b}, {name} before step {at}");
+                let f = Fixture::new();
+                let path = f.file("a.txt", Some(OLD));
+                let mut baseline = OLD.to_vec();
+                let mut done = [0; 2];
+                for step in 0..6 {
+                    if step == at && decide(&f, &path) {
+                        baseline = fs::read(&path).unwrap();
+                    }
+                    let pane = if order >> step & 1 == 1 { 1 } else { 2 };
+                    let turn = &mut done[pane as usize - 1];
+                    match *turn {
+                        0 => f.begin(&path, pane),
+                        1 => {
+                            let mut text = fs::read(&path).unwrap();
+                            text.extend(format!("pane {pane}\n").bytes());
+                            fs::write(&path, text).unwrap();
+                        }
+                        _ => drop(f.store.finish_edit(&context(pane), &path).unwrap()),
+                    }
+                    *turn += 1;
+                }
+                let disk = fs::read(&path).unwrap();
+                let shown = f.pending(&path).map(|id| f.store.contents(&id).unwrap());
+                let expected = (disk != baseline).then(|| EditContents {
+                    baseline: Content::Bytes(baseline),
+                    proposed: Some(Content::Bytes(disk)),
+                });
+                assert_eq!(shown, expected, "{case}");
+            }
+        }
+    }
 }

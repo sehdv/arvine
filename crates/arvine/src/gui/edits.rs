@@ -413,7 +413,7 @@ mod tests {
             let path = dir.path().join("repo").join(name);
             edits.store.begin_edit(&context, &path).unwrap();
             fs::write(&path, "new\n").unwrap();
-            edits.store.finish_edit(&path).unwrap();
+            edits.store.finish_edit(&context, &path).unwrap();
         }
         drive(&mut edits, Action::Reload);
         drive(&mut edits, Action::Tab(Tab::Pending));
@@ -527,7 +527,7 @@ mod tests {
         };
         edits.store.begin_edit(&context, &path).unwrap();
         fs::write(&path, lines([20, 40])).unwrap();
-        edits.store.finish_edit(&path).unwrap();
+        edits.store.finish_edit(&context, &path).unwrap();
         drive(&mut edits, Action::Reload);
         let file = edits.review.pending.iter().find(|f| f.path == "a");
         let id = file.unwrap().item.id.clone();

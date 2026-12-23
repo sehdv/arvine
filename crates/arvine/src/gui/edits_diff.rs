@@ -1213,7 +1213,7 @@ mod tests {
                 let path = dir.path().join("repo").join(i.to_string());
                 store.begin_edit(&context, &path).unwrap();
                 fs::write(&path, numbered(count, 0)).unwrap();
-                store.finish_edit(&path).unwrap();
+                store.finish_edit(&context, &path).unwrap();
             }
             let mut all = Self {
                 dir,

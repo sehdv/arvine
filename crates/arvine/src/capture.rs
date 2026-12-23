@@ -43,7 +43,7 @@ pub fn run(home: &Path, workspace: u64, pane: u64, raw: &str) -> Option<String> 
         let result = if before {
             store.begin_edit(&context, &path).map(drop)
         } else {
-            store.finish_edit(&path).map(drop)
+            store.finish_edit(&context, &path).map(drop)
         };
         let _ = tx.send(result);
     });
