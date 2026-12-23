@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use arvine_mux::approval::{ApprovalRequest, Decision};
 use gpui::{div, prelude::*, px, Context, KeyDownEvent, Window};
 
+use super::sheen::sheen;
 use super::ArvineView;
 use crate::theme::{Radius, Space};
 
@@ -118,6 +119,7 @@ impl ArvineView {
                         .flex()
                         .flex_col()
                         .gap(Space::sm())
+                        .child(sheen(Radius::lg() - px(1.), t.light))
                         .child(
                             div()
                                 .text_color(t.text_primary())

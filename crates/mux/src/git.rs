@@ -641,20 +641,44 @@ pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
         .ok()
         .filter(|b| !b.is_empty());
     let has_head = run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    let diff = |format: &[&str]| run_diff(cwd, has_head, format).unwrap_or_default();
+    let files = parse_numstat(&diff(&["--numstat", "-z"]));
+    let insertions = files.iter().map(|f| f.insertions).sum();
+    let deletions = files.iter().map(|f| f.deletions).sum();
+    let unified_diff = diff(&["--src-prefix=a/", "--dst-prefix=b/"]);
+    Ok(GitSummary {
+        branch,
+        insertions,
+        deletions,
+        files,
+        unified_diff,
+    })
+}
+
+/// The line totals of [`inspect_git`] without building the unified diff.
+/// `None` outside a repository, on a git error, or when both are zero.
+pub fn diff_counts(cwd: &Path) -> Option<(usize, usize)> {
+    let has_head = run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    let files = parse_numstat(&run_diff(cwd, has_head, &["--numstat", "-z"]).ok()?);
+    let counts = files.iter().fold((0, 0), |(ins, del), f| {
+        (ins + f.insertions, del + f.deletions)
+    });
+    (counts != (0, 0)).then_some(counts)
+}
+
+fn run_diff(cwd: &Path, has_head: bool, format: &[&str]) -> Result<String, String> {
     // Pin every option the parsers depend on, so user config cannot change the output shape.
-    let diff = |format: &[&str]| {
-        let mut args = vec!["-c", "core.quotepath=false", "-c", "diff.renames=true"];
-        args.extend(["-c", "diff.suppressBlankEmpty=false", "diff"]);
-        args.push(if has_head { "HEAD" } else { "--cached" });
-        args.extend(["--no-color", "--no-ext-diff", "--no-relative"]);
-        args.extend(["--no-textconv", "--submodule=short"]);
-        args.extend(format);
-        run_git(cwd, &args).unwrap_or_default()
-    };
-    let numstat = diff(&["--numstat", "-z"]);
+    let mut args = vec!["-c", "core.quotepath=false", "-c", "diff.renames=true"];
+    args.extend(["-c", "diff.suppressBlankEmpty=false", "diff"]);
+    args.push(if has_head { "HEAD" } else { "--cached" });
+    args.extend(["--no-color", "--no-ext-diff", "--no-relative"]);
+    args.extend(["--no-textconv", "--submodule=short"]);
+    args.extend(format);
+    run_git(cwd, &args)
+}
+
+fn parse_numstat(numstat: &str) -> Vec<FileDiffStat> {
     let mut files = Vec::new();
-    let mut insertions = 0usize;
-    let mut deletions = 0usize;
     let mut records = numstat.split('\0');
     while let Some(record) = records.next() {
         let mut parts = record.splitn(3, '\t');
@@ -671,27 +695,50 @@ pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
             };
             path = new;
         }
-        insertions += ins;
-        deletions += del;
         files.push(FileDiffStat {
             path: path.to_string(),
             insertions: ins,
             deletions: del,
         });
     }
-    let unified_diff = diff(&["--src-prefix=a/", "--dst-prefix=b/"]);
-    Ok(GitSummary {
-        branch,
-        insertions,
-        deletions,
-        files,
-        unified_diff,
-    })
+    files
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_counts_equal_inspect_git_from_a_subfolder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let git = |args: &[&str]| run_git(root, args).expect("git");
+        let put = |name: &str, text: &str| std::fs::write(root.join(name), text).expect("write");
+        assert_eq!(diff_counts(root), None, "not a repository");
+
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        put("staged", "a\n");
+        git(&["add", "."]);
+        assert_eq!(diff_counts(root), Some((1, 0)), "no commit yet");
+        put("unstaged", "b\n");
+        put("deleted", "c\nd\n");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        assert_eq!(diff_counts(root), None, "clean tree");
+
+        put("staged", "a\nmore\n");
+        git(&["add", "staged"]);
+        put("unstaged", "changed\nagain\n");
+        std::fs::remove_file(root.join("deleted")).expect("remove");
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).expect("mkdir");
+
+        let full = inspect_git(&sub).expect("inspect");
+        assert_eq!((full.insertions, full.deletions), (3, 3));
+        assert_eq!(diff_counts(&sub), Some((3, 3)));
+    }
 
     fn shell(script: &str) -> Command {
         let (sh, flag) = if cfg!(windows) {
