@@ -550,6 +550,8 @@ impl ArvineView {
                             Some(state) => format!("{} · {state}", ws.name),
                             None => ws.name.clone(),
                         };
+                        let editing = matches!(&self.rename_edit, Some(e) if e.ws == ws_id);
+                        let label = self.sidebar_label(ws_id, &ws.name);
                         sidebar_card(t, is_active)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -587,7 +589,18 @@ impl ArvineView {
                                         .id(("ws-logo", ws_id))
                                         .tooltip(tip(t, logo_tip)),
                                     )
-                                    .child(self.sidebar_label(ws_id, &ws.name)),
+                                    .child(div().flex_1().min_w(px(0.)).map(|el| {
+                                        if editing {
+                                            // Right-aligned overflow keeps the caret in view.
+                                            el.flex()
+                                                .justify_end()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(div().flex_shrink_0().mr_auto().child(label))
+                                        } else {
+                                            el.truncate().child(label)
+                                        }
+                                    })),
                             )
                             .child(
                                 div()

@@ -222,12 +222,36 @@ pub(super) fn hover_after_move(
     inside || *pinned
 }
 
+/// A click closes the panel only when what it asks for is already on screen;
+/// `same_subject` is false for another pane or a collapsed section.
+fn closes_panel(
+    mode: OverviewMode,
+    hovered: bool,
+    page: OverviewPage,
+    target: OverviewPage,
+    same_subject: bool,
+) -> bool {
+    overview_visible(mode, hovered) && page == target && same_subject
+}
+
 impl ArvineView {
     pub(super) fn open_overview_page(&mut self, target: OverviewPage, cx: &mut Context<Self>) {
-        if self.overview_mode == OverviewMode::Hidden
-            && self.overview_hover
-            && self.overview_page == target
-        {
+        self.show_overview_page(target, true, cx);
+    }
+
+    pub(super) fn show_overview_page(
+        &mut self,
+        target: OverviewPage,
+        same_subject: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if closes_panel(
+            self.overview_mode,
+            self.overview_hover,
+            self.overview_page,
+            target,
+            same_subject,
+        ) {
             self.overview_hover = false;
             self.overview_page = OverviewPage::Home;
         } else {
@@ -241,15 +265,18 @@ impl ArvineView {
 
     /// Opens the panel with `section` expanded, or closes it when that is already on screen.
     pub(super) fn open_overview_section(&mut self, section: Section, cx: &mut Context<Self>) {
-        if overview_visible(self.overview_mode, self.overview_hover)
-            && self.overview_page == OverviewPage::Home
-            && self.overview_expanded.remove(&section)
-        {
+        if closes_panel(
+            self.overview_mode,
+            self.overview_hover,
+            self.overview_page,
+            OverviewPage::Home,
+            self.overview_expanded.contains(&section),
+        ) {
+            self.overview_expanded.remove(&section);
             self.overview_hover = false;
         } else {
             self.overview_expanded.insert(section);
-            self.overview_hover = false; // open, never toggle shut
-            self.open_overview_page(OverviewPage::Home, cx);
+            self.show_overview_page(OverviewPage::Home, false, cx);
             self.overview_scroll
                 .scroll_to_top_of_item(section.home_child());
         }
@@ -797,6 +824,19 @@ mod tests {
             OverviewMode::Off
         );
         assert_eq!(mode_on_zen_change(false), OverviewMode::Hidden);
+    }
+
+    #[test]
+    fn a_click_closes_only_what_is_already_on_screen() {
+        use OverviewMode::{Hidden, Off};
+        use OverviewPage::{Diff, Home};
+        // Pinned and hover-opened panels share these inputs, so both behave alike.
+        assert!(closes_panel(Hidden, true, Diff, Diff, true));
+        // Another pane, Home showing, panel shut, panel off.
+        assert!(!closes_panel(Hidden, true, Diff, Diff, false));
+        assert!(!closes_panel(Hidden, true, Home, Diff, true));
+        assert!(!closes_panel(Hidden, false, Diff, Diff, true));
+        assert!(!closes_panel(Off, true, Diff, Diff, true));
     }
 
     #[test]
