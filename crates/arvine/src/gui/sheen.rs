@@ -102,6 +102,8 @@ fn layer(scrolls: bool, radius: Pixels, light: bool) -> Canvas<Hitbox> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
+    use gpui::Rgba;
 
     #[test]
     fn sprite_is_centred_on_the_pointer_at_physical_size() {
@@ -142,8 +144,45 @@ mod tests {
 
     #[test]
     fn light_sprite_is_orange_in_every_pixel() {
-        for pixel in pixels(SHEEN_LIGHT_PNG_BYTES).chunks_exact(4) {
+        for pixel in pixels(SHEEN_LIGHT_PNG_BYTES).as_chunks::<4>().0 {
             assert_eq!(pixel[..3], [0xf7, 0x63, 0x0c]);
+        }
+    }
+
+    /// WCAG contrast ratio; theme.rs keeps its own copy private.
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let luminance = |c: Rgba| {
+            let lin = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn muted_text_stays_readable_under_the_light_highlight() {
+        let mut theme = Theme::from_frosted(false);
+        theme.light = true;
+        let side = SPRITE_PX as usize;
+        let data = pixels(SHEEN_LIGHT_PNG_BYTES);
+        let at = (side / 2 * side + side / 2) * 4;
+        let [r, g, b, a] = [0, 1, 2, 3].map(|i| f32::from(data[at + i]) / 255.0);
+        for under in [theme.bg_dropdown(), theme.bg_header()] {
+            let mix = |top: f32, bottom: f32| top * a + bottom * (1.0 - a);
+            let lit = Rgba {
+                r: mix(r, under.r),
+                g: mix(g, under.g),
+                b: mix(b, under.b),
+                a: 1.0,
+            };
+            let ratio = contrast(theme.text_muted(), lit);
+            assert!(ratio >= 4.5, "{ratio} on {under:?}");
         }
     }
 
