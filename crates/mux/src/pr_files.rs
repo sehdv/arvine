@@ -499,6 +499,50 @@ mod tests {
         assert_eq!(files(), before, "user attributes");
     }
 
+    /// Lists files that are renamed and edited, so git compares contents to pair them.
+    fn assert_renames_are_paired(count: usize, settings: &[(&str, &str)]) {
+        let side = |folder: &str, last: &str| -> Vec<(String, String)> {
+            let body = |i: usize| -> String {
+                let lines = (0..20).map(|n| format!("file {i} line {n}\n"));
+                lines.chain([last.to_string()]).collect()
+            };
+            let file = |i| (format!("{folder}{i}.txt"), body(i));
+            (0..count).map(file).collect()
+        };
+        let (old, new) = (side("old", "x\n"), side("new", "y\n"));
+        let [old, new] = [&old, &new].map(|side| -> Vec<Entry> {
+            side.iter()
+                .map(|(path, data)| (FILE, path.as_bytes(), data.as_bytes()))
+                .collect()
+        });
+        let dir = repo();
+        let base = commit(dir.path(), "main", None, &old);
+        let head = commit(dir.path(), "topic", Some(&base), &new);
+        for (key, value) in settings {
+            say(dir.path(), &["config", key, value]);
+        }
+        let files = files_since(dir.path(), &pr(&head), &base).unwrap();
+        let renamed = |f: &&PrFile| matches!(f.status, FileStatus::Renamed { .. });
+        let found = files.iter().filter(renamed).count();
+        assert_eq!((found, files.len()), (count, count), "{settings:?}");
+    }
+
+    #[test]
+    fn a_users_rename_limit_does_not_split_a_rename() {
+        assert_renames_are_paired(2, &[]);
+        assert_renames_are_paired(2, &[("diff.renameLimit", "1")]);
+    }
+
+    #[test]
+    fn no_rename_setting_changes_the_listed_files() {
+        for (count, limit) in [(2, "1"), (5, "1"), (5, "2"), (5, "4")] {
+            for renames in ["true", "false", "copies"] {
+                let settings = [("diff.renameLimit", limit), ("diff.renames", renames)];
+                assert_renames_are_paired(count, &settings);
+            }
+        }
+    }
+
     /// Every file outside the object store.
     fn state(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
