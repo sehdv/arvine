@@ -2,7 +2,9 @@
 //!
 //! Layout: `<home>/review/<entry id>/` holds `entry.json` and raw content files. Content files
 //! are never rewritten, so whatever `entry.json` names is complete. Clearing moves whole entry
-//! folders to `<home>/history/<timestamp-id>/`.
+//! folders to `<home>/history/<timestamp-id>/`. An entry id starts with a hash of its file's path,
+//! and `<home>/review/stamp` holds the last time given out, so a hook reads only its own file's
+//! entries.
 
 mod disk;
 mod model;
@@ -21,6 +23,8 @@ use model::Stored;
 pub use model::*;
 
 const META: &str = "entry.json";
+/// The file holding the last time given out.
+const STAMP: &str = "stamp";
 /// Prefix of a folder whose deletion has begun; the next call finishes it.
 const DELETED: &str = "deleted-";
 
@@ -43,7 +47,7 @@ impl EditStore {
     /// Call before an edit. Returns the id of the file's pending entry.
     pub fn begin_edit(&self, context: &EditContext, path: &Path) -> Result<String> {
         let (path, root) = resolve(path)?;
-        let store = self.open()?;
+        let store = self.open_only(&path_hash(&path))?;
         let editing = vec![context.clone()];
         let Some(mut entry) = store.pending(&path) else {
             return store.create(editing, &path, &root);
@@ -83,7 +87,7 @@ impl EditStore {
     /// pending entry.
     pub fn finish_edit(&self, context: &EditContext, path: &Path) -> Result<Option<String>> {
         let (path, _) = resolve(path)?;
-        let store = self.open()?;
+        let store = self.open_only(&path_hash(&path))?;
         let Some(mut entry) = store.pending(&path) else {
             return Ok(None);
         };
@@ -232,7 +236,7 @@ impl EditStore {
     /// Every entry of one archive, as it was when cleared.
     pub fn history_open(&self, archive: &str) -> Result<EditList> {
         let _store = self.open()?;
-        let (entries, skipped) = load(&self.archive_dir(archive)?)?;
+        let (entries, skipped) = load(&self.archive_dir(archive)?, "")?;
         Ok(group(entries, skipped))
     }
 
@@ -284,8 +288,13 @@ impl EditStore {
     }
 
     fn open(&self) -> Result<Session> {
+        self.open_only("")
+    }
+
+    /// Reads only the entries whose ids start with `prefix`.
+    fn open_only(&self, prefix: &str) -> Result<Session> {
         let lock = self.lock()?;
-        let (entries, skipped) = load(&self.review)?;
+        let (entries, skipped) = load(&self.review, prefix)?;
         Ok(Session {
             _lock: lock,
             dir: self.review.clone(),
@@ -353,12 +362,18 @@ impl Session {
         }
     }
 
-    /// A time later than any in the store, so ordering survives clock changes.
+    /// A time later than any given out before, so ordering survives clock changes.
     fn stamp(&self) -> u64 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.map_or(0, |d| d.as_millis() as u64);
-        let newest = self.entries.iter().map(|e| e.updated_ms).max();
-        now.max(newest.map_or(0, |ms| ms + 1))
+        let file = self.dir.join(STAMP);
+        let last = fs::read_to_string(&file).ok().and_then(|t| t.parse().ok());
+        // The loaded entries stand in should the file be missing or unreadable.
+        let newest = last.max(self.entries.iter().map(|e| e.updated_ms).max());
+        let stamp = now.max(newest.map_or(0, |ms: u64| ms.saturating_add(1)));
+        // Not worth failing a call over: the entries read still keep their order.
+        let _ = fs::write(&file, stamp.to_string());
+        stamp
     }
 
     /// A new entry for the edits under way, at least one; it carries the first one's context.
@@ -366,7 +381,7 @@ impl Session {
         let disk = read(path)?;
         let now = self.stamp();
         let mut entry = EditEntry {
-            id: random_id()?,
+            id: format!("{}{}", path_hash(path), random_id()?),
             path: path.to_path_buf(),
             root: root.to_path_buf(),
             context: editing[0].clone(),
@@ -638,10 +653,12 @@ fn group(mut entries: Vec<EditEntry>, skipped: Vec<Skipped>) -> EditList {
     list
 }
 
-/// Reads every entry folder in `dir`; the ones that cannot be trusted are reported, not touched.
-fn load(dir: &Path) -> Result<(Vec<EditEntry>, Vec<Skipped>)> {
+/// Reads the entry folders in `dir` whose names start with `prefix`; the ones that cannot be
+/// trusted are reported, not touched.
+fn load(dir: &Path, prefix: &str) -> Result<(Vec<EditEntry>, Vec<Skipped>)> {
     let (mut entries, mut skipped) = (Vec::new(), Vec::new());
-    for name in folders(dir)? {
+    let wanted = |name: &String| name.starts_with(prefix) || name.starts_with(DELETED);
+    for name in folders(dir)?.into_iter().filter(wanted) {
         let path = dir.join(&name);
         if name.starts_with(DELETED) {
             let _ = fs::remove_dir_all(&path);
@@ -695,6 +712,22 @@ fn delete_dir(dir: &Path) -> Result<()> {
     let doomed = dir.with_file_name(format!("{DELETED}{name}"));
     fs::rename(dir, &doomed)?;
     Ok(fs::remove_dir_all(&doomed)?)
+}
+
+/// Starts the ids of a file's entries, so they can be told by folder name alone. Equal for the
+/// canonical paths `same_path` calls equal. Ids are stored, so this is FNV-1a: the standard
+/// library's hasher may differ between toolchains.
+fn path_hash(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
+    };
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    format!("{hash:016x}")
 }
 
 fn random_id() -> Result<String> {
