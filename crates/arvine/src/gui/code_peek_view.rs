@@ -239,7 +239,7 @@ fn held_look(file: &TreeFile<Known>, t: Theme) -> (gpui::Rgba, bool) {
     if file.item.status {
         edits_rail::name_look(&file.status, t)
     } else {
-        (t.text_primary(), false)
+        (t.list_text(), false)
     }
 }
 
@@ -348,10 +348,10 @@ fn held_row(
     cx: &mut Context<ArvineView>,
 ) -> Stateful<Div> {
     let mark = verdict.map(|verdict| match verdict {
-        FileVerdict::Approved => icons::icon(icons::CHECK, 12., t.diff_add()),
-        FileVerdict::Denied { .. } => icons::icon(icons::CLOSE, 12., t.diff_del()),
+        FileVerdict::Approved => icons::icon(icons::LIST_CHECK, 12., t.file_added()),
+        FileVerdict::Denied { .. } => icons::icon(icons::LIST_CLOSE, 12., t.file_deleted()),
     });
-    let approve = icons::icon(icons::CHECK, 13., t.diff_add());
+    let approve = edits_rail::button_glyph(icons::LIST_CHECK, t);
     let approve = button(
         t,
         ("peek-ok", i),
@@ -359,7 +359,7 @@ fn held_row(
         act(Action::Approve(path.into())),
         cx,
     );
-    let deny = icons::icon(icons::CLOSE, 13., t.diff_del());
+    let deny = edits_rail::button_glyph(icons::LIST_CLOSE, t);
     let deny = button(t, ("peek-no", i), deny, act(Action::Deny(path.into())), cx);
     let select = act(Action::Select(path.into()));
     cells
@@ -894,7 +894,7 @@ mod tests {
         // Not loaded yet, failed, or missing from the diff.
         for (path, loaded) in [("del", None), ("gone", Some(&loaded))] {
             let file = held_file(path, loaded, &names());
-            assert_eq!(held_look(&file, t), (t.text_primary(), false), "{path}");
+            assert_eq!(held_look(&file, t), (t.list_text(), false), "{path}");
             assert!(held_letter(&file, t).is_none(), "{path}");
             assert_eq!(file.item.counts, None, "{path}");
         }

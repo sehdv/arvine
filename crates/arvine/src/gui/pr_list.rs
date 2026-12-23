@@ -14,8 +14,8 @@ use arvine_mux::git::PullRequestInfo;
 use arvine_mux::pr_files::{pr_files, read_pr_file, PrFile};
 use arvine_mux::text_diff::{diff, FileDiff, RowAt};
 use gpui::{
-    div, prelude::*, px, relative, turns, uniform_list, AnyElement, Context, Div, MouseButton,
-    Stateful, Transformation, UniformListScrollHandle,
+    div, prelude::*, px, relative, uniform_list, AnyElement, Context, Div, MouseButton, Stateful,
+    UniformListScrollHandle,
 };
 
 use super::code_peek_view::button;
@@ -23,7 +23,7 @@ use super::diff_view::{load_error, pr_color};
 use super::edits::PeekView;
 use super::edits_diff::{DiffView, Plain};
 use super::edits_rail::{
-    file_cells, folder_row, list_row, small, status_letter, ROW_H, TREE_GROUP,
+    arrow, file_cells, folder_row, list_row, small, status_letter, ROW_H, TREE_GROUP,
 };
 use super::tooltips::tip;
 use super::{icons, ArvineView};
@@ -368,13 +368,9 @@ fn pr_row(
     t: Theme,
     cx: &mut Context<ArvineView>,
 ) -> Stateful<Div> {
-    let mut chevron = icons::icon(icons::CHEVRON_RIGHT, 10., t.icon());
-    if list.open == Some(pr.number) {
-        chevron = chevron.with_transformation(Transformation::rotate(turns(0.25)));
-    }
     let title = format!("#{} {}", pr.number, pr.title);
     let el = list_row(t, format!("pr-{}", pr.number), Space::sm())
-        .child(chevron)
+        .child(arrow(list.open == Some(pr.number), t))
         .child(icons::icon(
             icons::PULL_REQUEST,
             12.,
