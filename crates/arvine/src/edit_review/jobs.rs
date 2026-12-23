@@ -16,7 +16,7 @@ use arvine_mux::text_diff::{diff, FileDiff};
 
 use super::{Act, Counts, Diff, File, Target};
 
-/// A result side as it was read: what an accept is for.
+/// A result side as it was read: what an accept, or an act after a comparison, is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
     pub(super) fingerprint: Fingerprint,
@@ -47,7 +47,7 @@ pub enum Job {
     },
     Act {
         target: Target,
-        /// Go ahead whatever is on disk.
+        /// Go ahead whatever is on disk; after a comparison, only if it is still what that showed.
         force: bool,
     },
     Compare {
@@ -145,7 +145,7 @@ pub fn run(job: Job, store: &EditStore) -> Done {
         }
         Job::Act { target, force } => {
             let id = &target.id;
-            let result = match target.act {
+            let result = still_as_shown(store, &target, force).and_then(|()| match target.act {
                 Act::Accept => {
                     let seen = target.seen.as_ref().filter(|_| !force);
                     store
@@ -155,7 +155,7 @@ pub fn run(job: Job, store: &EditStore) -> Done {
                 Act::Reject => store.reject(id, force),
                 Act::Reapply => store.reapply(id, force),
                 Act::Revert => store.revert(id, force).map(|()| None),
-            };
+            });
             Done::Acted { target, result }
         }
         Job::Compare { seq, target, path } => {
@@ -200,6 +200,28 @@ pub fn run(job: Job, store: &EditStore) -> Done {
             Done::ArchiveDeleted { id, result }
         }
     }
+}
+
+/// A forced reject, re-apply or revert after a comparison covers only what that showed: a
+/// conflict unless the file still holds it. An accept has the store check this itself.
+// shortcut: the path is found by listing every entry, so one the list dropped always asks again,
+// and the store reads the file once more after this; pass the fingerprint to the store, as
+// `accept` takes it, when the store is next changed.
+fn still_as_shown(store: &EditStore, target: &Target, force: bool) -> Result<(), EditError> {
+    let seen = target.seen.as_ref();
+    let Some(seen) = seen.filter(|_| force && target.act != Act::Accept) else {
+        return Ok(());
+    };
+    let list = store.list()?;
+    let mut entries = [list.pending, list.accepted, list.rejected]
+        .into_iter()
+        .flatten();
+    // A file that can no longer be read is not as shown either.
+    let disk = entries
+        .find(|e| e.id == target.id)
+        .and_then(|e| read_disk(&e.path).ok());
+    let same = disk.is_some_and(|disk| disk.fingerprint() == seen.fingerprint);
+    same.then_some(()).ok_or(EditError::Conflict)
 }
 
 fn load(store: &EditStore, mut counts: HashMap<String, Counts>) -> Result<Loaded, EditError> {
@@ -331,7 +353,7 @@ fn diff_contents(old: &Content, new: &Content) -> FileDiff {
     }
 }
 
-/// For display; the store does its own checked reads before it acts.
+/// For display and [`still_as_shown`]; the store does its own checked reads before it acts.
 fn read_disk(path: &Path) -> Result<Content, String> {
     let said = |e: std::io::Error| format!("the file could not be read: {e}");
     let meta = match fs::symlink_metadata(path) {
@@ -382,12 +404,14 @@ fn main_repo(root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
     use std::time::Duration;
 
-    use arvine_mux::edits::{EditContext, EditStore};
+    use arvine_mux::edits::{EditContext, EditError, EditStore};
     use arvine_mux::text_diff::FileDiff;
+    use tempfile::TempDir;
 
-    use super::{run, Act, Done, Job, Target};
+    use super::{run, Act, Done, Job, Seen, Target};
 
     #[test]
     fn a_later_change_is_compared_with_the_recorded_result() {
@@ -425,6 +449,164 @@ mod tests {
         };
         // From the original it would be two lines added and one removed.
         assert_eq!((text.added, text.removed), (1, 0));
+    }
+
+    /// "a", changed by an agent from "old" to "new" and put in the state that offers `act`.
+    struct Entry {
+        dir: TempDir,
+        store: EditStore,
+        id: String,
+    }
+
+    impl Entry {
+        fn new(act: Act) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = EditStore::new(&dir.path().join("home"), Duration::from_secs(20));
+            let id = String::new();
+            let mut new = Self { dir, store, id };
+            new.put(Some("old\n"));
+            new.id = new.agent_writes("new\n");
+            match act {
+                Act::Reapply => drop(new.store.reject(&new.id, false).unwrap()),
+                Act::Revert => new.store.accept(&new.id, None).unwrap(),
+                Act::Accept | Act::Reject => {}
+            }
+            new
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.path().join("a")
+        }
+
+        /// Writes "a", or removes it.
+        fn put(&self, text: Option<&str>) {
+            match text {
+                Some(text) => fs::write(self.path(), text).unwrap(),
+                None => drop(fs::remove_file(self.path())),
+            }
+        }
+
+        fn disk(&self) -> Option<String> {
+            fs::read_to_string(self.path()).ok()
+        }
+
+        /// Returns the entry of the change.
+        fn agent_writes(&self, text: &str) -> String {
+            let context = EditContext {
+                agent: "agent".into(),
+                workspace: 1,
+                pane: 2,
+            };
+            let id = self.store.begin_edit(&context, &self.path()).unwrap();
+            self.put(Some(text));
+            self.store.finish_edit(&context, &self.path()).unwrap();
+            id
+        }
+
+        fn target(&self, act: Act, seen: Option<Seen>) -> Target {
+            Target {
+                act,
+                id: self.id.clone(),
+                name: "a".into(),
+                seen,
+            }
+        }
+
+        /// What a comparison of the entry shows now.
+        fn compare(&self, act: Act) -> Option<Seen> {
+            let job = Job::Compare {
+                seq: 0,
+                target: self.target(act, None),
+                path: self.path(),
+            };
+            match run(job, &self.store) {
+                Done::Compared { seen, .. } => seen,
+                done => panic!("{done:?}"),
+            }
+        }
+
+        fn act(&self, act: Act, seen: Option<Seen>, force: bool) -> Result<(), EditError> {
+            let target = self.target(act, seen);
+            match run(Job::Act { target, force }, &self.store) {
+                Done::Acted { result, .. } => result.map(drop),
+                done => panic!("{done:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_forced_act_after_a_comparison_takes_only_what_it_showed() {
+        // On disk at the comparison and at the confirm; None is no file.
+        let cases = [
+            (Some("mine\n"), Some("mine\n")),
+            (Some("mine\n"), Some("mine\nlater\n")),
+            (Some("mine\n"), None),
+            (None, Some("mine\n")),
+            (None, None),
+        ];
+        for act in [Act::Reject, Act::Reapply, Act::Revert] {
+            for (shown, now) in cases {
+                let entry = Entry::new(act);
+                entry.put(shown);
+                let seen = entry.compare(act);
+                entry.put(now);
+
+                let result = entry.act(act, seen, true);
+                let case = format!("{act:?}: shown {shown:?}, then {now:?}: {result:?}");
+                let left = match (shown == now, act) {
+                    (true, Act::Reject) => Some("old\n"),
+                    (true, Act::Reapply) => Some("new\n"),
+                    // A conflict writes nothing, and a revert never does.
+                    _ => now,
+                };
+                assert_eq!(entry.disk().as_deref(), left, "{case}");
+                match result {
+                    Ok(()) => assert!(shown == now, "{case}"),
+                    Err(EditError::Conflict) => assert!(shown != now, "{case}"),
+                    Err(_) => panic!("{case}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_forced_reject_reapply_or_revert_is_held_to_what_was_shown() {
+        // Act, whether it carries what a comparison showed, forced, on disk at the confirm.
+        for (act, compared, force, now) in [
+            // The warning's own confirm has shown nothing.
+            (Act::Reject, false, true, "later\n"),
+            (Act::Reapply, false, true, "later\n"),
+            (Act::Revert, false, true, "later\n"),
+            // Not forced, the store alone decides, and the disk is as the entry recorded it.
+            (Act::Reject, true, false, "new\n"),
+            (Act::Reapply, true, false, "old\n"),
+            (Act::Revert, true, false, "new\n"),
+            // A forced accept takes what is there.
+            (Act::Accept, true, true, "later\n"),
+        ] {
+            let entry = Entry::new(act);
+            entry.put(Some("mine\n"));
+            let seen = entry.compare(act).filter(|_| compared);
+            entry.put(Some(now));
+
+            let result = entry.act(act, seen, force);
+            assert!(result.is_ok(), "{act:?}, {compared}, {force}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn an_entry_the_list_dropped_is_not_taken_unchecked() {
+        let entry = Entry::new(Act::Reapply);
+        entry.put(Some("mine\n"));
+        let seen = entry.compare(Act::Reapply);
+        // A later rejection of the same file takes this one off the list.
+        let newer = entry.agent_writes("agent\n");
+        entry.store.reject(&newer, false).unwrap();
+        entry.put(Some("later\n"));
+
+        let result = entry.act(Act::Reapply, seen, true);
+        assert!(matches!(result, Err(EditError::Conflict)), "{result:?}");
+        assert_eq!(entry.disk().as_deref(), Some("later\n"));
     }
 
     /// Keeps clippy's large_enum_variant quiet: a job result is moved by value.
