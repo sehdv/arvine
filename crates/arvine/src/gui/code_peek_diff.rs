@@ -45,6 +45,8 @@ pub(super) struct FileView {
     pub rows: Vec<Row>,
     /// Rows beyond the cap.
     pub hidden: usize,
+    /// Those of them that have an old side.
+    hidden_old: usize,
     /// What the rows alone do not say; never empty when there are no rows.
     pub notes: Vec<String>,
     /// The old path of a rename or mode change whose text is still to be read.
@@ -260,6 +262,7 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
                     binary,
                     rows,
                     hidden: 0,
+                    hidden_old: 0,
                     notes,
                     unread,
                 };
@@ -272,12 +275,15 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
 }
 
 fn cap(file: &mut FileView) {
-    file.hidden += file.rows.len().saturating_sub(MAX_ROWS);
+    let hidden = file.rows.get(MAX_ROWS..).unwrap_or_default();
+    file.hidden += hidden.len();
+    file.hidden_old += hidden.iter().filter(|(old, _)| old.is_some()).count();
     file.rows.truncate(MAX_ROWS);
 }
 
 /// The old path of each rename gets its own entry: it may be listed, and approved, by itself.
-fn add_moved_from(files: &mut BTreeMap<String, FileView>) {
+/// `partial` diffs lack lines of the old file, so those are not counted.
+fn add_moved_from(files: &mut BTreeMap<String, FileView>, partial: bool) {
     let gone: Vec<(String, FileView)> = files
         .iter()
         .filter_map(|(path, file)| {
@@ -295,12 +301,18 @@ fn add_moved_from(files: &mut BTreeMap<String, FileView>) {
                     None,
                 ))
             });
+            let mut notes = vec![format!("moved to {path}")];
+            // The old lines a partial diff leaves out are not known.
+            if partial && file.hidden_old > 0 {
+                notes.push("more lines are not shown".into());
+            }
             let view = FileView {
                 change: Change::Deleted,
                 binary: file.binary,
                 rows: rows.collect(),
-                hidden: file.hidden,
-                notes: vec![format!("moved to {path}")],
+                hidden: if partial { 0 } else { file.hidden_old },
+                hidden_old: file.hidden_old,
+                notes,
                 unread: None,
             };
             Some((unquote(from), view))
@@ -375,6 +387,7 @@ fn load_commit(cwd: &Path, argv: &[String]) -> Result<BTreeMap<String, FileView>
             binary: false,
             rows: Vec::new(),
             hidden: 0,
+            hidden_old: 0,
             notes: vec!["interactive commit: what it takes is chosen when it runs".into()],
             unread: None,
         };
@@ -475,7 +488,7 @@ pub(super) fn load(
         ReviewKind::GhPrMerge => load_merge(cwd, argv, snapshot)?,
     };
     loaded.files.values_mut().for_each(remarks);
-    add_moved_from(&mut loaded.files);
+    add_moved_from(&mut loaded.files, loaded.partial);
     Ok(loaded)
 }
 
@@ -699,6 +712,26 @@ mod tests {
         let raw = format!("diff --git a/f b/f\n@@ -0,0 +1,9999 @@\n{body}");
         let file = &file_views(&raw)["f"];
         assert_eq!((file.rows.len(), file.hidden), (MAX_ROWS, 5));
+    }
+
+    #[test]
+    fn the_old_path_of_a_capped_rename_counts_only_hidden_old_lines() {
+        let body = " c\n".repeat(MAX_ROWS) + "-r\n-r\n c\n+a\n+a\n+a\n+a\n";
+        let raw = format!("diff --git a/o b/n\nrename from o\nrename to n\n@@ -1 +1 @@\n{body}");
+        let more = "more lines are not shown";
+        for (partial, hidden, notes) in [
+            (false, 3, vec!["moved to n"]),
+            (true, 0, vec!["moved to n", more]),
+        ] {
+            let mut files = file_views(&raw);
+            add_moved_from(&mut files, partial);
+            assert_eq!(files["n"].hidden, 7);
+            assert_eq!(
+                (files["o"].rows.len(), files["o"].hidden),
+                (MAX_ROWS, hidden)
+            );
+            assert_eq!(files["o"].notes, notes, "partial: {partial}");
+        }
     }
 
     #[test]
