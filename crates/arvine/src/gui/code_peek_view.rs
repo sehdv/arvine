@@ -13,7 +13,7 @@ use super::panels::{sidebar_card, sidebar_tile};
 use super::sheen::sheen;
 use super::tooltips::tip;
 use super::ArvineView;
-use super::{edits_diff, edits_rail, icons};
+use super::{edits_diff, edits_rail, icons, pr_list};
 use crate::theme::{Radius, Space, Theme};
 
 const RAIL_W_PX: f32 = 384.0;
@@ -134,10 +134,12 @@ fn status(file: Option<&FileView>) -> &'static str {
     }
 }
 
-/// One review's header and, for the shown one, its files.
+/// One review's header and, for the shown one, its files. `active` is false while a pull request's
+/// file is selected instead of a held one.
 fn rail_review(
     state: &CodePeekState,
     review: &PendingReview,
+    active: bool,
     t: Theme,
     cx: &mut Context<ArvineView>,
 ) -> AnyElement {
@@ -187,7 +189,7 @@ fn rail_review(
             Some(FileVerdict::Denied { .. }) => (icons::CLOSE, t.diff_del()),
             None => (icons::DOT, t.icon()),
         };
-        let selected = state.selected.as_ref() == Some(&path);
+        let selected = active && state.selected.as_ref() == Some(&path);
         let name: SharedString = path.clone().into();
         out = out.child(
             div()
@@ -303,7 +305,10 @@ fn compare(
 }
 
 impl ArvineView {
-    pub(super) fn render_code_peek(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_code_peek(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.wiring.edits.view == PeekView::Pr {
+            self.sync_prs(cx);
+        }
         let t = self.theme;
         let state = &self.wiring.code_peek;
         let reviews: Vec<PendingReview> = {
@@ -343,16 +348,29 @@ impl ArvineView {
                 .children(self.render_file_menu(cx));
             return page(rail, edits_diff::render(&edits.review, t, cx));
         }
-        let held = reviews.iter().map(|r| rail_review(state, r, t, cx));
+        let prs = &self.wiring.pr_list;
+        let pr_file = prs.selected.is_some();
+        let held = reviews.iter();
+        let held = held.map(|r| rail_review(state, r, !pr_file, t, cx));
         let held: Vec<_> = held.collect();
-        let rail = rail.child(
-            div()
-                .id("peek-rail")
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scroll()
-                .children(held),
-        );
+        let none = div().px(Space::md()).text_color(t.text_muted());
+        let rail = rail
+            .child(pr_list::heading(t, "Pull requests"))
+            .child(pr_list::render(prs, !held.is_empty(), t, cx))
+            .child(pr_list::heading(t, "Held commits and merges"))
+            .when(held.is_empty(), |el| {
+                el.child(none.flex_shrink_0().child("No held reviews."))
+            })
+            .when(!held.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("peek-rail")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .children(held),
+                )
+            });
         let reason = state.reason.as_ref().map(|(path, text)| {
             div()
                 .flex()
@@ -389,21 +407,26 @@ impl ArvineView {
                     .clone()
                     .map(|s| div().px(Space::sm()).text_color(t.text_muted()).child(s)),
             )
+            // Whatever is below: it owns the keyboard.
+            .children(reason)
             .map(|el| {
-                if !shown {
-                    return el.child(div().p(Space::sm()).child("No pending review selected"));
+                if pr_file {
+                    return el.child(edits_diff::Pane(cx.entity()));
                 }
-                el.children(reason)
-                    .child(
-                        div()
-                            .flex()
-                            .border_b_1()
-                            .border_color(t.border())
-                            .text_color(t.text_muted())
-                            .child(title("OLD"))
-                            .child(title("NEW")),
-                    )
-                    .child(compare(state, t, cx))
+                if !shown {
+                    let text = "Only the files a pull request changes are listed.";
+                    return el.child(edits_diff::nothing("Pick a file", text, t));
+                }
+                el.child(
+                    div()
+                        .flex()
+                        .border_b_1()
+                        .border_color(t.border())
+                        .text_color(t.text_muted())
+                        .child(title("OLD"))
+                        .child(title("NEW")),
+                )
+                .child(compare(state, t, cx))
             });
         page(rail, right.into_any_element())
     }

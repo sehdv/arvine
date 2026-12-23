@@ -19,6 +19,7 @@ mod pane_header;
 mod pane_io;
 mod panels;
 mod pr_diffs;
+mod pr_list;
 mod rename;
 mod resize;
 mod ring;

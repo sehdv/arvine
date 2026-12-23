@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
-use arvine_mux::file_tree::{FileStatus, NodeKind, TreeRow};
+use arvine_mux::file_tree::{FileStatus, NodeKind, TreeFile, TreeRow};
 use gpui::{
     div, prelude::*, px, transparent_black, turns, uniform_list, AnyElement, Context, Div,
     MouseButton, MouseDownEvent, Pixels, Rgba, ScrollStrategy, SharedString, Stateful,
@@ -22,7 +22,7 @@ use crate::opener::shell_path;
 use crate::theme::{Radius, Space, Theme};
 use crate::window_controls::Os;
 
-const ROW_H: f32 = 24.;
+pub(super) const ROW_H: f32 = 24.;
 
 /// What the list last showed: tab, open archive, selected file.
 type Shown = (Tab, Option<String>, Option<String>);
@@ -109,7 +109,7 @@ fn ago(ms: u64) -> String {
 }
 
 /// A row of either list; all have the same height.
-fn list_row(t: Theme, id: String, indent: Pixels) -> Stateful<Div> {
+pub(super) fn list_row(t: Theme, id: String, indent: Pixels) -> Stateful<Div> {
     div()
         .id(SharedString::from(id))
         .w_full()
@@ -125,7 +125,7 @@ fn list_row(t: Theme, id: String, indent: Pixels) -> Stateful<Div> {
         .hover(move |s| s.bg(t.bg_card_active()))
 }
 
-fn small(t: Theme, text: impl IntoElement) -> Div {
+pub(super) fn small(t: Theme, text: impl IntoElement) -> Div {
     div()
         .flex_shrink_0()
         .text_size(px(10.))
@@ -194,7 +194,7 @@ fn on_press(row: Stateful<Div>, action: Action, cx: &mut Context<ArvineView>) ->
     )
 }
 
-fn folder_row(row: &TreeRow, t: Theme, cx: &mut Context<ArvineView>) -> Stateful<Div> {
+pub(super) fn folder_row(row: &TreeRow, t: Theme) -> Stateful<Div> {
     let icon = match row.kind {
         NodeKind::Repo => icons::FOLDER_GIT,
         NodeKind::Worktree => icons::BRANCH,
@@ -205,18 +205,48 @@ fn folder_row(row: &TreeRow, t: Theme, cx: &mut Context<ArvineView>) -> Stateful
     if row.open {
         chevron = chevron.with_transformation(Transformation::rotate(turns(0.25)));
     }
-    let el = list_row(t, format!("edit-folder-{}", row.key), indent(row.depth))
+    list_row(t, format!("edit-folder-{}", row.key), indent(row.depth))
         .child(chevron)
         .child(icons::icon(icon, 14., t.icon()))
         .child(div().min_w(px(0.)).truncate().child(row.name.clone()))
         .when(row.kind == NodeKind::Worktree, |el| {
             el.child(small(t, "worktree"))
-        });
-    on_press(el, Action::ToggleFolder(row.key.clone()), cx)
+        })
 }
 
 fn indent(depth: usize) -> Pixels {
     Space::sm() + px(11.) * depth as f32
+}
+
+/// A file's row up to its counts; `path` is for the tooltip.
+pub(super) fn file_cells<T>(
+    row: &TreeRow,
+    file: &TreeFile<T>,
+    id: &str,
+    selected: bool,
+    path: String,
+    t: Theme,
+) -> Stateful<Div> {
+    let (color, struck) = name_look(&file.status, t);
+    let name = div()
+        .id(SharedString::from(format!("edit-name-{id}")))
+        .flex_1()
+        .min_w(px(0.))
+        .truncate()
+        .text_color(color)
+        .when(struck, |el| el.line_through())
+        .tooltip(tip(t, path))
+        .child(file_label(&row.name, &file.status));
+    let count = |n: usize, sign: char, color: Rgba| {
+        let text = div().flex_shrink_0().text_color(color);
+        (n > 0).then(|| text.child(format!("{sign}{n}")))
+    };
+    list_row(t, format!("edit-file-{id}"), indent(row.depth) + px(14.))
+        .when(selected, |el| el.bg(t.bg_card_active()))
+        .child(icons::file_icon(t, &file.path).size(px(14.)))
+        .child(name)
+        .children(count(file.added, '+', t.diff_add()))
+        .children(count(file.removed, '-', t.diff_del()))
 }
 
 fn file_row(
@@ -227,28 +257,8 @@ fn file_row(
     cx: &mut Context<ArvineView>,
 ) -> Stateful<Div> {
     let id = &file.item.id;
-    let (color, struck) = name_look(&file.status, t);
-    let name = div()
-        .id(SharedString::from(format!("edit-name-{id}")))
-        .flex_1()
-        .min_w(px(0.))
-        .truncate()
-        .text_color(color)
-        .when(struck, |el| el.line_through())
-        .tooltip(tip(t, shell_path(&file.item.path).display().to_string()))
-        .child(file_label(&row.name, &file.status));
-    let count = |n: usize, sign: char, color: Rgba| {
-        let text = div().flex_shrink_0().text_color(color);
-        (n > 0).then(|| text.child(format!("{sign}{n}")))
-    };
-    let el = list_row(t, format!("edit-file-{id}"), indent(row.depth) + px(14.))
-        .when(state.selected.as_ref() == Some(id), |el| {
-            el.bg(t.bg_card_active())
-        })
-        .child(icons::file_icon(t, &file.path).size(px(14.)))
-        .child(name)
-        .children(count(file.added, '+', t.diff_add()))
-        .children(count(file.removed, '-', t.diff_del()));
+    let path = shell_path(&file.item.path).display().to_string();
+    let el = file_cells(row, file, id, state.selected.as_ref() == Some(id), path, t);
     let mut acts: Vec<Act> = acts(state.tab).collect();
     acts.reverse(); // Accept first
     let el = if acts.is_empty() {
@@ -452,7 +462,11 @@ pub(super) fn render(
                     Some(file) => file_row(row, file, state, t, cx),
                     None => list_row(t, row.key.clone(), px(0.)),
                 },
-                _ => folder_row(row, t, cx),
+                _ => on_press(
+                    folder_row(row, t),
+                    Action::ToggleFolder(row.key.clone()),
+                    cx,
+                ),
             };
             rows.map(row).collect::<Vec<_>>()
         };

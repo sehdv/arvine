@@ -1,12 +1,12 @@
-//! The right side of the Edits view: status, an open question, and the diffs on screen. Paths and
-//! contents are untrusted and only ever drawn as text.
+//! The right side of the Edits view: status, an open question, and the diffs on screen. The PR view
+//! shows its files in the same rows. Paths and contents are untrusted and only ever drawn as text.
 
 mod colour;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arvine_mux::file_tree::FileStatus;
+use arvine_mux::file_tree::{FileStatus, TreeFile};
 use arvine_mux::text_diff::{FileDiff, Line, LineEnd, RowAt, TextDiff};
 use gpui::{
     div, font, point, prelude::*, px, uniform_list, AnyElement, App, Context, Div, Entity,
@@ -17,8 +17,9 @@ use gpui::{
 pub(super) use colour::Colours;
 use colour::{paint, token_colour};
 
-use super::edits::acts;
+use super::edits::{acts, PeekView};
 use super::tooltips::tip;
+use super::wiring::Wiring;
 use super::{icons, ArvineView};
 use crate::edit_review::{Act, Action, Ask, Diff, EditReview, File, Tab};
 use crate::theme::{Radius, Space, Theme};
@@ -90,6 +91,7 @@ enum Key {
     #[default]
     All,
     File(String),
+    /// A comparison or a pull request's file; its position goes when something else shows.
     Compare(String),
 }
 
@@ -98,7 +100,7 @@ enum Key {
 struct Section {
     id: String,
     path: String,
-    /// None for a comparison.
+    /// None for a comparison and in the PR view.
     file: Option<File>,
     /// Has a row of its own above the others.
     head: bool,
@@ -113,6 +115,17 @@ struct Section {
 }
 
 impl Section {
+    /// The only one of its view.
+    fn single(id: &str, path: &str, number: u64, diff: Option<&Arc<Diff>>) -> Self {
+        Self {
+            id: id.into(),
+            path: path.into(),
+            number,
+            diff: diff.cloned(),
+            ..Self::default()
+        }
+    }
+
     fn text(&self) -> Option<&TextDiff> {
         match self.diff.as_deref() {
             Some(Ok(FileDiff::Text(text))) => Some(text),
@@ -199,16 +212,10 @@ impl DiffView {
         let closed = HashSet::new();
         let mut wanted = Vec::new();
         let key = if let Some(compare) = &review.compare {
-            let id = compare.target.id.clone();
-            let section = Section {
-                id: id.clone(),
-                path: compare.target.name.clone(),
-                number: compare.number,
-                diff: compare.diff.clone(),
-                ..Section::default()
-            };
+            let (id, name) = (&compare.target.id, &compare.target.name);
+            let section = Section::single(id, name, compare.number, compare.diff.as_ref());
             wanted.push((section, &compare.open));
-            Key::Compare(id)
+            Key::Compare(id.clone())
         } else {
             let files = review.files().iter().map(|f| (f.item.id.as_str(), f));
             let files: HashMap<&str, &File> = files.collect();
@@ -234,7 +241,32 @@ impl DiffView {
                 _ => Key::All,
             }
         };
+        self.lay_out(key, wanted, review.review_all, review.selected.as_deref())
+    }
 
+    /// Like [`Self::sync`], for one file that is no edit. `diff` is None while loading; a new one
+    /// needs a new number.
+    pub fn sync_file(
+        &mut self,
+        path: &str,
+        number: u64,
+        diff: Option<&Arc<Diff>>,
+        open: &HashSet<usize>,
+    ) -> Vec<Plain> {
+        let number = diff.map_or(0, |_| number);
+        let section = Section::single(path, path, number, diff);
+        let key = Key::Compare(path.into());
+        self.lay_out(key, vec![(section, open)], false, None)
+    }
+
+    /// `selected` matters only in review-all.
+    fn lay_out(
+        &mut self,
+        key: Key,
+        wanted: Vec<(Section, &HashSet<usize>)>,
+        review_all: bool,
+        selected: Option<&str>,
+    ) -> Vec<Plain> {
         let old = std::mem::take(&mut self.sections).into_iter();
         let mut old: HashMap<String, Section> = old.map(|s| (s.id.clone(), s)).collect();
         let mut plain = Vec::new();
@@ -261,19 +293,19 @@ impl DiffView {
             first += section.len();
             self.sections.push(section);
         }
-        self.keep_scrolled(key, review);
+        self.keep_scrolled(key, review_all, selected);
         plain
     }
 
     /// Puts the same content at the top as before the new layout, or the file just selected.
-    fn keep_scrolled(&mut self, key: Key, review: &EditReview) {
+    fn keep_scrolled(&mut self, key: Key, review_all: bool, selected: Option<&str>) {
         let same = self.key == key;
         self.key = key;
         if !same {
             self.x = 0.;
             self.places.retain(|key, _| match key {
                 Key::File(_) => true,
-                Key::All => review.review_all,
+                Key::All => review_all,
                 Key::Compare(_) => false,
             });
         }
@@ -282,10 +314,10 @@ impl DiffView {
             let now = self.sections.first().map(Section::updated_ms);
             place = place.filter(|p| Some(p.updated_ms) == now);
         }
-        if !review.review_all {
+        if !review_all {
             self.followed = None;
-        } else if self.key == Key::All && self.followed != review.selected {
-            self.followed.clone_from(&review.selected);
+        } else if self.key == Key::All && self.followed.as_deref() != selected {
+            self.followed = selected.map(Into::into);
             place = self.followed.clone().map(|id| Place {
                 id,
                 ..Place::default()
@@ -544,10 +576,7 @@ impl DiffView {
             Tab::Accepted | Tab::Rejected => Some(state),
             Tab::History => Some(format!("view only · was {state}")),
         });
-        let mut out = out.children(section.whole_label().map(|label| {
-            let action = Action::ToggleWhole(section.id.clone());
-            pill(t, "edit-whole", label, None, false, action, cx)
-        }));
+        let mut out = out.children(whole_pill(section, t, cx));
         out = out.children(state.map(muted));
         for act in acts(review.tab) {
             let key = match act {
@@ -569,6 +598,26 @@ impl DiffView {
         }
         out
     }
+}
+
+/// The line above the rows of a pull request's file.
+fn read_only_line<T>(
+    view: &DiffView,
+    file: &TreeFile<T>,
+    t: Theme,
+    cx: &mut Context<ArvineView>,
+) -> Div {
+    let whole = view.sections.first().and_then(|s| whole_pill(s, t, cx));
+    bar(t)
+        .child(title(file, t).flex_1().min_w(px(0.)))
+        .children(whole)
+        .child(div().text_color(t.text_muted()).child("read only"))
+}
+
+fn whole_pill(section: &Section, t: Theme, cx: &mut Context<ArvineView>) -> Option<Stateful<Div>> {
+    let label = section.whole_label()?;
+    let action = Action::ToggleWhole(section.id.clone());
+    Some(pill(t, "edit-whole", label, None, false, action, cx))
 }
 
 fn bar(t: Theme) -> Div {
@@ -632,7 +681,7 @@ fn pill(
             MouseButton::Left,
             cx.listener(move |view, _, _, cx| {
                 cx.stop_propagation();
-                view.on_edit_action(action.clone(), cx);
+                view.on_diff_action(action.clone(), cx);
             }),
         )
         .child(label.into())
@@ -644,7 +693,7 @@ fn pill(
 }
 
 /// Type icon, path in the colour of its status, and counts.
-fn title(file: &File, t: Theme) -> Div {
+fn title<T>(file: &TreeFile<T>, t: Theme) -> Div {
     let (path, colour) = match &file.status {
         FileStatus::Added => (file.path.clone(), t.diff_add()),
         FileStatus::Modified => (file.path.clone(), t.warm_orange(0xff)),
@@ -716,7 +765,7 @@ fn end_labels(old: Option<&Line>, new: Option<&Line>) -> Option<(&'static str, &
 /// The tool line and the rows. It draws itself after the view that holds it, because
 /// `render_diff` changes the view and needs the window; the caller of [`render`] has neither.
 #[derive(IntoElement)]
-struct Pane(Entity<ArvineView>);
+pub(super) struct Pane(pub Entity<ArvineView>);
 
 impl RenderOnce for Pane {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -727,31 +776,42 @@ impl RenderOnce for Pane {
 impl ArvineView {
     fn render_diff(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let edits = &mut self.wiring.edits;
+        let Wiring { edits, pr_list, .. } = &mut self.wiring;
+        let shown = edits.view;
+        let view = match shown {
+            PeekView::Edits => &mut edits.diff,
+            PeekView::Pr => &mut pr_list.view,
+        };
         // Widths come with the colours; until then the halves stay where they are.
-        let mut texts = edits.diff.sections.iter().filter(|s| s.text().is_some());
+        let mut texts = view.sections.iter().filter(|s| s.text().is_some());
         if texts.all(|s| s.colours.is_some()) {
-            edits.diff.x = edits.diff.x.min(edits.diff.max_x(window));
+            view.x = view.x.min(view.max_x(window));
         }
-        let (view, review) = (&edits.diff, &edits.review);
+        let (view, review) = (&*view, &edits.review);
+        let comparing = shown == PeekView::Edits && review.compare.is_some();
+        let titled = shown == PeekView::Edits && review.review_all;
         let rows = view.sections.last().map_or(0, |s| s.first + s.len());
         let mut list = uniform_list(
-            "edit-diff",
+            ("edit-diff", shown as usize),
             rows,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                let (t, view) = (this.theme, &this.wiring.edits.diff);
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                let (t, view) = (this.theme, &*this.wiring.diff_of(shown));
                 range.map(|row| view.row(row, t, cx)).collect()
             }),
         );
         // A sideways wheel moves the halves, not the list.
         list.style().restrict_scroll_to_axis = Some(true);
         let out = div().flex_1().min_h(px(0.)).flex().flex_col();
-        let out = if review.compare.is_some() {
-            out
-        } else {
-            out.child(view.tool_line(review, t, cx))
+        let line = match shown {
+            PeekView::Edits if comparing => None,
+            PeekView::Edits => Some(view.tool_line(review, t, cx)),
+            PeekView::Pr => {
+                let file = pr_list.selected.as_ref();
+                file.map(|file| read_only_line(view, file, t, cx))
+            }
         };
-        out.when(!review.review_all && review.compare.is_none(), |el| {
+        let out = out.children(line);
+        out.when(!titled && !comparing, |el| {
             let side = |name| div().flex_1().px(Space::md()).py(px(3.)).child(name);
             el.child(
                 div()
@@ -780,7 +840,7 @@ impl ArvineView {
 
     /// Runs after the list has moved itself up or down.
     fn on_diff_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let view = &mut self.wiring.edits.diff;
+        let view = self.wiring.diff_of(self.wiring.edits.view);
         let delta = event.delta.pixel_delta(px(ROW));
         if delta.x.abs() > delta.y.abs() {
             let max = view.max_x(window);
@@ -790,6 +850,19 @@ impl ArvineView {
             self.do_edit_action(Action::Select(id), cx);
         }
     }
+}
+
+/// Fills the right side while no file is shown.
+pub(super) fn nothing(title: &'static str, text: &'static str, t: Theme) -> Div {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(Space::md())
+        .child(div().text_size(px(16.)).child(title))
+        .child(div().text_color(t.text_muted()).child(text))
 }
 
 pub(super) fn render(state: &EditReview, t: Theme, cx: &mut Context<ArvineView>) -> AnyElement {
@@ -860,17 +933,7 @@ pub(super) fn render(state: &EditReview, t: Theme, cx: &mut Context<ArvineView>)
             None
         };
         return out
-            .children(empty.map(|(title, text)| {
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(Space::md())
-                    .child(div().text_size(px(16.)).child(title))
-                    .child(div().text_color(t.text_muted()).child(text))
-            }))
+            .children(empty.map(|(title, text)| nothing(title, text, t)))
             .into_any_element();
     }
     out.child(Pane(cx.entity())).into_any_element()
@@ -989,6 +1052,37 @@ mod tests {
         assert!(view.sections[0].colours.is_none());
         view.coloured("0", 1, Colours::default());
         assert!(view.sections[0].colours.is_some());
+    }
+
+    #[test]
+    fn two_views_do_not_affect_each_other() {
+        let whole = |count| {
+            let (old, new) = (numbered(count, 0), numbered(count, 20));
+            Arc::new(Ok(diff(Some(old.as_bytes()), Some(new.as_bytes()))))
+        };
+        let (mut edits, mut pr) = (view(Key::File("0".into()), &[40]), DiffView::default());
+        let (one, closed) = (whole(40), HashSet::new());
+        assert_eq!(pr.sync_file("0", 1, None, &closed).len(), 0);
+        assert_eq!(pr.sync_file("0", 1, Some(&one), &closed).len(), 1);
+        let to = |view: &mut DiffView, row: f32| {
+            let handle = view.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(point(px(0.), px(-row * ROW)));
+            view.scrolled();
+        };
+        to(&mut edits, 4.);
+        to(&mut pr, 2.);
+        pr.coloured("0", 1, Colours::default());
+        // Fold 0 of the PR's file opens: the line at the top stays there, and nothing is redone.
+        assert!(pr.sync_file("0", 1, Some(&one), &[0].into()).is_empty());
+        assert_eq!((pr.y(), pr.sections[0].rows.len()), (17. * ROW, 24));
+        assert_eq!((edits.y(), edits.sections[0].rows.len()), (4. * ROW, 9));
+        assert!(pr.sections[0].colours.is_some() && edits.sections[0].colours.is_none());
+        // Another file starts at its top, also when the first one comes back.
+        pr.sync_file("1", 2, Some(&whole(60)), &closed);
+        assert_eq!(pr.y(), 0.);
+        pr.sync_file("0", 3, Some(&one), &closed);
+        assert_eq!(pr.y(), 0.);
+        assert_eq!(edits.y(), 4. * ROW);
     }
 
     #[test]
