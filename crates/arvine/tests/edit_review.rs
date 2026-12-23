@@ -831,3 +831,17 @@ fn review_all_keeps_a_file_selected_when_a_reload_removes_it() {
     f.act(Action::Reload);
     assert_eq!((f.selected(), f.review.review_all), (None, false));
 }
+
+#[test]
+fn review_all_skips_to_a_survivor_when_a_reload_removes_several_files_at_once() {
+    for (gone, next) in [(["b", "c"], "d"), (["c", "d"], "b")] {
+        let mut f = Fixture::with(&["a", "b", "c", "d"]);
+        f.act(Action::ToggleReviewAll);
+        f.select(gone[0]);
+        for name in gone {
+            f.store.accept(&f.id(name), None).unwrap();
+        }
+        f.act(Action::Reload);
+        assert_eq!(f.selected(), Some(next), "{gone:?} removed");
+    }
+}

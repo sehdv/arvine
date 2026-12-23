@@ -829,9 +829,16 @@ mod tests {
                 let line = unit.repeat(1_000_000 / unit.len());
                 let lang = lang_for(path).expect("known language");
                 for state in [State::default(), State(Open::Raw(100_000))] {
-                    let started = std::time::Instant::now();
-                    highlight(lang, &line, state);
-                    let took = started.elapsed();
+                    // Fastest of up to three runs, so a busy machine does not fail the test.
+                    let mut took = std::time::Duration::MAX;
+                    for _ in 0..3 {
+                        let started = std::time::Instant::now();
+                        highlight(lang, &line, state);
+                        took = took.min(started.elapsed());
+                        if took.as_secs_f64() < 1.0 {
+                            break;
+                        }
+                    }
                     assert!(took.as_secs_f64() < 1.0, "{path} {unit}: {took:?}");
                 }
             }

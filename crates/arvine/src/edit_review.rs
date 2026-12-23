@@ -565,8 +565,8 @@ impl EditReview {
         self.drop_missing();
         if let (Some((order, Some(was))), None) = (before, &self.selected) {
             let now = tree_order(&self.pending);
-            let after = order.iter().skip_while(|id| **id != was);
-            let next = after.filter(|id| now.contains(id)).next();
+            let mut after = order.iter().skip_while(|id| **id != was);
+            let next = after.find(|id| now.contains(id));
             self.selected = next.or(now.last()).cloned();
         }
         self.load_diffs(true)
