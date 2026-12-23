@@ -168,7 +168,10 @@ fn rows(lines: &[ParsedDiffLine]) -> Vec<Row> {
                         out[i].1 = new;
                         open = Some(i + 1);
                     }
-                    None => out.push((None, new)),
+                    None => {
+                        open = None;
+                        out.push((None, new));
+                    }
                 }
             }
             DiffLineKind::Context => {
@@ -555,6 +558,118 @@ mod tests {
                 pair("", "4:e*"),
             ]
         );
+    }
+
+    #[test]
+    fn added_lines_beyond_the_removed_ones_each_get_a_row() {
+        let raw = "diff --git a/f b/f\n@@ -1 +1,3 @@\n-a\n+x\n+y\n+z\n";
+        assert_eq!(
+            shown(&file_views(raw)["f"].rows),
+            [pair("1:a*", "1:x*"), pair("", "2:y*"), pair("", "3:z*")]
+        );
+    }
+
+    /// A diff of one file, with the cells each side must show and the rows it must take.
+    #[derive(Default)]
+    struct Made {
+        raw: String,
+        old: Vec<(u32, String)>,
+        new: Vec<(u32, String)>,
+        rows: usize,
+        at: (u32, u32),
+    }
+
+    impl Made {
+        fn hunk(&mut self, start: u32) {
+            self.at = (start, start);
+            self.raw += &format!("@@ -{start} +{start} @@\n");
+        }
+
+        fn context(&mut self) {
+            let text = format!("c{}", self.rows);
+            self.raw += &format!(" {text}\n");
+            self.old.push((self.at.0, text.clone()));
+            self.new.push((self.at.1, text));
+            self.at = (self.at.0 + 1, self.at.1 + 1);
+            self.rows += 1;
+        }
+
+        fn run(&mut self, removed: usize, added: usize, marker: bool) {
+            let row = self.rows;
+            for i in 0..removed {
+                let text = format!("r{row}.{i}");
+                self.raw += &format!("-{text}\n");
+                self.old.push((self.at.0, text));
+                self.at.0 += 1;
+            }
+            if marker {
+                self.raw += "\\ No newline at end of file\n";
+            }
+            for i in 0..added {
+                let text = format!("a{row}.{i}");
+                self.raw += &format!("+{text}\n");
+                self.new.push((self.at.1, text));
+                self.at.1 += 1;
+            }
+            self.rows += removed.max(added);
+        }
+
+        /// Both sides hold their lines in order, and every row holds something.
+        fn check(&self) {
+            let file = &file_views(&format!("diff --git a/f b/f\n{}", self.raw))["f"];
+            let side = |pick: fn(&Row) -> Option<&Cell>| {
+                let cells = file.rows.iter().filter_map(pick);
+                cells.map(|c| (c.line, c.text.clone())).collect::<Vec<_>>()
+            };
+            let old = side(|r| r.0.as_ref());
+            let new = side(|r| r.1.as_ref());
+            if file.hidden == 0 {
+                assert_eq!(old, self.old, "{}", self.raw);
+                assert_eq!(new, self.new, "{}", self.raw);
+            }
+            assert!(file.rows.iter().all(|r| r.0.is_some() || r.1.is_some()));
+            assert_eq!(file.rows.len() + file.hidden, self.rows, "{}", self.raw);
+        }
+    }
+
+    #[test]
+    fn every_changed_line_is_shown_for_any_mix_of_removed_and_added() {
+        for (r, a) in (0..=6).flat_map(|r| (0..=6).map(move |a| (r, a))) {
+            for marker in [false, true] {
+                let mut one = Made::default();
+                one.hunk(1);
+                one.run(r, a, marker);
+                one.check();
+
+                let mut runs = Made::default();
+                runs.hunk(1);
+                runs.run(r, a, marker);
+                runs.context();
+                runs.run(a, r, marker);
+                runs.check();
+
+                let mut hunks = Made::default();
+                hunks.hunk(1);
+                hunks.run(r, a, marker);
+                hunks.hunk(100);
+                hunks.run(a, r, marker);
+                hunks.check();
+            }
+        }
+    }
+
+    #[test]
+    fn rows_past_the_cap_are_counted_exactly() {
+        for (r, a) in [
+            (1, MAX_ROWS + 3),
+            (MAX_ROWS + 3, 1),
+            (MAX_ROWS, MAX_ROWS + 3),
+        ] {
+            let mut made = Made::default();
+            made.hunk(1);
+            made.run(r, a, false);
+            made.check();
+        }
     }
 
     #[test]
