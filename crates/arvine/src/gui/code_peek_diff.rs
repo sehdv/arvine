@@ -915,6 +915,26 @@ mod tests {
     }
 
     #[test]
+    fn the_old_path_of_a_capped_rename_counts_only_hidden_old_lines() {
+        let body = " c\n".repeat(MAX_ROWS) + "-r\n-r\n c\n+a\n+a\n+a\n+a\n";
+        let raw = format!("diff --git a/o b/n\nrename from o\nrename to n\n@@ -1 +1 @@\n{body}");
+        let more = "more lines are not shown";
+        for (partial, hidden, notes) in [
+            (false, 3, vec!["moved to n"]),
+            (true, 0, vec!["moved to n", more]),
+        ] {
+            let mut files = file_views(&raw);
+            add_moved_from(&mut files, partial);
+            assert_eq!(files["n"].hidden, 7);
+            assert_eq!(
+                (files["o"].rows.len(), files["o"].hidden),
+                (MAX_ROWS, hidden)
+            );
+            assert_eq!(files["o"].notes, notes, "partial: {partial}");
+        }
+    }
+
+    #[test]
     fn pr_diff_names_the_merged_pr_or_gives_up() {
         let got = pr_diff_args(&words("gh -R o/r pr merge 5 --squash -b text"));
         assert_eq!(got.unwrap().join(" "), "pr diff --color=never --repo o/r 5");
