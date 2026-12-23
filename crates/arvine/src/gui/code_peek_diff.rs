@@ -45,10 +45,14 @@ pub(super) struct FileView {
     pub rows: Vec<Row>,
     /// Rows beyond the cap.
     pub hidden: usize,
+    /// Those of them that have an old side.
+    hidden_old: usize,
     /// Added and removed lines, also of hidden rows; None if not known exactly.
     pub counts: Option<(usize, usize)>,
     /// The old path of a rename.
     pub from: Option<String>,
+    /// The new path, in the entry for the old path of a rename.
+    pub moved_to: Option<String>,
     /// What the rows alone do not say; never empty when there are no rows.
     pub notes: Vec<String>,
     /// The old path of a rename or mode change whose text is still to be read.
@@ -71,11 +75,21 @@ impl FileView {
             binary: false,
             rows: Vec::new(),
             hidden: 0,
+            hidden_old: 0,
             counts,
             from: None,
+            moved_to: None,
             notes: Vec::new(),
             unread: None,
         }
+    }
+}
+
+#[cfg(test)]
+impl Loaded {
+    /// What `load` makes of a diff's text.
+    pub(super) fn parsed(raw: &str, partial: bool) -> Self {
+        finished(file_views(raw), partial)
     }
 }
 
@@ -288,8 +302,10 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
                     binary,
                     rows,
                     hidden: 0,
+                    hidden_old: 0,
                     counts,
                     from,
+                    moved_to: None,
                     notes,
                     unread,
                 };
@@ -302,8 +318,28 @@ fn file_views(raw: &str) -> BTreeMap<String, FileView> {
 }
 
 fn cap(file: &mut FileView) {
-    file.hidden += file.rows.len().saturating_sub(MAX_ROWS);
+    let hidden = file.rows.get(MAX_ROWS..).unwrap_or_default();
+    file.hidden += hidden.len();
+    file.hidden_old += hidden.iter().filter(|(old, _)| old.is_some()).count();
     file.rows.truncate(MAX_ROWS);
+}
+
+/// A renamed file's note as it holds for the old side alone, if it does.
+fn old_side_note(note: &str) -> Option<String> {
+    let kept = [
+        "submodule: ",
+        "symbolic link: ",
+        "the old file has ",
+        "the file is empty",
+        "the content could not be read: ",
+        "a commit hook may ",
+    ];
+    if let Some(rest) = note.strip_prefix("both files have ") {
+        return Some(format!("the old file has {rest}"));
+    }
+    kept.iter()
+        .any(|start| note.starts_with(start))
+        .then(|| note.into())
 }
 
 /// The old path of each rename gets its own entry: it may be listed, and approved, by itself.
@@ -325,14 +361,22 @@ fn add_moved_from(files: &mut BTreeMap<String, FileView>, partial: bool) {
             });
             let rows: Vec<Row> = rows.collect();
             let whole = !partial && !file.binary && file.hidden == 0 && !rows.is_empty();
+            let mut notes = vec![format!("moved to {path}")];
+            notes.extend(file.notes.iter().filter_map(|n| old_side_note(n)));
+            // The old lines a partial diff leaves out are not known.
+            if partial && file.hidden_old > 0 {
+                notes.push("more lines are not shown".into());
+            }
             let view = FileView {
                 change: Change::Deleted,
                 binary: file.binary,
                 counts: whole.then_some((0, rows.len())),
                 from: None,
+                moved_to: Some(path.clone()),
                 rows,
-                hidden: file.hidden,
-                notes: vec![format!("moved to {path}")],
+                hidden: if partial { 0 } else { file.hidden_old },
+                hidden_old: file.hidden_old,
+                notes,
                 unread: None,
             };
             Some((from, view))
@@ -413,8 +457,10 @@ fn load_commit(cwd: &Path, argv: &[String]) -> Result<BTreeMap<String, FileView>
             binary: false,
             rows: Vec::new(),
             hidden: 0,
+            hidden_old: 0,
             counts: None,
             from: None,
+            moved_to: None,
             notes: vec!["interactive commit: what it takes is chosen when it runs".into()],
             unread: None,
         };
@@ -507,16 +553,22 @@ pub(super) fn load(
     argv: &[String],
     snapshot: &str,
 ) -> Result<Loaded, String> {
-    let mut loaded = match kind {
+    let loaded = match kind {
         ReviewKind::GitCommit => Loaded {
             files: load_commit(cwd, argv)?,
             partial: false,
         },
         ReviewKind::GhPrMerge => load_merge(cwd, argv, snapshot)?,
     };
-    loaded.files.values_mut().for_each(remarks);
-    add_moved_from(&mut loaded.files, loaded.partial);
-    Ok(loaded)
+    Ok(finished(loaded.files, loaded.partial))
+}
+
+/// Adds the old ends of renames and what the rows cannot show.
+fn finished(mut files: BTreeMap<String, FileView>, partial: bool) -> Loaded {
+    // First, so that each end gets the remarks of its own rows.
+    add_moved_from(&mut files, partial);
+    files.values_mut().for_each(remarks);
+    Loaded { files, partial }
 }
 
 #[cfg(test)]
@@ -778,6 +830,88 @@ mod tests {
         add_moved_from(&mut files, false);
         assert_eq!(files["r"].from.as_deref(), Some("é"));
         assert_eq!(files["é"].change, Change::Deleted);
+    }
+
+    const RENAME: &str = "diff --git a/o b/r\nrename from o\nrename to r\n";
+
+    #[test]
+    fn the_old_end_of_a_rename_has_the_notes_true_of_its_own_rows() {
+        let long = "x".repeat(MAX_COLS + 5);
+        let cut = format!("lines longer than {MAX_COLS} characters are cut");
+        let bytes = "not valid UTF-8: unreadable bytes show as \u{fffd}";
+        let end = "\\ No newline at end of file";
+        for (lines, want) in [
+            (format!("-{long}\n+b\n"), vec![cut.as_str()]),
+            (format!("-a\n+{long}\n"), vec![]),
+            ("-\u{fffd}\n+b\n".into(), vec![bytes]),
+            ("-a\n+\u{fffd}\n".into(), vec![]),
+            // Differs only in ways that do not show: no matter for one side alone.
+            ("-a \n+a\n".into(), vec![]),
+            (
+                format!("-a\n{end}\n+b\n"),
+                vec!["the old file has no final newline"],
+            ),
+            (format!("-a\n+b\n{end}\n"), vec![]),
+            (
+                format!("-a\n+b\n c\n{end}\n"),
+                vec!["the old file has no final newline"],
+            ),
+        ] {
+            let raw = format!("{RENAME}@@ -1,2 +1,2 @@\n{lines}");
+            let loaded = Loaded::parsed(&raw, false);
+            let notes = &loaded.files["o"].notes;
+            assert_eq!(notes[0], "moved to r");
+            assert_eq!(notes[1..], want, "{:.40}", lines);
+        }
+        let mut files = file_views(RENAME);
+        let hook = "a commit hook may change what lands";
+        for file in files.values_mut() {
+            file.notes.push(hook.into());
+        }
+        assert_eq!(finished(files, false).files["o"].notes[1..], [hook]);
+        let link = format!("{RENAME}index 1..2 120000\n@@ -1 +1 @@\n-a\n+b\n");
+        let notes = &Loaded::parsed(&link, false).files["o"].notes;
+        assert_eq!(notes[1..], ["symbolic link: the lines are its target"]);
+    }
+
+    #[test]
+    fn what_went_wrong_reading_a_renamed_file_is_said_at_both_ends() {
+        for (read, want) in [
+            (Ok(String::new()), "the file is empty"),
+            (
+                Err("gone".to_string()),
+                "the content could not be read: gone",
+            ),
+        ] {
+            let mut files = file_views(RENAME);
+            fill_unchanged(|_| read.clone(), &mut files, |_, old| old.into());
+            let loaded = finished(files, false);
+            for path in ["o", "r"] {
+                let notes = &loaded.files[path].notes;
+                assert_eq!(notes.iter().filter(|n| *n == want).count(), 1, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_end_of_a_rename_says_how_many_old_lines_are_not_shown() {
+        let (old, new) = ("-x\n".repeat(MAX_ROWS + 5), "+y\n".repeat(MAX_ROWS + 5));
+        let more = "more lines are not shown";
+        let raw = |lines: &str| format!("{RENAME}@@ -1,9999 +1,9999 @@\n{lines}");
+        for (lines, partial, hidden, said) in [
+            (old.clone() + "+y\n", false, 5, false),
+            (format!("-x\n{new}"), false, 0, false),
+            (format!("{new} c\n-x\n"), false, 2, false),
+            (old, true, 0, true),
+            (format!("-x\n{new}"), true, 0, false),
+        ] {
+            let loaded = Loaded::parsed(&raw(&lines), partial);
+            let file = &loaded.files["o"];
+            assert!(loaded.files["r"].hidden > 0);
+            assert_eq!(file.hidden, hidden, "{:.9} {partial}", lines);
+            assert_eq!(file.notes.iter().any(|n| n == more), said);
+            assert_eq!(file.counts, None);
+        }
     }
 
     #[test]

@@ -151,6 +151,47 @@ fn stands_in(path: &str, loaded: Option<&Loaded>) -> bool {
         && file.is_none_or(|f| f.counts.is_none() && !f.binary)
 }
 
+/// Says which changes of the loaded diff the review does not list.
+fn unlisted(review: &PendingReview, loaded: &Loaded) -> Option<String> {
+    let raw = || review.files.iter().map(|f| f.path.as_str());
+    // Git separates by `/`, so among such paths a backslash is part of a name.
+    let backslashes = !raw().any(|path| path.contains('/'));
+    let listed = raw().map(|path| {
+        let name = unquote(path);
+        if loaded.files.contains_key(path) {
+            path.to_string()
+        } else if backslashes && name == path {
+            name.replace('\\', "/")
+        } else {
+            name
+        }
+    });
+    let listed: HashSet<String> = listed.collect();
+    let files = loaded.files.iter();
+    let missing = files.filter(|(path, file)| {
+        // The new end of a rename speaks for both.
+        file.moved_to.is_none() && !listed.contains(*path) && !stands_in(path, Some(loaded))
+    });
+    let names = missing.map(|(path, file)| match &file.from {
+        Some(from) if !listed.contains(from) => format!("{} → {}", visible(from), visible(path)),
+        _ => visible(path),
+    });
+    let names: Vec<String> = names.collect();
+    let what = match names.len() {
+        0 => return None,
+        1 => "1 changed file is".to_string(),
+        n => format!("{n} changed files are"),
+    };
+    let shown = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    let more = names.len().saturating_sub(5);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!("{what} not in this list: {shown}{more}"))
+}
+
 /// A review's path as a file of the tree. The tree path is only for showing.
 fn held_file(
     path: &str,
@@ -536,7 +577,7 @@ impl ArvineView {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             mgr.reviews().cloned().collect()
         };
-        let shown = reviews.iter().any(|r| state.review_id == Some(r.id));
+        let shown = reviews.iter().find(|r| state.review_id == Some(r.id));
         let rail = div()
             .w(px(RAIL_W_PX))
             .flex_shrink_0()
@@ -633,11 +674,17 @@ impl ArvineView {
                 if pr_file {
                     return el.child(edits_diff::Pane(cx.entity()));
                 }
-                if !shown {
+                let Some(review) = shown else {
                     let text = "Only the files a pull request changes are listed.";
                     return el.child(edits_diff::nothing("Pick a file", text, t));
-                }
+                };
+                let unlisted = loaded(state).and_then(|l| unlisted(review, l));
                 el.children(compare_head(state, t, cx))
+                    // Outside of the comparison, so that it does not scroll away.
+                    .children(unlisted.map(|text| {
+                        let line = div().flex_shrink_0().px(Space::md()).py(Space::sm());
+                        line.text_color(t.diff_del()).child(text)
+                    }))
                     .child(compare(state, t, cx))
             });
         page(rail, right.into_any_element())
@@ -885,6 +932,79 @@ mod tests {
             assert_eq!(lines, want, "{path} {:?}", state.diff);
         }
         assert!(compared(&CodePeekState::default()).is_none());
+    }
+
+    fn section(path: &str, lines: &str) -> String {
+        format!("diff --git a/{path} b/{path}\n{lines}")
+    }
+
+    #[test]
+    fn changes_the_review_does_not_list_are_named() {
+        let edit = "@@ -1 +1 @@\n-a\n+b\n";
+        let rename = "diff --git a/o b/r\nrename from o\nrename to r\n";
+        let quoted = "diff --git \"a/d/\\303\\251\" \"b/d/\\303\\251\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let slash = "diff --git \"a/d\\\\f\" \"b/d\\\\f\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let marks = "diff --git \"a/\\\"q\\\"\" \"b/\\\"q\\\"\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let bidi =
+            "diff --git \"a/\\342\\200\\256x\" \"b/\\342\\200\\256x\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let kind = section("t", "deleted file mode 100644\n@@ -1 +0,0 @@\n-x\n")
+            + &section("t", "new file mode 120000\n@@ -0,0 +1 @@\n+y\n");
+        let gone = section("g", "deleted file mode 100644\n@@ -1 +0,0 @@\n-x\n");
+        let module = section(
+            "s",
+            "index 1..2 160000\n@@ -1 +1 @@\n-Subproject commit 1\n",
+        );
+        let deep = section("d/f", edit);
+        let many: String = (1..=7).map(|n| section(&format!("f{n}"), edit)).collect();
+        let one = |name: &str| format!("1 changed file is not in this list: {name}");
+        for (raw, listed, want) in [
+            // Nothing is missing.
+            (rename, &["r"][..], None),
+            (rename, &["o", "r"], None),
+            (gone.as_str(), &["g"], None),
+            (module.as_str(), &["s"], None),
+            (kind.as_str(), &["t"], None),
+            (quoted, &["d/é"], None),
+            (quoted, &[r#""d/\303\251""#], None),
+            (marks, &[r#""q""#], None),
+            (marks, &[r#""\"q\"""#], None),
+            (slash, &[r"d\f"], None),
+            (deep.as_str(), &[r"d\f"], None),
+            (deep.as_str(), &["d/f", "also/this"], None),
+            // Something is.
+            (rename, &["o"], Some(one("r"))),
+            (rename, &["x"], Some(one("o → r"))),
+            (gone.as_str(), &["x"], Some(one("g"))),
+            (module.as_str(), &["x"], Some(one("s"))),
+            (kind.as_str(), &["x"], Some(one("t"))),
+            (quoted, &["x"], Some(one("d/é"))),
+            (bidi, &["x"], Some(one("⟨U+202E⟩x"))),
+            // Here the backslash is part of a name.
+            (deep.as_str(), &[r"d\f", "x/y"], Some(one("d/f"))),
+            (deep.as_str(), &[r#""d\\f""#], Some(one("d/f"))),
+            (slash, &["d/f"], Some(one(r"d\f"))),
+            (deep.as_str(), &["(no file list)"], Some(one("d/f"))),
+            (
+                many.as_str(),
+                &["f1"],
+                Some("6 changed files are not in this list: f2, f3, f4, f5, f6 and 1 more".into()),
+            ),
+        ] {
+            for partial in [false, true] {
+                let loaded = Loaded::parsed(raw, partial);
+                let got = unlisted(&review(1, listed), &loaded);
+                assert_eq!(got, want, "{listed:?} {raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_interactive_commit_is_not_a_changed_file() {
+        let stand_in = || ("(interactive)", view(Change::Modified, None));
+        for listed in ["(interactive)", "(no file list)", "a"] {
+            let loaded = diff(vec![stand_in()]);
+            assert_eq!(unlisted(&review(1, &[listed]), &loaded), None, "{listed}");
+        }
     }
 
     #[test]
