@@ -1,0 +1,523 @@
+//! The edit review screen's state, driven with its jobs against a real store.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use arvine::edit_review::{run, Act, Action, Ask, Done, EditReview, File, Job, Tab};
+use arvine_mux::edits::{EditContext, EditStore};
+use arvine_mux::file_tree::FileStatus;
+use arvine_mux::text_diff::{FileDiff, Row};
+use tempfile::TempDir;
+
+struct Fixture {
+    dir: TempDir,
+    store: EditStore,
+    review: EditReview,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("repo/.git")).unwrap();
+        let store = EditStore::new(&dir.path().join("home"), Duration::from_secs(20));
+        let review = EditReview::new(true, true);
+        Self { dir, store, review }
+    }
+
+    /// Files changed from "old" to "new", loaded.
+    fn with(names: &[&str]) -> Self {
+        let mut f = Self::new();
+        for name in names {
+            f.edit(name, Some("old\n"), Some("new\n"));
+        }
+        f.act(Action::Reload);
+        f
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join("repo").join(name)
+    }
+
+    fn put(&self, name: &str, text: Option<&str>) {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match text {
+            Some(text) => fs::write(path, text).unwrap(),
+            None => drop(fs::remove_file(path)),
+        }
+    }
+
+    fn begin(&self, name: &str) {
+        let context = EditContext {
+            agent: "agent".into(),
+            workspace: 1,
+            pane: 2,
+        };
+        self.store.begin_edit(&context, &self.path(name)).unwrap();
+    }
+
+    fn edit(&self, name: &str, old: Option<&str>, new: Option<&str>) {
+        self.put(name, old);
+        self.edit_again(name, new);
+    }
+
+    fn edit_again(&self, name: &str, new: Option<&str>) {
+        self.begin(name);
+        self.put(name, new);
+        self.store.finish_edit(&self.path(name)).unwrap();
+    }
+
+    fn drive(&mut self, jobs: Vec<Job>) {
+        let mut queue = VecDeque::from(jobs);
+        while let Some(job) = queue.pop_front() {
+            let done = run(job, &self.store);
+            queue.extend(self.review.finish(done));
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        let jobs = self.review.handle(action);
+        self.drive(jobs);
+    }
+
+    fn id(&self, name: &str) -> String {
+        let r = &self.review;
+        let mut all = r.pending.iter().chain(&r.accepted).chain(&r.rejected);
+        all.find(|f| f.path == name).unwrap().item.id.clone()
+    }
+
+    fn select(&mut self, name: &str) {
+        self.act(Action::Select(self.id(name)));
+    }
+
+    fn press(&mut self, act: Act, name: &str) {
+        self.act(Action::Act(act, self.id(name)));
+    }
+
+    /// Name of the selected file.
+    fn selected(&self) -> Option<&str> {
+        let id = self.review.selected.as_ref()?;
+        let file = self.review.files().iter().find(|f| f.item.id == *id);
+        Some(&file.expect("selection is listed").path)
+    }
+
+    fn disk(&self, name: &str) -> String {
+        fs::read_to_string(self.path(name)).unwrap()
+    }
+
+    fn status(&self) -> String {
+        self.review.status().join(" | ")
+    }
+
+    /// Text of the changed new lines in the shown diff of a file.
+    fn new_lines(&self, name: &str) -> Vec<String> {
+        changed(self.review.diff(&self.id(name)).expect("diff loaded"))
+    }
+}
+
+fn changed(diff: &Result<FileDiff, String>) -> Vec<String> {
+    let Ok(FileDiff::Text(text)) = diff else {
+        panic!("expected text, got {diff:?}");
+    };
+    let rows = text.rows(&Default::default());
+    rows.into_iter()
+        .filter_map(|row| match row {
+            Row::Pair { new, changed, .. } if changed => new.map(|l| l.text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn names(files: &[File]) -> Vec<&str> {
+    let mut names: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_load_gives_status_counts_and_names() {
+    let mut f = Fixture::new();
+    f.edit("added", None, Some("a\nb\n"));
+    f.edit("deleted", Some("a\n"), None);
+    f.edit("modified", Some("a\nb\n"), Some("a\nc\nd\n"));
+    f.act(Action::Reload);
+    let mut got: Vec<_> = f.review.pending.iter().collect();
+    got.sort_by_key(|file| &file.path);
+    let got: Vec<_> = got
+        .iter()
+        .map(|file| (file.status.clone(), file.added, file.removed))
+        .collect();
+    use FileStatus::*;
+    assert_eq!(got, [(Added, 2, 0), (Deleted, 0, 1), (Modified, 2, 1)]);
+    let file = &f.review.pending[0];
+    assert_eq!((&*file.repo, &*file.worktree), ("repo", "repo"));
+    assert_eq!(f.review.selected, None);
+}
+
+#[test]
+fn counts_are_reused_until_the_entry_changes() {
+    let mut f = Fixture::with(&["a"]);
+    // Content files only: with a cached count they are not read again.
+    let entry = f.dir.path().join("home/review").join(f.id("a"));
+    for file in fs::read_dir(entry).unwrap() {
+        let path = file.unwrap().path();
+        if fs::read(&path).unwrap() == b"new\n" {
+            fs::write(path, "x\ny\nz\n").unwrap();
+        }
+    }
+    f.act(Action::Reload);
+    assert_eq!(f.review.pending[0].added, 1);
+    f.edit_again("a", Some("1\n2\n"));
+    f.act(Action::Reload);
+    assert_eq!(f.review.pending[0].added, 2);
+}
+
+#[test]
+fn an_edit_without_a_recorded_result_shows_the_disk() {
+    let mut f = Fixture::new();
+    f.put("a", Some("old\n"));
+    f.begin("a");
+    f.put("a", Some("half\n"));
+    f.act(Action::Reload);
+    f.select("a");
+    assert_eq!(f.new_lines("a"), ["half"]);
+    f.put("a", Some("half\nmore\n"));
+    f.act(Action::Reload);
+    assert_eq!(f.new_lines("a"), ["half", "more"]);
+    assert_eq!(f.review.pending[0].added, 2);
+}
+
+#[test]
+fn a_linked_worktree_shows_its_repository() {
+    let mut f = Fixture::new();
+    let main = f.dir.path().join("main");
+    fs::create_dir(&main).unwrap();
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+        command.args(["-c", "commit.gpgsign=false"]);
+        let out = command.args(args).current_dir(&main).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    git(&["worktree", "add", "-q", "-b", "topic", "../repo/linked"]);
+    f.edit("linked/a", Some("1"), Some("2"));
+    // A relative link, a submodule and an unreadable link.
+    fs::create_dir_all(f.path("inner")).unwrap();
+    fs::create_dir_all(f.path(".git/worktrees/inner")).unwrap();
+    f.put("inner/.git", Some("gitdir: ../.git/worktrees/inner\n"));
+    f.edit("inner/b", Some("1"), Some("2"));
+    f.put("sub/.git", Some("gitdir: ../.git/modules/sub\n"));
+    f.edit("sub/c", Some("1"), Some("2"));
+    f.put("odd/.git", Some("nonsense"));
+    f.edit("odd/d", Some("1"), Some("2"));
+    f.act(Action::Reload);
+    let mut got: Vec<_> = f.review.pending.iter().collect();
+    got.sort_by_key(|file| &file.path);
+    let got: Vec<_> = got.iter().map(|x| (&*x.repo, &*x.worktree)).collect();
+    let want = [
+        ("main", "linked"),
+        ("repo", "inner"),
+        ("sub", "sub"),
+        ("odd", "odd"),
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn accepting_moves_on_in_tree_order() {
+    // The tree lists folders first: d/x, a, b.
+    let mut f = Fixture::with(&["a", "b", "d/x"]);
+    f.act(Action::Tab(Tab::Pending));
+    let first = f.selected().unwrap().replace('\\', "/");
+    assert_eq!(first, "d/x");
+    f.select("a");
+    f.press(Act::Accept, "a");
+    assert_eq!(f.selected(), Some("b"));
+    assert_eq!(f.new_lines("b"), ["new"]);
+    f.press(Act::Accept, "b");
+    assert!(f.selected().unwrap().starts_with('d'));
+    let last = f.review.selected.clone().unwrap();
+    f.act(Action::Act(Act::Accept, last));
+    assert_eq!(f.selected(), None);
+    assert_eq!(f.review.accepted.len(), 3);
+}
+
+#[test]
+fn without_auto_advance_the_selection_stays_empty() {
+    let mut f = Fixture::with(&["a", "b", "c"]);
+    f.review.auto_advance = false;
+    f.select("a");
+    f.press(Act::Accept, "a");
+    assert_eq!(f.review.selected, None);
+    assert_eq!(names(&f.review.pending), ["b", "c"]);
+}
+
+#[test]
+fn acting_on_another_row_keeps_the_selection() {
+    let mut f = Fixture::with(&["a", "b", "c"]);
+    f.select("a");
+    f.press(Act::Reject, "b");
+    assert_eq!(f.selected(), Some("a"));
+}
+
+#[test]
+fn a_load_that_overlaps_an_action_does_not_undo_it() {
+    let mut f = Fixture::with(&["a", "b"]);
+    f.select("a");
+    let before = f.review.handle(Action::Reload).remove(0);
+    let before = run(before, &f.store);
+    let accept = f.review.handle(Action::Act(Act::Accept, f.id("a")));
+    let accepted = run(accept.into_iter().next().unwrap(), &f.store);
+    // Ran after the store accepted, but arrives before the action's result.
+    let during = f.review.handle(Action::Reload).remove(0);
+    let during = run(during, &f.store);
+    assert!(f.review.finish(during).is_empty());
+    let next = f.review.finish(accepted);
+    assert!(f.review.finish(before).is_empty());
+    assert_eq!(names(&f.review.pending), ["b"]);
+    f.drive(next);
+    assert_eq!(f.selected(), Some("b"));
+    assert_eq!(names(&f.review.accepted), ["a"]);
+}
+
+#[test]
+fn reject_reapply_and_revert_round_trip() {
+    let mut f = Fixture::with(&["a", "b"]);
+    f.press(Act::Reject, "a");
+    f.press(Act::Reject, "b");
+    assert_eq!(f.disk("a"), "old\n");
+    f.act(Action::Tab(Tab::Rejected));
+    assert_eq!(f.selected(), Some("a"));
+    f.press(Act::Reapply, "a");
+    assert_eq!(f.selected(), Some("b"));
+    assert_eq!(f.disk("a"), "new\n");
+    assert_eq!(names(&f.review.pending), ["a"]);
+    f.act(Action::Tab(Tab::Pending));
+    f.press(Act::Accept, "a");
+    f.act(Action::Tab(Tab::Accepted));
+    f.press(Act::Revert, "a");
+    assert_eq!(f.disk("a"), "new\n");
+    f.act(Action::Tab(Tab::Pending));
+    assert_eq!(f.new_lines("a"), ["new"]);
+    f.press(Act::Reject, "a");
+    assert_eq!(f.disk("a"), "old\n");
+}
+
+#[test]
+fn a_reload_keeps_selection_and_folds() {
+    let mut f = Fixture::with(&["a", "d/x"]);
+    f.select("a");
+    let folder = f.review.rows()[2].key.clone();
+    f.act(Action::ToggleFolder(folder));
+    let rows = f.review.rows();
+    f.act(Action::ToggleFold(f.id("a"), 1));
+    f.act(Action::Reload);
+    assert_eq!(f.selected(), Some("a"));
+    assert_eq!(f.review.rows(), rows);
+    assert!(f.review.open_folds[&f.id("a")].contains(&1));
+
+    f.edit_again("a", Some("newer\n"));
+    f.act(Action::Reload);
+    assert_eq!(f.new_lines("a"), ["newer"]);
+
+    // Accepted from elsewhere: nothing else gets selected.
+    f.store.accept(&f.id("a")).unwrap();
+    f.act(Action::Reload);
+    assert_eq!(f.review.selected, None);
+}
+
+#[test]
+fn a_conflict_can_be_compared_then_forced() {
+    let mut f = Fixture::with(&["a", "b"]);
+    f.select("a");
+    f.put("a", Some("mine\n"));
+    f.press(Act::Reject, "a");
+    let Some(Ask::Conflict(conflict)) = f.review.ask.clone() else {
+        panic!("expected a warning");
+    };
+    assert_eq!((conflict.act, &*conflict.name), (Act::Reject, "a"));
+    assert_eq!((f.disk("a").as_str(), f.selected()), ("mine\n", Some("a")));
+
+    f.act(Action::Compare);
+    let compare = f.review.compare.as_ref().unwrap();
+    assert_eq!(changed(compare.diff.as_ref().unwrap()), ["mine"]);
+    assert_eq!(f.review.ask, None);
+    f.act(Action::Confirm);
+    assert!(f.review.compare.is_none());
+    assert_eq!((f.disk("a").as_str(), f.selected()), ("old\n", Some("b")));
+    let status = f.status();
+    let kept = status.split(" is at ").nth(1).expect("says where");
+    assert_eq!(fs::read_to_string(kept).unwrap(), "mine\n");
+}
+
+#[test]
+fn cancelling_a_conflict_changes_nothing() {
+    let mut f = Fixture::with(&["a"]);
+    f.put("a", Some("mine\n"));
+    f.press(Act::Reject, "a");
+    f.act(Action::Cancel);
+    f.act(Action::Confirm);
+    assert_eq!((f.review.ask.is_none(), &*f.disk("a")), (true, "mine\n"));
+    assert_eq!(names(&f.review.pending), ["a"]);
+}
+
+#[test]
+fn other_errors_become_a_status_line_and_reload() {
+    let mut f = Fixture::with(&["a", "b"]);
+    f.store.accept(&f.id("a")).unwrap();
+    f.press(Act::Reject, "a");
+    assert!(f.status().starts_with("Reject a: "), "{}", f.status());
+    assert_eq!(names(&f.review.pending), ["b"]);
+    assert_eq!(names(&f.review.accepted), ["a"]);
+}
+
+#[test]
+fn late_diffs_are_dropped() {
+    let mut f = Fixture::with(&["a", "b"]);
+    let run_all = |f: &Fixture, jobs: Vec<Job>| -> Vec<Done> {
+        jobs.into_iter().map(|job| run(job, &f.store)).collect()
+    };
+    let jobs = f.review.handle(Action::Select(f.id("a")));
+    let of_a = run_all(&f, jobs);
+    f.select("b");
+    for done in of_a {
+        f.review.finish(done);
+    }
+    assert!(f.review.diff(&f.id("a")).is_none());
+
+    let jobs = f.review.handle(Action::Select(f.id("a")));
+    let old = run_all(&f, jobs);
+    f.edit_again("a", Some("newer\n"));
+    f.act(Action::Reload);
+    for done in old {
+        f.review.finish(done);
+    }
+    assert_eq!(f.new_lines("a"), ["newer"]);
+}
+
+#[test]
+fn a_double_press_runs_one_job() {
+    let mut f = Fixture::with(&["a", "b"]);
+    let press = Action::Act(Act::Accept, f.id("a"));
+    let first = f.review.handle(press.clone());
+    assert_eq!(first.len(), 1);
+    assert!(f.review.handle(press).is_empty());
+    assert_eq!(
+        f.review.handle(Action::Act(Act::Accept, f.id("b"))).len(),
+        1
+    );
+    f.drive(first);
+}
+
+#[test]
+fn review_all_covers_every_pending_file_and_ends_by_itself() {
+    let mut f = Fixture::with(&["a", "b", "c"]);
+    f.review.auto_advance = false;
+    f.act(Action::ToggleReviewAll);
+    let ids = ["a", "b", "c"].map(|name| f.id(name));
+    assert_eq!(f.review.shown(), ids);
+    assert!(ids.iter().all(|id| f.review.diff(id).is_some()));
+    assert_eq!(f.selected(), Some("a"));
+    f.select("b");
+    f.press(Act::Accept, "b");
+    assert_eq!(f.selected(), Some("c"));
+    f.press(Act::Reject, "c");
+    assert!(f.review.review_all);
+    f.press(Act::Accept, "a");
+    assert!(!f.review.review_all);
+    f.act(Action::ToggleReviewAll);
+    assert!(!f.review.review_all);
+}
+
+#[test]
+fn clearing_asks_only_while_changes_are_pending() {
+    let mut f = Fixture::with(&["a", "b"]);
+    f.press(Act::Accept, "a");
+    f.act(Action::ClearSession);
+    assert_eq!(f.review.ask, Some(Ask::Clear { pending: 1 }));
+    f.act(Action::Cancel);
+    assert_eq!(f.review.pending.len(), 1);
+    f.act(Action::ClearSession);
+    f.act(Action::Confirm);
+    assert!(f.review.pending.is_empty() && f.review.accepted.is_empty());
+    assert_eq!((f.review.archives.len(), &*f.disk("b")), (1, "new\n"));
+
+    f.edit("c", Some("1"), Some("2"));
+    f.act(Action::Reload);
+    f.press(Act::Accept, "c");
+    f.begin("d");
+    f.act(Action::ClearSession);
+    assert_eq!(f.review.ask, None);
+    assert_eq!(f.review.archives.len(), 2);
+    assert!(f.status().contains("not cleared: 1"), "{}", f.status());
+}
+
+#[test]
+fn clearing_asks_when_a_change_arrived_unseen() {
+    let mut f = Fixture::with(&[]);
+    f.edit("a", Some("1"), Some("2"));
+    f.act(Action::ClearSession);
+    assert_eq!(f.review.ask, Some(Ask::Clear { pending: 1 }));
+    assert_eq!(names(&f.review.pending), ["a"]);
+}
+
+#[test]
+fn with_history_off_clearing_deletes() {
+    let mut f = Fixture::with(&["a"]);
+    f.review.keep_history = false;
+    f.act(Action::ClearSession);
+    f.act(Action::Confirm);
+    assert!(f.review.pending.is_empty() && f.review.archives.is_empty());
+    assert!(f.status().contains("nothing was kept"));
+}
+
+#[test]
+fn archives_are_view_only_and_can_be_deleted() {
+    let mut f = Fixture::with(&["a"]);
+    for name in ["b", "c"] {
+        f.act(Action::ClearSession);
+        f.act(Action::Confirm);
+        f.edit(name, Some("old\n"), Some("new\n"));
+        f.act(Action::Reload);
+    }
+    let [newest, oldest] = [0, 1].map(|i| f.review.archives[i].id.clone());
+    f.act(Action::OpenArchive(oldest));
+    assert_eq!(f.selected(), Some("a"));
+    let id = f.review.selected.clone().unwrap();
+    assert_eq!(changed(f.review.diff(&id).unwrap()), ["new"]);
+    for act in [Act::Accept, Act::Reject, Act::Reapply, Act::Revert] {
+        assert!(f.review.handle(Action::Act(act, id.clone())).is_empty());
+    }
+
+    f.act(Action::DeleteArchive(newest));
+    assert_eq!(f.selected(), Some("a"));
+    f.act(Action::DeleteArchive(f.review.archives[0].id.clone()));
+    assert!(f.review.archive.is_none() && f.review.archives.is_empty());
+    assert_eq!(f.review.selected, None);
+
+    f.act(Action::ClearSession);
+    f.act(Action::Confirm);
+    f.act(Action::DeleteAllArchives);
+    assert_eq!(
+        (&f.review.ask, f.review.archives.len()),
+        (&Some(Ask::DeleteArchives), 1)
+    );
+    f.act(Action::Confirm);
+    assert!(f.review.archives.is_empty());
+}
+
+#[test]
+fn unreadable_entries_give_one_line() {
+    let mut f = Fixture::with(&["a"]);
+    for name in ["x", "y"] {
+        fs::create_dir(f.dir.path().join("home/review").join(name)).unwrap();
+    }
+    f.act(Action::Reload);
+    assert_eq!(f.review.status(), ["Entries that could not be read: 2"]);
+    assert_eq!(names(&f.review.pending), ["a"]);
+}
