@@ -82,10 +82,18 @@ fn files_since(cwd: &Path, pr: &PullRequestInfo, base: &str) -> Result<Vec<PrFil
     let start = checked(found)?;
     let start = String::from_utf8_lossy(&start);
 
-    // Plumbing does not read the user's diff settings; the flags cover drivers and submodules.
+    // Plumbing still reads some diff settings, the rename limit among them: `-l` pins git's
+    // default, and the other flags cover drivers, submodules and color.
     let mut diff = git(cwd);
     diff.args(["-c", "core.attributesFile=/dev/null", "diff-tree", "-r"])
-        .args(["-z", "--raw", "--numstat", "--no-abbrev", "--find-renames"])
+        .args([
+            "-z",
+            "--raw",
+            "--numstat",
+            "--no-abbrev",
+            "--find-renames",
+            "-l1000",
+        ])
         .args(["--no-ext-diff", "--no-textconv", "--no-color"])
         .args(["--ignore-submodules=none", start.trim(), head, "--"]);
     parse(&checked(run(&mut diff, u64::MAX)?)?).ok_or_else(|| "unexpected output from git".into())

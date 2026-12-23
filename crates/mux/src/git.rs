@@ -336,6 +336,7 @@ pub fn worktree_status(path: &Path) -> Result<WorktreeStatus, String> {
             "diff",
             "HEAD",
             "--numstat",
+            "-l1000",
             "--no-ext-diff",
             "--no-relative",
         ],
@@ -677,7 +678,7 @@ fn run_diff(cwd: &Path, has_head: bool, format: &[&str]) -> Result<String, Strin
     args.extend(["-c", "diff.suppressBlankEmpty=false", "diff"]);
     args.push(if has_head { "HEAD" } else { "--cached" });
     args.extend(["--no-color", "--no-ext-diff", "--no-relative"]);
-    args.extend(["--no-textconv", "--submodule=short"]);
+    args.extend(["--no-textconv", "--submodule=short", "-l1000"]);
     args.extend(format);
     run_git(cwd, &args)
 }

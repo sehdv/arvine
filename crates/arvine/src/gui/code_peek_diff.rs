@@ -515,7 +515,8 @@ fn range_diff(root: &Path, base: &str, head: &str) -> Option<String> {
     if base.is_empty() || base.starts_with('-') || head.starts_with('-') {
         return None;
     }
-    let mut args = strings(&["-c", "core.quotepath=false", "diff"]);
+    let mut args = strings(&["-c", "core.quotepath=false"]);
+    args.extend(strings(&["-c", "diff.suppressBlankEmpty=false", "diff"]));
     args.extend(strings(&DIFF_FLAGS));
     args.extend([format!("{base}...{head}"), "--".into()]);
     output(root, "git", &args).ok()
