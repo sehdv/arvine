@@ -9,6 +9,7 @@ pub mod git;
 pub mod ipc;
 pub mod osc;
 pub mod pane_io;
+pub mod pr_files;
 pub mod review;
 pub mod syntax;
 pub mod text_diff;

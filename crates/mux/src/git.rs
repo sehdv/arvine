@@ -532,7 +532,7 @@ pub fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Out
 }
 
 /// As above, keeping at most `cap` bytes of each pipe; the rest is read and thrown away.
-fn output_capped(cmd: &mut Command, limit: Duration, cap: u64) -> io::Result<Output> {
+pub(crate) fn output_capped(cmd: &mut Command, limit: Duration, cap: u64) -> io::Result<Output> {
     // Pipes are drained on threads so a full pipe cannot stall the child.
     fn drain(mut pipe: impl Read + Send + 'static, cap: u64) -> Receiver<io::Result<Vec<u8>>> {
         let (tx, rx) = mpsc::channel();

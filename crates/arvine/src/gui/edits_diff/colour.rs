@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn tabs_grow_and_marks_and_tokens_stay_on_their_characters() {
         // "é" and "日本" are 2 and 6 bytes long.
-        let source = line("\té\t日本 x", vec![3..10]);
+        let source = line("\té\t日本 x", std::iter::once(3..10).collect());
         let spans = [(1..3, Token::Keyword), (4..10, Token::Text)];
         let (text, runs) = paint(&source, &spans);
         assert_eq!(text, "    é    日本 x");
