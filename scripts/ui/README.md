@@ -23,6 +23,7 @@ border of the panes, scanning rows YMin..YMax (default 28..52); `-Y N` scans onl
 Separated by `;`. Coordinates are relative to the visible window frame, the same pixels as a `ui-shot` PNG.
 
 - `move X Y`: smooth move (12 steps) plus a 1 px jiggle; rejected (exit 2) when X,Y fall outside the window
+- `leave`: move the pointer just outside the window (hover only)
 - `down`, `up`: left button; `down` and the wheels abort (exit 3) if the window under the cursor is not the target
 - `wheel N`, `hwheel N`: vertical or horizontal wheel, also behind the foreground guard
 - `wait MS`
