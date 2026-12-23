@@ -106,7 +106,7 @@ pub fn select_all(lines: &[String]) -> Option<Selection> {
     ))
 }
 
-/// Cells the emulator gives a char: the same crate and clamp as `vt100`, so paint and
+/// Cells the emulator gives a char: the same crate and clamp as `alacritty_terminal`, so paint and
 /// selection stay on its grid. Combining marks take 0.
 pub fn cell_width(ch: char) -> usize {
     ch.width().unwrap_or(1).min(2)
@@ -164,6 +164,10 @@ mod tests {
             ('\u{2B50}', 2),
         ] {
             assert_eq!(cell_width(ch), width, "{ch:?}");
+            // The emulator fills a 6-cell row with exactly 6 of these cells.
+            let rows = arvine_pty::render_ansi_spans(format!("x{ch}abcdef").as_bytes(), 6, 2);
+            let cells: usize = rows[0][0].text.chars().map(cell_width).sum();
+            assert_eq!(cells, 6, "{ch:?}");
         }
         // Rocket, check, star and CJK before the pipe: it sits in column 8.
         assert_eq!(char_at_col("\u{1F680}\u{2705}\u{2B50}界|", 8), 4);

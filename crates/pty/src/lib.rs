@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use arvine_mux::osc::{OscEvent, OscParser};
 use arvine_mux::wake::Wake;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+
+mod emulator;
+use emulator::Emulator;
 
 pub const DEFAULT_SCROLLBACK_LINES: usize = 4000;
 
@@ -29,17 +32,6 @@ pub struct StyledSpan {
     pub underline: bool,
     pub dim: bool,
     pub inverse: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CellStyle {
-    fg: CellColor,
-    bg: CellColor,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    dim: bool,
-    inverse: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -84,24 +76,22 @@ pub struct ScreenSnapshot {
     pub alive: bool,
 }
 
+type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
 pub struct PtySession {
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: SharedWriter,
     child: Mutex<Box<dyn Child + Send + Sync>>,
-    parser: Arc<Mutex<vt100::Parser>>,
+    emulator: Arc<Mutex<Emulator>>,
     events: Arc<Mutex<Vec<OscEvent>>>,
     alive: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
-    max_scrollback: usize,
     exit: Mutex<Option<i32>>,
 }
 
 impl PtySession {
     pub fn spawn(config: PtyConfig) -> Result<Self, String> {
-        let nz_rows =
-            NonZeroU16::new(config.rows).ok_or_else(|| "pty rows must be >= 1".to_string())?;
-        let nz_cols =
-            NonZeroU16::new(config.cols).ok_or_else(|| "pty cols must be >= 1".to_string())?;
+        check_size(config.cols, config.rows)?;
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -140,7 +130,7 @@ impl PtySession {
             .map_err(|e| format!("spawn pty command '{program}': {e}"))?;
         drop(pair.slave);
 
-        let mut reader = pair
+        let reader = pair
             .master
             .try_clone_reader()
             .map_err(|e| format!("clone pty reader: {e}"))?;
@@ -150,74 +140,40 @@ impl PtySession {
                 .map_err(|e| format!("take pty writer: {e}"))?,
         ));
 
-        let max_scrollback = config.scrollback_lines;
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(
-            nz_rows,
-            nz_cols,
-            max_scrollback,
+        let emulator = Arc::new(Mutex::new(Emulator::new(
+            config.cols,
+            config.rows,
+            config.scrollback_lines,
         )));
         let events = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let generation = Arc::new(AtomicU64::new(1));
 
-        let parser_bg = Arc::clone(&parser);
-        let events_bg = Arc::clone(&events);
-        let alive_bg = Arc::clone(&alive);
-        let writer_bg = Arc::clone(&writer);
         let gen_bg = Arc::clone(&generation);
-        let wake_bg = config.wake.clone();
-        let ping = move || {
-            if let Some(w) = &wake_bg {
+        let wake = config.wake;
+        let changed = move || {
+            gen_bg.fetch_add(1, Ordering::Release);
+            if let Some(w) = &wake {
                 w.notify();
             }
         };
-
-        std::thread::spawn(move || {
-            let mut osc = OscParser::new();
-            let mut buf = vec![0u8; 65536];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        alive_bg.store(false, Ordering::SeqCst);
-                        gen_bg.fetch_add(1, Ordering::Release);
-                        ping();
-                        break;
-                    }
-                    Ok(n) => {
-                        let chunk = &buf[..n];
-                        let parsed = osc.feed(chunk);
-                        if !parsed.is_empty() {
-                            let mut q = events_bg.lock().unwrap_or_else(|e| e.into_inner());
-                            q.extend(parsed);
-                        }
-                        let (row, col) = {
-                            let mut vt = parser_bg.lock().unwrap_or_else(|e| e.into_inner());
-                            vt.process(chunk);
-                            vt.screen().cursor_position()
-                        };
-                        gen_bg.fetch_add(1, Ordering::Release);
-                        ping();
-                        // Answer CSI 6 n (Device Status Report) so Windows ConPTY & shells don't stall.
-                        if chunk.windows(4).any(|w| w == b"\x1b[6n") {
-                            let reply = format!("\x1b[{};{}R", row + 1, col + 1);
-                            let mut w = writer_bg.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = w.write_all(reply.as_bytes());
-                            let _ = w.flush();
-                        }
-                    }
-                }
-            }
-        });
+        spawn_reader(
+            reader,
+            Arc::clone(&writer),
+            Arc::clone(&emulator),
+            Arc::clone(&events),
+            Arc::clone(&alive),
+            changed,
+        );
 
         Ok(Self {
             master: Mutex::new(pair.master),
             writer,
             child: Mutex::new(child),
-            parser,
+            emulator,
             events,
             alive,
             generation,
-            max_scrollback,
             exit: Mutex::new(None),
         })
     }
@@ -236,8 +192,7 @@ impl PtySession {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
-        let nz_rows = NonZeroU16::new(rows).ok_or_else(|| "pty rows must be >= 1".to_string())?;
-        let nz_cols = NonZeroU16::new(cols).ok_or_else(|| "pty cols must be >= 1".to_string())?;
+        check_size(cols, rows)?;
         let master = self.master.lock().unwrap_or_else(|e| e.into_inner());
         master
             .resize(PtySize {
@@ -247,81 +202,53 @@ impl PtySession {
                 pixel_height: 0,
             })
             .map_err(|e| format!("resize pty: {e}"))?;
-        let mut vt = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        vt.screen_mut().set_size(nz_rows, nz_cols);
+        self.emulator().resize(cols, rows);
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
     pub fn scroll_up(&self, lines: usize) -> usize {
-        let mut vt = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        let next = vt
-            .screen()
-            .scrollback()
-            .saturating_add(lines)
-            .min(self.max_scrollback);
-        vt.screen_mut().set_scrollback(next);
-        let actual = vt.screen().scrollback();
+        let mut emu = self.emulator();
+        emu.scroll_up(lines);
         self.generation.fetch_add(1, Ordering::Release);
-        actual
+        emu.scrollback_offset()
     }
 
     pub fn scroll_down(&self, lines: usize) -> usize {
-        let mut vt = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        let next = vt.screen().scrollback().saturating_sub(lines);
-        vt.screen_mut().set_scrollback(next);
-        let actual = vt.screen().scrollback();
+        let mut emu = self.emulator();
+        emu.scroll_down(lines);
         self.generation.fetch_add(1, Ordering::Release);
-        actual
+        emu.scrollback_offset()
     }
 
     pub fn scroll_to_bottom(&self) {
-        let mut vt = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        if vt.screen().scrollback() != 0 {
-            vt.screen_mut().set_scrollback(0);
+        let mut emu = self.emulator();
+        if emu.scrollback_offset() != 0 {
+            emu.scroll_to_bottom();
             self.generation.fetch_add(1, Ordering::Release);
         }
     }
 
     /// True while a full-screen app (alternate screen) is running.
     pub fn in_alternate_screen(&self) -> bool {
-        let vt = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        vt.screen().alternate_screen()
+        self.emulator().alternate_screen()
     }
 
     /// True while the app has enabled bracketed paste mode (DECSET 2004).
     pub fn bracketed_paste(&self) -> bool {
-        let vt = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        vt.screen().bracketed_paste()
+        self.emulator().bracketed_paste()
     }
 
     pub fn scrollback_offset(&self) -> usize {
-        let vt = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        vt.screen().scrollback()
+        self.emulator().scrollback_offset()
     }
 
     pub fn snapshot(&self) -> ScreenSnapshot {
-        let vt = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        let screen = vt.screen();
-        let (nz_rows, nz_cols) = screen.size();
-        let rows = nz_rows.get();
-        let cols = nz_cols.get();
-        let (cursor_row, cursor_col) = screen.cursor_position();
-        let lines: Vec<String> = screen.rows(0, cols).collect();
-        let styled_lines = extract_styled_lines(screen);
-        let scrollback_offset = screen.scrollback();
-        let wrapped = (0..rows).map(|r| screen.row_wrapped(r)).collect();
-        ScreenSnapshot {
-            wrapped,
-            cols,
-            rows,
-            lines,
-            styled_lines,
-            cursor_row,
-            cursor_col,
-            scrollback_offset,
-            alive: self.alive.load(Ordering::SeqCst),
-        }
+        self.emulator().snapshot(self.is_alive())
+    }
+
+    fn emulator(&self) -> MutexGuard<'_, Emulator> {
+        self.emulator.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn drain_events(&self) -> Vec<OscEvent> {
@@ -348,40 +275,9 @@ impl PtySession {
     }
 
     /// Last `max_lines` lines of history plus screen, oldest first, trailing blanks
-    /// dropped. Restores the scroll offset and does not bump `generation`.
+    /// dropped. Keeps the scroll offset and does not bump `generation`.
     pub fn tail(&self, max_lines: usize) -> Vec<String> {
-        if max_lines == 0 {
-            return Vec::new();
-        }
-        let mut vt = self.parser.lock().unwrap_or_else(|e| e.into_inner());
-        let orig = vt.screen().scrollback();
-        let (nz_rows, nz_cols) = vt.screen().size();
-        let (rows, cols) = (nz_rows.get() as usize, nz_cols.get());
-        let mut out: Vec<String> = Vec::new();
-        if !vt.screen().alternate_screen() {
-            vt.screen_mut().set_scrollback(usize::MAX);
-            let mut off = vt.screen().scrollback();
-            while off > 0 {
-                vt.screen_mut().set_scrollback(off);
-                // At offset `off` only the first `off` visible rows are history.
-                out.extend(vt.screen().rows(0, cols).take(off.min(rows)));
-                off = off.saturating_sub(rows);
-            }
-            vt.screen_mut().set_scrollback(0);
-        }
-        let live_off = if vt.screen().alternate_screen() {
-            orig
-        } else {
-            0
-        };
-        vt.screen_mut().set_scrollback(live_off);
-        out.extend(vt.screen().rows(0, cols));
-        vt.screen_mut().set_scrollback(orig);
-        while out.last().is_some_and(|l| l.trim().is_empty()) {
-            out.pop();
-        }
-        let skip = out.len().saturating_sub(max_lines);
-        out.split_off(skip)
+        self.emulator().tail(max_lines)
     }
 }
 
@@ -393,114 +289,97 @@ impl Drop for PtySession {
     }
 }
 
-/// Pure helper for deterministic ANSI-to-styled-span tests.
-pub fn render_ansi_spans(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<StyledSpan>> {
-    let nz_rows = NonZeroU16::new(rows.max(1)).unwrap_or(NonZeroU16::MIN);
-    let nz_cols = NonZeroU16::new(cols.max(1)).unwrap_or(NonZeroU16::MIN);
-    let mut parser = vt100::Parser::new(nz_rows, nz_cols, 0);
-    parser.process(bytes);
-    extract_styled_lines(parser.screen())
+fn check_size(cols: u16, rows: u16) -> Result<(), String> {
+    match (cols, rows) {
+        (_, 0) => Err("pty rows must be >= 1".to_string()),
+        (0, _) => Err("pty cols must be >= 1".to_string()),
+        _ => Ok(()),
+    }
 }
 
-fn extract_styled_lines(screen: &vt100::Screen) -> Vec<Vec<StyledSpan>> {
-    let (nz_rows, nz_cols) = screen.size();
-    let rows = nz_rows.get();
-    let cols = nz_cols.get();
-    let mut out = Vec::with_capacity(usize::from(rows));
-
-    for row in 0..rows {
-        let mut spans: Vec<StyledSpan> = Vec::new();
-        let mut cur_style: Option<CellStyle> = None;
-        let mut cur_text = String::new();
-
-        // Find last non-default cell so we don't emit trailing empty default spaces.
-        let mut last_col: Option<u16> = None;
-        for col in (0..cols).rev() {
-            if let Some(cell) = screen.cell(row, col) {
-                let has_content = cell.has_contents()
-                    || cell.bgcolor() != vt100::Color::Default
-                    || cell.inverse();
-                if has_content {
-                    last_col = Some(col);
+/// Reads output until EOF, calling `changed` after each change. A second thread shows a
+/// synchronized update at its deadline, because the reader may be blocked by then; it sleeps
+/// until a deadline is sent and ends with the reader.
+fn spawn_reader(
+    mut reader: Box<dyn Read + Send>,
+    writer: SharedWriter,
+    emulator: Arc<Mutex<Emulator>>,
+    events: Arc<Mutex<Vec<OscEvent>>>,
+    alive: Arc<AtomicBool>,
+    changed: impl Fn() + Clone + Send + 'static,
+) {
+    let (deadline_tx, deadline_rx) = mpsc::channel::<Instant>();
+    {
+        let (writer, emulator, changed) = (writer.clone(), emulator.clone(), changed.clone());
+        std::thread::spawn(move || {
+            for deadline in deadline_rx {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                let replies = {
+                    let mut emu = emulator.lock().unwrap_or_else(|e| e.into_inner());
+                    // Ended already, or extended: then its new deadline is queued too.
+                    if emu.sync_deadline().is_none_or(|d| d > Instant::now()) {
+                        continue;
+                    }
+                    emu.flush_sync()
+                };
+                changed();
+                send_replies(&writer, &replies);
+            }
+        });
+    }
+    std::thread::spawn(move || {
+        let mut osc = OscParser::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    // Nobody is left to read the replies.
+                    let _ = emulator
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .flush_sync();
+                    alive.store(false, Ordering::SeqCst);
+                    changed();
                     break;
                 }
-            }
-        }
-
-        if let Some(end_col) = last_col {
-            for col in 0..=end_col {
-                let Some(cell) = screen.cell(row, col) else {
-                    continue;
-                };
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                let style = CellStyle {
-                    fg: vt_color_to_cell(cell.fgcolor()),
-                    bg: vt_color_to_cell(cell.bgcolor()),
-                    bold: cell.bold(),
-                    italic: cell.italic(),
-                    underline: cell.underline(),
-                    dim: cell.dim(),
-                    inverse: cell.inverse(),
-                };
-                let glyph = if cell.has_contents() {
-                    cell.contents()
-                } else {
-                    " "
-                };
-
-                if cur_style == Some(style) {
-                    cur_text.push_str(glyph);
-                } else {
-                    if let Some(prev) = cur_style.take() {
-                        if !cur_text.is_empty() {
-                            spans.push(StyledSpan {
-                                text: std::mem::take(&mut cur_text),
-                                fg: prev.fg,
-                                bg: prev.bg,
-                                bold: prev.bold,
-                                italic: prev.italic,
-                                underline: prev.underline,
-                                dim: prev.dim,
-                                inverse: prev.inverse,
-                            });
-                        }
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    let parsed = osc.feed(chunk);
+                    if !parsed.is_empty() {
+                        let mut q = events.lock().unwrap_or_else(|e| e.into_inner());
+                        q.extend(parsed);
                     }
-                    cur_style = Some(style);
-                    cur_text.push_str(glyph);
-                }
-            }
-            if let Some(prev) = cur_style {
-                if !cur_text.is_empty() {
-                    spans.push(StyledSpan {
-                        text: cur_text,
-                        fg: prev.fg,
-                        bg: prev.bg,
-                        bold: prev.bold,
-                        italic: prev.italic,
-                        underline: prev.underline,
-                        dim: prev.dim,
-                        inverse: prev.inverse,
-                    });
+                    let (replies, deadline) = {
+                        let mut emu = emulator.lock().unwrap_or_else(|e| e.into_inner());
+                        (emu.advance(chunk), emu.sync_deadline())
+                    };
+                    if let Some(deadline) = deadline {
+                        let _ = deadline_tx.send(deadline);
+                    }
+                    changed();
+                    send_replies(&writer, &replies);
                 }
             }
         }
-        out.push(spans);
-    }
-    out
+    });
 }
 
-fn vt_color_to_cell(color: vt100::Color) -> CellColor {
-    match color {
-        vt100::Color::Default => CellColor::Default,
-        vt100::Color::Rgb(r, g, b) => CellColor::Rgb(r, g, b),
-        vt100::Color::Idx(idx @ 0..16) => CellColor::Ansi(idx),
-        vt100::Color::Idx(idx) => {
-            let (r, g, b) = xterm256_to_rgb(idx);
-            CellColor::Rgb(r, g, b)
-        }
+/// Answers terminal queries. Call without the emulator lock: the write blocks while the program
+/// does not read.
+fn send_replies(writer: &SharedWriter, replies: &str) {
+    if replies.is_empty() {
+        return;
     }
+    let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = w.write_all(replies.as_bytes());
+    let _ = w.flush();
+}
+
+/// Pure helper for deterministic ANSI-to-styled-span tests.
+pub fn render_ansi_spans(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<StyledSpan>> {
+    let mut emu = Emulator::new(cols.max(1), rows.max(1), 0);
+    let _ = emu.advance(bytes);
+    emu.styled_lines()
 }
 
 /// Crisp modern dark-terminal 16-color ANSI palette.
@@ -849,5 +728,125 @@ mod batch_args_tests {
         assert!(check_batch_args("x.exe", &a(&["a&b", "\"q\""])).is_ok());
         assert!(check_batch_args("x.cmd", &a(&["hello world", "--flag-x", "héllo 日本"])).is_ok());
         assert!(check_batch_args("x.cmd", &[]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Blocks between chunks like a real pty; EOF once the sender is dropped.
+    struct Chunks(mpsc::Receiver<&'static [u8]>);
+
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let chunk = self.0.recv().unwrap_or_default();
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        output: mpsc::Sender<&'static [u8]>,
+        sent: Arc<Mutex<Vec<u8>>>,
+        emulator: Arc<Mutex<Emulator>>,
+        alive: Arc<AtomicBool>,
+        changes: Arc<AtomicU64>,
+    }
+
+    fn start() -> Fixture {
+        let (output, rx) = mpsc::channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let emulator = Arc::new(Mutex::new(Emulator::new(20, 2, 10)));
+        let alive = Arc::new(AtomicBool::new(true));
+        let changes = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&changes);
+        spawn_reader(
+            Box::new(Chunks(rx)),
+            Arc::new(Mutex::new(Box::new(Sink(Arc::clone(&sent))))),
+            Arc::clone(&emulator),
+            Arc::default(),
+            Arc::clone(&alive),
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        Fixture {
+            output,
+            sent,
+            emulator,
+            alive,
+            changes,
+        }
+    }
+
+    fn wait(limit_ms: u64, done: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_millis(limit_ms);
+        while Instant::now() < end {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done()
+    }
+
+    fn first_line(f: &Fixture) -> String {
+        f.emulator.lock().unwrap().snapshot(true).lines[0].clone()
+    }
+
+    #[test]
+    fn split_query_is_answered_once() {
+        let f = start();
+        f.output.send(b"\x1b[6").unwrap();
+        f.output.send(b"n").unwrap();
+        assert!(wait(5000, || !f.sent.lock().unwrap().is_empty()));
+        f.output.send(b"x").unwrap();
+        assert!(wait(5000, || f.changes.load(Ordering::SeqCst) == 3));
+        assert_eq!(*f.sent.lock().unwrap(), b"\x1b[1;1R");
+    }
+
+    #[test]
+    fn unfinished_update_appears_while_the_reader_is_blocked_then_stays_silent() {
+        let f = start();
+        f.output.send(b"\x1b[?2026hheld\x1b[6n").unwrap();
+        assert!(wait(500, || first_line(&f) == "held"));
+        assert!(wait(5000, || *f.sent.lock().unwrap() == b"\x1b[1;5R"));
+        // One change for the chunk, one for the flush, none after that.
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(f.changes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn eof_shows_held_output_and_ends_both_threads() {
+        let f = start();
+        f.output.send(b"\x1b[?2026hbye").unwrap();
+        drop(f.output);
+        assert!(wait(5000, || !f.alive.load(Ordering::SeqCst)));
+        let left = f.emulator;
+        assert_eq!(left.lock().unwrap().snapshot(true).lines[0], "bye");
+        assert!(wait(5000, || Arc::strong_count(&left) == 1));
+    }
+
+    #[test]
+    fn dropping_the_session_ends_its_threads() {
+        let session = PtySession::spawn(PtyConfig::default()).unwrap();
+        let emulator = Arc::clone(&session.emulator);
+        drop(session);
+        assert!(wait(10_000, || Arc::strong_count(&emulator) == 1));
     }
 }

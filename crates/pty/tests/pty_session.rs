@@ -6,7 +6,7 @@ use arvine_pty::{render_ansi_spans, CellColor, PtyConfig, PtySession};
 use tempfile::tempdir;
 
 #[test]
-fn pty_session_injects_env_and_captures_vt100_output() {
+fn pty_session_injects_env_and_captures_terminal_output() {
     let dir = tempdir().unwrap();
     let mut env = BTreeMap::new();
     env.insert("ARVINE_HOME".to_string(), "/tmp/arvine-home".to_string());
