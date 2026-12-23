@@ -7,27 +7,35 @@ use gpui::{
     HitboxBehavior, Image, ImageFormat, MouseExitEvent, MouseMoveEvent, Pixels, Point, Window,
 };
 
-use super::icons::SHEEN_PNG_BYTES;
+use super::icons::{SHEEN_LIGHT_PNG_BYTES, SHEEN_PNG_BYTES};
 
-/// Side of the sprite in physical pixels (assets/icons/sheen.png).
+/// Side of both sprites in physical pixels (assets/icons/sheen*.png).
 const SPRITE_PX: f32 = 392.0;
 
-static SPRITE: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    Arc::new(Image::from_bytes(
-        ImageFormat::PNG,
-        SHEEN_PNG_BYTES.to_vec(),
-    ))
-});
+static DARK_SPRITE: LazyLock<Arc<Image>> = LazyLock::new(|| png_image(SHEEN_PNG_BYTES));
+static LIGHT_SPRITE: LazyLock<Arc<Image>> = LazyLock::new(|| png_image(SHEEN_LIGHT_PNG_BYTES));
+
+fn png_image(bytes: &[u8]) -> Arc<Image> {
+    Arc::new(Image::from_bytes(ImageFormat::PNG, bytes.to_vec()))
+}
+
+fn sprite_for(light: bool) -> &'static Arc<Image> {
+    if light {
+        &LIGHT_SPRITE
+    } else {
+        &DARK_SPRITE
+    }
+}
 
 /// The highlight layer of a surface: add it as the first child, so content paints above it.
 /// `radius` is the surface's inner corner radius (its outer radius less the border).
-pub(super) fn sheen(radius: Pixels) -> Canvas<Hitbox> {
-    layer(false, radius)
+pub(super) fn sheen(radius: Pixels, light: bool) -> Canvas<Hitbox> {
+    layer(false, radius, light)
 }
 
 /// `sheen` for a surface that scrolls, where the layer's own bounds move with the content.
-pub(super) fn scroll_sheen(radius: Pixels) -> Canvas<Hitbox> {
-    layer(true, radius)
+pub(super) fn scroll_sheen(radius: Pixels, light: bool) -> Canvas<Hitbox> {
+    layer(true, radius, light)
 }
 
 /// Where the sprite lands, in logical pixels, to be centred on the pointer at 1:1 physical size.
@@ -44,7 +52,7 @@ fn needs_repaint(over: bool, lit: bool) -> bool {
     over || lit
 }
 
-fn layer(scrolls: bool, radius: Pixels) -> Canvas<Hitbox> {
+fn layer(scrolls: bool, radius: Pixels, light: bool) -> Canvas<Hitbox> {
     canvas(
         move |bounds, window: &mut Window, _| {
             // A scroll container's content mask is the surface itself.
@@ -58,7 +66,7 @@ fn layer(scrolls: bool, radius: Pixels) -> Canvas<Hitbox> {
         move |_, hitbox, window, cx| {
             let lit = window.is_window_hovered() && hitbox.is_hovered(window);
             if lit {
-                if let Some(sprite) = SPRITE.clone().use_render_image(window, cx) {
+                if let Some(sprite) = sprite_for(light).clone().use_render_image(window, cx) {
                     let area = sprite_bounds(window.mouse_position(), window.scale_factor());
                     // A failed upload only loses the decoration.
                     let _ = window.paint_image(
@@ -114,18 +122,46 @@ mod tests {
     }
 
     #[test]
-    fn sprite_alpha_follows_the_falloff_without_a_square_edge() {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(SHEEN_PNG_BYTES));
+    fn each_theme_gets_its_own_sprite() {
+        assert_eq!(sprite_for(false).bytes(), SHEEN_PNG_BYTES);
+        assert_eq!(sprite_for(true).bytes(), SHEEN_LIGHT_PNG_BYTES);
+    }
+
+    /// RGBA pixels of a sprite, after checking its size.
+    fn pixels(bytes: &[u8]) -> Vec<u8> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::EXPAND);
         let mut reader = decoder.read_info().expect("header");
         let mut data = vec![0; reader.output_buffer_size().expect("size")];
         let info = reader.next_frame(&mut data).expect("pixels");
         let side = SPRITE_PX as usize;
         assert_eq!((info.width as usize, info.height as usize), (side, side));
+        assert_eq!(data.len(), side * side * 4, "RGBA");
+        data
+    }
+
+    #[test]
+    fn light_sprite_is_orange_in_every_pixel() {
+        for pixel in pixels(SHEEN_LIGHT_PNG_BYTES).chunks_exact(4) {
+            assert_eq!(pixel[..3], [0xf7, 0x63, 0x0c]);
+        }
+    }
+
+    #[test]
+    fn sprite_alpha_follows_the_falloff_without_a_square_edge() {
+        check_falloff(SHEEN_PNG_BYTES, 0.038);
+        check_falloff(SHEEN_LIGHT_PNG_BYTES, 0.05);
+    }
+
+    fn check_falloff(bytes: &[u8], peak: f32) {
+        let data = pixels(bytes);
+        let side = SPRITE_PX as usize;
         let alpha = |x: usize, y: usize| data[(y * side + x) * 4 + 3];
         let mid = side / 2;
-        assert!((9..=10).contains(&alpha(mid, mid)), "peak is 0.038");
-        assert!((3..=4).contains(&alpha(mid + 130, mid)), "peak / e");
+        let near = |got: u8, want: f32| (f32::from(got) - want).abs() <= 1.0;
+        assert!(near(alpha(mid, mid), peak * 255.0), "peak is {peak}");
+        let at_130 = peak * 255.0 / std::f32::consts::E;
+        assert!(near(alpha(mid + 130, mid), at_130), "peak / e");
         for i in 0..side {
             for (x, y) in [(i, 0), (i, side - 1), (0, i), (side - 1, i)] {
                 assert!(alpha(x, y) <= 1, "edge at {x},{y}");
@@ -135,7 +171,7 @@ mod tests {
         for y in 0..side {
             for x in 0..side {
                 let (dx, dy) = (x as f32 + 0.5 - mid as f32, y as f32 + 0.5 - mid as f32);
-                let want = 0.038 * 255.0 * (-(dx * dx + dy * dy) / (130.0 * 130.0)).exp();
+                let want = peak * 255.0 * (-(dx * dx + dy * dy) / (130.0 * 130.0)).exp();
                 let want = if want < 1.0 { 0.0 } else { want };
                 assert!((f32::from(alpha(x, y)) - want).abs() <= 1.0, "{x},{y}");
             }

@@ -193,7 +193,7 @@ impl ArvineView {
                     .flex()
                     .flex_col()
                     .gap(Space::sm())
-                    .child(sheen(Radius::lg() - px(1.)))
+                    .child(sheen(Radius::lg() - px(1.), t.light))
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(
                         MouseButton::Left,
@@ -497,7 +497,7 @@ impl ArvineView {
             .flex_col()
             .p(Space::sm())
             .gap(Space::xs())
-            .child(sheen(px(0.)))
+            .child(sheen(px(0.), t.light))
             .child(
                 div()
                     .px(Space::xs())
@@ -632,7 +632,7 @@ impl ArvineView {
             .items_center()
             .py(Space::sm())
             .gap(Space::xs())
-            .child(sheen(px(0.)))
+            .child(sheen(px(0.), t.light))
             .child(
                 div()
                     .id("compact-sidebar-scroll")

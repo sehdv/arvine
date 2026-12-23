@@ -119,7 +119,7 @@ impl ArvineView {
                         .flex()
                         .flex_col()
                         .gap(Space::sm())
-                        .child(sheen(Radius::lg() - px(1.)))
+                        .child(sheen(Radius::lg() - px(1.), t.light))
                         .child(
                             div()
                                 .text_color(t.text_primary())

@@ -675,7 +675,7 @@ impl ArvineView {
             .flex_col()
             .overflow_hidden()
             .text_xs()
-            .child(sheen(Radius::lg() - px(1.)))
+            .child(sheen(Radius::lg() - px(1.), t.light))
             .on_mouse_move(cx.listener(Self::peek_card_move))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
