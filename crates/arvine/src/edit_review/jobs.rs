@@ -161,14 +161,17 @@ pub fn run(job: Job, store: &EditStore) -> Done {
         Job::Compare { seq, target, path } => {
             let contents = store.contents(&target.id).map_err(|e| e.to_string());
             let sides = contents.and_then(|c| {
+                let disk = read_disk(&path)?;
                 let shown = target.seen.and_then(|s| s.content);
                 let old = match target.act {
                     // Never shown: all of the change is new to the user.
                     Act::Accept => shown.map_or(c.baseline, Arc::unwrap_or_clone),
                     Act::Reapply => c.baseline,
+                    // Refused for a change between edits, which the record already holds.
+                    Act::Reject if c.proposed.as_ref() == Some(&disk) => c.baseline,
                     _ => c.proposed.unwrap_or(c.baseline),
                 };
-                Ok((old, read_disk(&path)?))
+                Ok((old, disk))
             });
             let (diff, seen) = compared(sides);
             Done::Compared { seq, diff, seen }
@@ -378,7 +381,51 @@ fn main_repo(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Done;
+    use std::fs;
+    use std::time::Duration;
+
+    use arvine_mux::edits::{EditContext, EditStore};
+    use arvine_mux::text_diff::FileDiff;
+
+    use super::{run, Act, Done, Job, Target};
+
+    #[test]
+    fn a_later_change_is_compared_with_the_recorded_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EditStore::new(&dir.path().join("home"), Duration::from_secs(20));
+        let path = dir.path().join("a");
+        let context = EditContext {
+            agent: "agent".into(),
+            workspace: 1,
+            pane: 2,
+        };
+        fs::write(&path, "old\n").unwrap();
+        let id = store.begin_edit(&context, &path).unwrap();
+        fs::write(&path, "new\n").unwrap();
+        store.finish_edit(&context, &path).unwrap();
+        fs::write(&path, "new\nmine\n").unwrap();
+
+        let target = Target {
+            act: Act::Reject,
+            id,
+            name: "a".into(),
+            seen: None,
+        };
+        let job = Job::Compare {
+            seq: 0,
+            target,
+            path,
+        };
+        let Done::Compared {
+            diff: Ok(FileDiff::Text(text)),
+            ..
+        } = run(job, &store)
+        else {
+            panic!("no comparison");
+        };
+        // From the original it would be two lines added and one removed.
+        assert_eq!((text.added, text.removed), (1, 0));
+    }
 
     /// Keeps clippy's large_enum_variant quiet: a job result is moved by value.
     #[test]
