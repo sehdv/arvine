@@ -3,6 +3,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, Context, Div, MouseButton, MouseDownEvent, PathBuilder,
 };
 
+use super::sheen::sheen;
 use crate::gui::canvas::agent_breakdown;
 use crate::gui::tooltips::tip;
 use crate::gui::{feed_view, icons, ArvineView};
@@ -188,6 +189,7 @@ impl ArvineView {
                     .flex()
                     .flex_col()
                     .gap(Space::sm())
+                    .child(sheen())
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(
                         MouseButton::Left,
@@ -491,6 +493,7 @@ impl ArvineView {
             .flex_col()
             .p(Space::sm())
             .gap(Space::xs())
+            .child(sheen())
             .child(
                 div()
                     .px(Space::xs())
@@ -625,6 +628,7 @@ impl ArvineView {
             .items_center()
             .py(Space::sm())
             .gap(Space::xs())
+            .child(sheen())
             .child(
                 div()
                     .id("compact-sidebar-scroll")

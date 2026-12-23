@@ -3,6 +3,7 @@ use std::time::Instant;
 use arvine_mux::review::{PendingReview, ReviewMode};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window};
 
+use super::sheen::{scroll_sheen, sheen};
 use crate::gui::{icons, panels, tooltips, ArvineView, STATUS_BAR_PX};
 use crate::shortcuts::{leader_hint, leader_live};
 use crate::terminal_input::AppShortcut;
@@ -190,6 +191,7 @@ impl ArvineView {
             .justify_between()
             .text_xs()
             .text_color(t.text_muted())
+            .child(sheen())
             .child(
                 div()
                     .flex()
@@ -517,6 +519,7 @@ impl ArvineView {
             .gap(Space::md())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(scroll_sheen())
             .child(
                 div()
                     .pb(Space::xs())

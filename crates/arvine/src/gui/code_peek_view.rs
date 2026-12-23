@@ -8,6 +8,7 @@ use super::code_peek::{Action, CodePeekState};
 use super::code_peek_diff::{Cell, Change, FileView, Row};
 use super::icons;
 use super::panels::{sidebar_card, sidebar_tile};
+use super::sheen::scroll_sheen;
 use super::tooltips::tip;
 use super::ArvineView;
 use crate::theme::{Radius, Space, Theme};
@@ -255,7 +256,8 @@ impl ArvineView {
             .h_full()
             .overflow_y_scroll()
             .border_r_1()
-            .border_color(t.border());
+            .border_color(t.border())
+            .child(scroll_sheen());
         for review in &reviews {
             rail = rail.child(rail_review(state, review, t, cx));
         }

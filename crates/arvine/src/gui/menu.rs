@@ -2,6 +2,7 @@ use arvine_mux::review::ReviewMode;
 use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
+use super::sheen::{scroll_sheen, sheen};
 use crate::gui::icons;
 use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Section};
 use crate::gui::panels::render_arvine_mark;
@@ -275,6 +276,7 @@ impl ArvineView {
             .flex_row()
             .items_center()
             .justify_between()
+            .child(sheen())
             .child(
                 div()
                     .flex()
@@ -568,6 +570,7 @@ impl ArvineView {
             .flex_col()
             .gap(px(2.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(scroll_sheen())
             .child(
                 div()
                     .px(Space::sm())
@@ -793,6 +796,7 @@ impl ArvineView {
             .border_color(t.border_focus())
             .flex()
             .flex_col()
+            .child(sheen())
             .children(rows);
         beside_row(flyout)
     }

@@ -8,6 +8,7 @@ use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 use super::feed_view::{self, parse_feed_entries};
 use super::icons;
 use super::pane_header::HEADER_PX;
+use super::sheen::sheen;
 use super::tooltips::tip_shortcut;
 use super::ArvineView;
 use crate::gui::{MENUBAR_PX, STATUS_BAR_PX};
@@ -672,6 +673,7 @@ impl ArvineView {
             .flex_col()
             .overflow_hidden()
             .text_xs()
+            .child(sheen())
             .on_mouse_move(cx.listener(Self::peek_card_move))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

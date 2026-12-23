@@ -16,12 +16,16 @@ macro_rules! icons {
                 include_bytes!(concat!("../../assets/icons/", $file, ".svg")),
             ),)*
             (CODE_PEEK_PNG, include_bytes!("../../assets/icons/code-peek.png")),
+            ("icons/sheen.png", SHEEN_PNG_BYTES),
         ];
     };
 }
 
 /// Pre-coloured raster of `CODE_PEEK`.
 const CODE_PEEK_PNG: &str = "icons/code-peek.png";
+
+/// Pointer highlight sprite, painted by `gui/sheen.rs`.
+pub const SHEEN_PNG_BYTES: &[u8] = include_bytes!("../../assets/icons/sheen.png");
 
 icons! {
     ARROW_LEFT = "arrow-left",

@@ -20,6 +20,7 @@ mod rename;
 mod resize;
 mod ring;
 mod settings_overlay;
+mod sheen;
 mod terminal_element;
 mod tooltips;
 mod wiring;
