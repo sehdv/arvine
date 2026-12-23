@@ -12,6 +12,7 @@ use gpui::{
     Transformation, UniformListScrollHandle,
 };
 
+use super::code_peek_diff::visible;
 use super::code_peek_view::button;
 use super::edits::menu::open_label;
 use super::edits::{action_button, acts};
@@ -91,9 +92,9 @@ fn file_label(name: &str, status: &FileStatus) -> String {
     match status {
         FileStatus::Renamed { from } => {
             let old = from.rsplit(['/', '\\']).next().unwrap_or(from);
-            format!("{old} → {name}")
+            visible(&format!("{old} → {name}"))
         }
-        _ => name.into(),
+        _ => visible(name),
     }
 }
 
@@ -214,7 +215,7 @@ pub(super) fn folder_row(row: &TreeRow, t: Theme) -> Stateful<Div> {
     list_row(t, format!("edit-folder-{}", row.key), indent(row.depth))
         .child(chevron)
         .child(icons::icon(icon, 14., t.icon()))
-        .child(div().min_w(px(0.)).truncate().child(row.name.clone()))
+        .child(div().min_w(px(0.)).truncate().child(visible(&row.name)))
         .when(row.kind == NodeKind::Worktree, |el| {
             el.child(small(t, "worktree"))
         })
@@ -253,7 +254,7 @@ pub(super) fn file_cells_as<T>(
         .truncate()
         .text_color(color)
         .when(struck, |el| el.line_through())
-        .tooltip(tip(t, path))
+        .tooltip(tip(t, visible(&path)))
         .child(file_label(&row.name, &file.status));
     let count = |n: usize, sign: char, color: Rgba| {
         let text = div().flex_shrink_0().text_color(color);
@@ -547,6 +548,16 @@ mod tests {
             assert_eq!(file_label("new.rs", &status), "old.rs → new.rs");
         }
         assert_eq!(file_label("a.rs", &FileStatus::Deleted), "a.rs");
+    }
+
+    #[test]
+    fn both_names_of_a_rename_are_marked_once() {
+        // The held list hands over names that are marked already.
+        let marked = "a⟨U+202E⟩.rs";
+        for (from, name) in [("src/a\u{202e}.rs", "a\u{202e}.rs"), (marked, marked)] {
+            let status = FileStatus::Renamed { from: from.into() };
+            assert_eq!(file_label(name, &status), format!("{marked} → {marked}"));
+        }
     }
 
     #[test]
