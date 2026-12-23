@@ -82,7 +82,7 @@ pub enum Done {
     },
     Diff {
         archive: Option<String>,
-        entry: EditEntry,
+        entry: Box<EditEntry>,
         diff: Diff,
         /// The result side; None if the diff failed.
         seen: Option<Seen>,
@@ -137,7 +137,7 @@ pub fn run(job: Job, store: &EditStore) -> Done {
             let (diff, seen) = compared(sides.map(|s| (s.old, s.new)));
             Done::Diff {
                 archive,
-                entry,
+                entry: Box::new(entry),
                 diff,
                 seen,
                 live,
@@ -374,4 +374,16 @@ fn main_repo(root: &Path) -> Option<String> {
     let inside = git.parent().filter(|_| git.ends_with(".git"));
     let repo = inside.unwrap_or(git);
     Some(repo.file_name()?.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Done;
+
+    /// Keeps clippy's large_enum_variant quiet: a job result is moved by value.
+    #[test]
+    fn done_stays_small() {
+        let size = std::mem::size_of::<Done>();
+        assert!(size <= 300, "Done is {size} bytes");
+    }
 }
