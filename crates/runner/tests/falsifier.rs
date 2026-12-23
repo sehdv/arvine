@@ -198,6 +198,17 @@ fn no_builtin_serves_stale_content_after_a_rewrite() {
 
 fn copied_program(dir: &Path, name: &str) {
     let me = std::env::current_exe().expect("test binary");
+    // Unix: a write handle here can leak into another test's fork and make exec fail with ETXTBSY.
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("cp")
+            .arg(me)
+            .arg(dir.join(name))
+            .status()
+            .expect("cp");
+        assert!(status.success(), "cp failed: {status}");
+    }
+    #[cfg(not(unix))]
     fs::copy(me, dir.join(name)).expect("copy");
 }
 
