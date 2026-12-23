@@ -11,6 +11,7 @@ use arvine_mux::review::PendingReview;
 use gpui::{prelude::*, Context, ElementId, KeyDownEvent, Modifiers};
 
 use super::code_peek_view::button;
+use super::edits_diff::{Colours, DiffView};
 use super::settings_overlay::pending_files;
 use super::ArvineView;
 use crate::edit_review::{run, Act, Action, EditReview, Job, Tab};
@@ -41,6 +42,8 @@ pub(super) enum Opened {
 pub(super) struct Edits {
     pub view: PeekView,
     pub review: EditReview,
+    /// What is on screen of `review`; synced in `edits_changed`.
+    pub diff: DiffView,
     store: Arc<EditStore>,
     loads: Loads,
     queue: Queue,
@@ -53,6 +56,7 @@ impl Edits {
         Self {
             view: PeekView::default(),
             review: EditReview::new(prefs.auto_advance, prefs.keep_history),
+            diff: DiffView::default(),
             store: Arc::new(EditStore::new(home, LOCK_WAIT)),
             loads: Loads::default(),
             queue: Queue::default(),
@@ -234,9 +238,36 @@ impl ArvineView {
         }
     }
 
+    /// For clicks and keys.
     pub(super) fn on_edit_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.wiring.edits.diff.before(&action);
+        self.do_edit_action(action, cx);
+    }
+
+    pub(super) fn do_edit_action(&mut self, action: Action, cx: &mut Context<Self>) {
         let jobs = self.wiring.edits.review.handle(action);
         self.run_edit_jobs(jobs, cx);
+        self.edits_changed(cx);
+    }
+
+    /// Call after every change of the review state, so the rows on screen are never of a diff
+    /// other than the one an accept takes.
+    fn edits_changed(&mut self, cx: &mut Context<Self>) {
+        let edits = &mut self.wiring.edits;
+        for plain in edits.diff.sync(&edits.review) {
+            let (id, number) = (plain.id, plain.number);
+            let task = cx
+                .background_executor()
+                .spawn(async move { Colours::of(&plain.path, &plain.diff) });
+            cx.spawn(async move |view, cx| {
+                let colours = task.await;
+                let _ = view.update(cx, |this, cx| {
+                    this.wiring.edits.diff.coloured(&id, number, colours);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -321,7 +352,7 @@ impl ArvineView {
                     this.load_edits_after(wait, cx);
                 }
                 this.run_edit_jobs(jobs, cx);
-                cx.notify();
+                this.edits_changed(cx);
             });
         })
         .detach();
@@ -426,6 +457,67 @@ mod tests {
         assert!(matches!(queue.next(&id), Some(Job::Diff { .. })));
         assert!(queue.next(&id).is_none());
         assert!(queue.start(diff(mine)).is_some());
+    }
+
+    /// Syncs and says how many texts need colours.
+    fn sync(edits: &mut Edits) -> usize {
+        edits.diff.sync(&edits.review).len()
+    }
+
+    #[test]
+    fn a_reload_of_the_same_content_keeps_the_rows_and_new_content_replaces_them() {
+        let (dir, mut edits) = two_pending();
+        let id = edits.review.selected.clone().unwrap();
+        let number = |edits: &Edits| edits.review.loaded_diff(&id).unwrap().0;
+        assert_eq!((sync(&mut edits), sync(&mut edits)), (1, 0));
+        let first = number(&edits);
+        let entry = edits.review.pending.iter().find(|f| f.item.id == id);
+        let job = |entry: &EditEntry| Job::Diff {
+            archive: None,
+            entry: entry.clone(),
+            live: true,
+        };
+        let job = job(&entry.unwrap().item);
+        let again = run(job, &edits.store);
+        edits.review.finish(again);
+        assert_eq!((number(&edits), sync(&mut edits)), (first, 0));
+
+        fs::write(dir.path().join("repo/a"), "newer\n").unwrap();
+        drive(&mut edits, Action::Reload);
+        assert_ne!(number(&edits), first);
+        assert_eq!(sync(&mut edits), 1);
+    }
+
+    #[test]
+    fn the_whole_file_opens_and_closes_with_one_action() {
+        let (dir, mut edits) = two_pending();
+        let id = edits.review.selected.clone().unwrap();
+        // Two changes, so three folds.
+        let path = dir.path().join("repo/a");
+        drive(&mut edits, Action::Act(Act::Accept, id));
+        let lines = |marks: [usize; 2]| -> String {
+            let line = |i: usize| format!("{i}{}\n", if marks.contains(&i) { "!" } else { "" });
+            (0..60).map(line).collect()
+        };
+        fs::write(&path, lines([99, 99])).unwrap();
+        let context = EditContext {
+            agent: "agent".into(),
+            workspace: 1,
+            pane: 2,
+        };
+        edits.store.begin_edit(&context, &path).unwrap();
+        fs::write(&path, lines([20, 40])).unwrap();
+        edits.store.finish_edit(&path).unwrap();
+        drive(&mut edits, Action::Reload);
+        let file = edits.review.pending.iter().find(|f| f.path == "a");
+        let id = file.unwrap().item.id.clone();
+        drive(&mut edits, Action::Select(id.clone()));
+        let open = |edits: &Edits| edits.review.open_folds.get(&id).map_or(0, |o| o.len());
+        drive(&mut edits, Action::ToggleFold(id.clone(), 1));
+        for want in [3, 0, 3] {
+            drive(&mut edits, Action::ToggleWhole(id.clone()));
+            assert_eq!(open(&edits), want);
+        }
     }
 
     #[test]

@@ -6,10 +6,11 @@
 mod jobs;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use arvine_mux::edits::{Archive, Cleared, EditEntry, EditError, Fingerprint};
 use arvine_mux::file_tree::{tree_rows, FileStatus, NodeKind, TreeFile, TreeRow};
-use arvine_mux::text_diff::FileDiff;
+use arvine_mux::text_diff::{FileDiff, RowAt};
 
 pub use jobs::{run, Done, Job, Loaded, Seen};
 
@@ -76,6 +77,8 @@ pub enum Action {
     ToggleFolder(String),
     /// Opens or closes a fold of an entry's diff, or of the comparison while one is shown.
     ToggleFold(String, usize),
+    /// Opens all folds of the same diff, or closes them if all are open.
+    ToggleWhole(String),
     ToggleReviewAll,
     Act(Act, String),
     /// Conflict warning: show the entry against the disk.
@@ -118,7 +121,9 @@ pub enum Ask {
 pub struct Compare {
     pub target: Target,
     /// None while loading.
-    pub diff: Option<Diff>,
+    pub diff: Option<Arc<Diff>>,
+    /// See [`EditReview::loaded_diff`].
+    pub number: u64,
     pub open: HashSet<usize>,
     /// The disk side.
     seen: Option<Seen>,
@@ -149,7 +154,9 @@ pub struct Counts {
 struct Slot {
     /// Of the entry the diff was asked for.
     updated_ms: Option<u64>,
-    diff: Option<Diff>,
+    diff: Option<Arc<Diff>>,
+    /// Changes whenever `diff` is replaced.
+    number: u64,
     /// The result side of `diff`.
     seen: Option<Seen>,
     /// The result is taken from the disk, where a change leaves no trace in the entry.
@@ -216,7 +223,18 @@ impl EditReview {
 
     /// None while loading.
     pub fn diff(&self, id: &str) -> Option<&Diff> {
-        self.diffs.get(id)?.diff.as_ref()
+        self.loaded_diff(id).map(|(_, diff)| &**diff)
+    }
+
+    /// The diff with a number that no other loaded diff has or had.
+    pub fn loaded_diff(&self, id: &str) -> Option<(u64, &Arc<Diff>)> {
+        let slot = self.diffs.get(id)?;
+        Some((slot.number, slot.diff.as_ref()?))
+    }
+
+    /// Some entries could not be read, so an empty list does not mean that nothing is left.
+    pub fn incomplete(&self) -> bool {
+        self.load_error.is_some() || self.skipped > 0
     }
 
     pub fn status(&self) -> Vec<String> {
@@ -250,11 +268,31 @@ impl EditReview {
                 Vec::new()
             }
             Action::ToggleFold(id, fold) => {
-                let open = match &mut self.compare {
-                    Some(compare) => &mut compare.open,
-                    None => self.open_folds.entry(id).or_default(),
+                toggle(self.open(id), fold);
+                Vec::new()
+            }
+            Action::ToggleWhole(id) => {
+                let diff = match &self.compare {
+                    Some(compare) => compare.diff.as_deref(),
+                    None => self.diff(&id),
                 };
-                toggle(open, fold);
+                let Some(Ok(FileDiff::Text(text))) = diff else {
+                    return Vec::new();
+                };
+                let folds = text.layout(&HashSet::new());
+                let folds: HashSet<usize> = folds
+                    .into_iter()
+                    .filter_map(|row| match row {
+                        RowAt::Fold { id, .. } => Some(id),
+                        RowAt::Pair(_) => None,
+                    })
+                    .collect();
+                let open = self.open(id);
+                *open = if folds.is_subset(open) {
+                    HashSet::new()
+                } else {
+                    folds
+                };
                 Vec::new()
             }
             Action::ToggleReviewAll => {
@@ -324,11 +362,16 @@ impl EditReview {
                 seen,
                 live,
             } => {
+                let number = self.next_seq();
                 let shown = self.archive.as_ref().map(|a| &a.id) == archive.as_ref();
                 let slot = self.diffs.get_mut(&entry.id).filter(|_| shown);
                 if let Some(slot) = slot.filter(|s| s.updated_ms == Some(entry.updated_ms)) {
-                    slot.diff = Some(diff);
-                    slot.seen = seen;
+                    // Read again and still the same: what is drawn, coloured and seen stays.
+                    if seen.is_none() || slot.seen != seen {
+                        slot.diff = Some(Arc::new(diff));
+                        slot.number = number;
+                        slot.seen = seen;
+                    }
                     slot.live |= live;
                 }
                 Vec::new()
@@ -358,8 +401,10 @@ impl EditReview {
                 self.settled()
             }
             Done::Compared { seq, diff, seen } => {
+                let number = self.next_seq();
                 if let Some(compare) = self.compare.as_mut().filter(|c| c.seq == seq) {
-                    compare.diff = Some(diff);
+                    compare.diff = Some(Arc::new(diff));
+                    compare.number = number;
                     compare.seen = seen;
                 }
                 Vec::new()
@@ -424,6 +469,14 @@ impl EditReview {
         self.compare = None;
     }
 
+    /// The open folds of an entry's diff, or of the comparison while one is shown.
+    fn open(&mut self, id: String) -> &mut HashSet<usize> {
+        match &mut self.compare {
+            Some(compare) => &mut compare.open,
+            None => self.open_folds.entry(id).or_default(),
+        }
+    }
+
     fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
@@ -458,8 +511,9 @@ impl EditReview {
         for entry in entries {
             let slot = self.diffs.entry(entry.id.clone()).or_default();
             let current = slot.updated_ms == Some(entry.updated_ms);
-            let unsure =
-                matches!(slot.diff, Some(Err(_))) || slot.live || !entry.agent_version_known();
+            let unsure = matches!(slot.diff.as_deref(), Some(Err(_)))
+                || slot.live
+                || !entry.agent_version_known();
             if current && !(again && unsure) {
                 continue;
             }
@@ -619,6 +673,7 @@ impl EditReview {
         self.compare = Some(Compare {
             target: target.clone(),
             diff: None,
+            number: 0,
             open: HashSet::new(),
             seen: None,
             seq,

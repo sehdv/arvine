@@ -51,6 +51,19 @@ pub enum Row {
     },
 }
 
+/// Where a row of the folded layout takes its content from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAt {
+    /// Index for [`TextDiff::pair`].
+    Pair(usize),
+    /// Hides `lines` pairs from `start` on.
+    Fold {
+        id: usize,
+        start: usize,
+        lines: usize,
+    },
+}
+
 #[derive(Debug)]
 pub struct TextDiff {
     pub added: usize,
@@ -139,6 +152,23 @@ fn equal(
 impl TextDiff {
     /// All rows, with unchanged stretches folded unless their id is in `open`.
     pub fn rows(&self, open: &HashSet<usize>) -> Vec<Row> {
+        let row = |at| match at {
+            RowAt::Pair(i) => self.all.get(i).cloned(),
+            RowAt::Fold { id, lines, .. } => Some(Row::Fold { id, lines }),
+        };
+        self.layout(open).into_iter().filter_map(row).collect()
+    }
+
+    /// Old line, new line and whether they differ.
+    pub fn pair(&self, index: usize) -> Option<(Option<&Line>, Option<&Line>, bool)> {
+        match self.all.get(index)? {
+            Row::Pair { old, new, changed } => Some((old.as_ref(), new.as_ref(), *changed)),
+            Row::Fold { .. } => None,
+        }
+    }
+
+    /// The rows of [`Self::rows`] without their content.
+    pub fn layout(&self, open: &HashSet<usize>) -> Vec<RowAt> {
         let changed = |row: &Row| matches!(row, Row::Pair { changed: true, .. });
         let mut rows = Vec::new();
         let mut id = 0;
@@ -149,14 +179,19 @@ impl TextDiff {
             let tail = if end < self.all.len() { CONTEXT } else { 0 };
             let hidden = run.len().saturating_sub(head + tail);
             if hidden < 2 || run.first().is_some_and(changed) {
-                rows.extend_from_slice(run);
+                rows.extend((start..end).map(RowAt::Pair));
             } else {
                 if open.contains(&id) {
-                    rows.extend_from_slice(run);
+                    rows.extend((start..end).map(RowAt::Pair));
                 } else {
-                    rows.extend(run.iter().take(head).cloned());
-                    rows.push(Row::Fold { id, lines: hidden });
-                    rows.extend(run.iter().skip(head + hidden).cloned());
+                    let first = start + head;
+                    rows.extend((start..first).map(RowAt::Pair));
+                    rows.push(RowAt::Fold {
+                        id,
+                        start: first,
+                        lines: hidden,
+                    });
+                    rows.extend((first + hidden..end).map(RowAt::Pair));
                 }
                 id += 1;
             }
@@ -491,6 +526,46 @@ mod tests {
         let opened = t.rows(&HashSet::from([1]));
         assert_eq!(folds(&opened), [(0, 0, 7), (27, 2, 7)]);
         assert_eq!(pairs(&open_all(&t)).len(), 40);
+    }
+
+    #[test]
+    fn the_layout_points_at_the_same_rows() {
+        let t = text_diff(&numbered(40, &[]), &numbered(40, &[11, 30]));
+        for open in [vec![], vec![1], vec![0, 1, 2]] {
+            let open = HashSet::from_iter(open);
+            let (rows, layout) = (t.rows(&open), t.layout(&open));
+            assert_eq!(rows.len(), layout.len());
+            // The next pair not covered yet: nothing is skipped or shown twice.
+            let mut next = 0;
+            for (row, at) in rows.iter().zip(layout) {
+                match (row, at) {
+                    (Row::Pair { old, new, changed }, RowAt::Pair(i)) => {
+                        let pair = (old.as_ref(), new.as_ref(), *changed);
+                        assert_eq!((t.pair(i), i), (Some(pair), next));
+                        next += 1;
+                    }
+                    (Row::Fold { id, lines }, at) => {
+                        let (id, lines) = (*id, *lines);
+                        let start = next;
+                        assert_eq!(at, RowAt::Fold { id, start, lines });
+                        next += lines;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!((next, t.pair(next)), (40, None));
+        }
+    }
+
+    #[test]
+    fn a_long_file_is_laid_out_quickly() {
+        let old = numbered(MAX_LINES, &[]);
+        let changed: Vec<usize> = (1..=MAX_LINES).step_by(20).collect();
+        let t = text_diff(&old, &numbered(MAX_LINES, &changed));
+        let started = Instant::now();
+        let all = t.layout(&(0..changed.len()).collect());
+        assert!(started.elapsed() < Duration::from_millis(900));
+        assert_eq!(all.len(), MAX_LINES);
     }
 
     #[test]
