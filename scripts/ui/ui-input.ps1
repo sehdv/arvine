@@ -98,6 +98,7 @@ foreach ($a in ($Actions -split ';')) {
     }
     'down'   { Assert-Foreground 3; Assert-CursorOnTarget; [UiIn]::mouse_event(2, 0, 0, 0, $z); Start-Sleep -Milliseconds 120 }
     'up'     { Assert-Foreground 3; [UiIn]::mouse_event(4, 0, 0, 0, $z); Start-Sleep -Milliseconds 150 }
+    'dblclick' { Assert-Foreground 3; Assert-CursorOnTarget; foreach ($f in 2, 4, 2, 4) { [UiIn]::mouse_event($f, 0, 0, 0, $z); Start-Sleep -Milliseconds 60 } }
     'wheel'  { Assert-Foreground 3; Assert-CursorOnTarget; [UiIn]::mouse_event(0x800, 0, 0, [int]$t[1], $z); Start-Sleep -Milliseconds 250 }
     'hwheel' { Assert-Foreground 3; Assert-CursorOnTarget; [UiIn]::mouse_event(0x1000, 0, 0, [int]$t[1], $z); Start-Sleep -Milliseconds 250 }
     'wait'   { Start-Sleep -Milliseconds ([int]$t[1]) }

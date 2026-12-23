@@ -25,6 +25,7 @@ Separated by `;`. Coordinates are relative to the visible window frame, the same
 - `move X Y`: smooth move (12 steps) plus a 1 px jiggle; rejected (exit 2) when X,Y fall outside the window
 - `leave`: move the pointer just outside the window (hover only)
 - `down`, `up`: left button; `down` and the wheels abort (exit 3) if the window under the cursor is not the target
+- `dblclick`: left double-click at the pointer, behind the same guards as `down`
 - `wheel N`, `hwheel N`: vertical or horizontal wheel, also behind the foreground guard
 - `wait MS`
 - `key CHORD`: modifiers `ctrl`, `shift`, `alt` then one key (letters, digits, enter, tab, esc, space,
