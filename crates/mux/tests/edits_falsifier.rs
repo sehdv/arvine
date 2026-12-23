@@ -422,7 +422,7 @@ fn two_panes_in_any_order_with_a_decision_between_lose_nothing() {
                 }
                 let disk = fs::read(&path).unwrap();
                 let shown = f.pending(&path).map(|id| f.store.contents(&id).unwrap());
-                let expected = (disk != baseline).then(|| EditContents {
+                let expected = (disk != baseline).then_some(EditContents {
                     baseline: Content::Bytes(baseline),
                     proposed: Some(Content::Bytes(disk)),
                 });
