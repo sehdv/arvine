@@ -58,7 +58,6 @@ icons! {
     SETTINGS = "settings",
     SIDEBAR = "panel-left",
     SOLID = "square",
-    SPARKLES = "sparkles",
     SPLIT_DOWN = "rows-2",
     SPLIT_RIGHT = "columns-2",
     SYNC = "arrow-left-right",
@@ -122,18 +121,9 @@ fn file_kind(path: &str) -> &'static str {
     }
 }
 
-/// The type icon shown before a file path, tinted by type.
+/// The type icon shown before a file path.
 pub fn file_icon(t: Theme, path: &str) -> Svg {
-    let kind = file_kind(path);
-    let color = match kind {
-        FILE_CODE => t.diff_hunk(),
-        FILE_TEXT => t.text_secondary(),
-        FILE_CONFIG | FOLDER => t.warm_yellow(0xff),
-        FILE_IMAGE => t.diff_add(),
-        FILE_SCRIPT => t.warm_orange(0xff),
-        _ => t.text_muted(),
-    };
-    icon(kind, 12.0, color)
+    icon(file_kind(path), 12.0, t.icon())
 }
 
 #[cfg(test)]
@@ -155,6 +145,21 @@ mod tests {
         let bytes = Assets.load(CODE_PEEK_PNG).expect("load").expect("embedded");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(bytes[16..24], [0, 0, 0, 64, 0, 0, 0, 64]);
+    }
+
+    #[test]
+    fn file_icons_of_every_kind_share_the_icon_tint() {
+        for light in [false, true] {
+            let mut t = Theme::from_frosted(false);
+            t.light = light;
+            for path in [
+                "a.rs", "a.md", "a.toml", "a.png", "a.lock", "a.sh", "a", "dir/",
+            ] {
+                let mut mark = file_icon(t, path);
+                let color = mark.style().text.color;
+                assert_eq!(color, Some(t.icon().into()), "{path}");
+            }
+        }
     }
 
     #[test]

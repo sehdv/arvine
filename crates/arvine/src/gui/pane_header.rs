@@ -165,15 +165,7 @@ impl ArvineView {
                                     window.focus(&this.focus_handle, cx);
                                 }),
                             )
-                            .child(icons::icon(
-                                icons::ZOOM,
-                                12.,
-                                if is_zoomed {
-                                    t.text_primary()
-                                } else {
-                                    t.text_muted()
-                                },
-                            )),
+                            .child(icons::icon(icons::ZOOM, 12., t.icon())),
                     )
                     .child(
                         div()
@@ -197,7 +189,7 @@ impl ArvineView {
                                     );
                                 }),
                             )
-                            .child(icons::icon(icons::SPLIT_RIGHT, 12., t.text_muted())),
+                            .child(icons::icon(icons::SPLIT_RIGHT, 12., t.icon())),
                     )
                     .child(
                         div()
@@ -221,7 +213,7 @@ impl ArvineView {
                                     );
                                 }),
                             )
-                            .child(icons::icon(icons::SPLIT_DOWN, 12., t.text_muted())),
+                            .child(icons::icon(icons::SPLIT_DOWN, 12., t.icon())),
                     )
                     .child(
                         div()
@@ -239,7 +231,7 @@ impl ArvineView {
                                     this.close_pane_or_workspace(ws_id, pid, window, cx);
                                 }),
                             )
-                            .child(icons::icon(icons::CLOSE, 12., t.text_muted())),
+                            .child(icons::icon(icons::CLOSE, 12., t.icon())),
                     ),
             )
             .into_any_element()

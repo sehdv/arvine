@@ -42,15 +42,7 @@ fn mode_row(
                 .flex_row()
                 .items_center()
                 .gap(Space::sm())
-                .child(icons::icon(
-                    icon,
-                    12.,
-                    if active {
-                        t.text_primary()
-                    } else {
-                        t.text_muted()
-                    },
-                ))
+                .child(icons::icon(icon, 12., t.icon()))
                 .child(
                     div()
                         .text_xs()
@@ -559,7 +551,7 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .child(icons::icon(icons::CLOSE, 12., t.text_muted())),
+                            .child(icons::icon(icons::CLOSE, 12., t.icon())),
                     ),
             )
             .child(self.view_section(cx));

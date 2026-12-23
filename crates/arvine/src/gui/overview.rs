@@ -166,7 +166,7 @@ fn clickable_section_header(
                 .flex_row()
                 .items_center()
                 .gap(Space::xs())
-                .child(icons::icon(spec.icon, 12., t.text_secondary()))
+                .child(icons::icon(spec.icon, 12., t.icon()))
                 .child(
                     div()
                         .text_xs()
@@ -387,7 +387,7 @@ impl ArvineView {
                                             );
                                         }),
                                     )
-                                    .child(icons::icon(icons::BRANCH, 12., t.text_muted()))
+                                    .child(icons::icon(icons::BRANCH, 12., t.icon()))
                                     .child(
                                         div()
                                             .flex_1()
@@ -717,7 +717,7 @@ impl ArvineView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(icons::icon(icons::ARROW_LEFT, 12., t.text_primary())),
+                                    .child(icons::icon(icons::ARROW_LEFT, 12., t.icon())),
                             )
                             .child(
                                 div()
@@ -744,7 +744,7 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .child(icons::icon(icons::CLOSE, 12., t.text_muted())),
+                            .child(icons::icon(icons::CLOSE, 12., t.icon())),
                     ),
             )
             .child(body)

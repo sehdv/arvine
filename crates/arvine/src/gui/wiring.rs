@@ -250,7 +250,7 @@ impl ArvineView {
                     .flex()
                     .items_center()
                     .gap(Space::xs())
-                    .child(icons::icon(icons::CHEVRON_RIGHT, 12., t.text_muted()))
+                    .child(icons::icon(icons::CHEVRON_RIGHT, 12., t.icon()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| this.open_review(id, cx)),

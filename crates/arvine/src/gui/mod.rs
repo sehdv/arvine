@@ -1298,7 +1298,7 @@ impl Render for ArvineView {
                         .flex()
                         .items_center()
                         .gap(Space::xs())
-                        .child(icons::icon(icons::PLUS, 14., t.text_primary()))
+                        .child(icons::icon(icons::PLUS, 14., t.icon()))
                         .child("New workspace"),
                 )
                 .child(format!(

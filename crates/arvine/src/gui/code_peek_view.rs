@@ -129,7 +129,7 @@ fn rail_review(
         let (mark, color) = match review.verdicts.get(&path) {
             Some(FileVerdict::Approved) => (icons::CHECK, t.diff_add()),
             Some(FileVerdict::Denied { .. }) => (icons::CLOSE, t.diff_del()),
-            None => (icons::DOT, t.text_muted()),
+            None => (icons::DOT, t.icon()),
         };
         let selected = state.selected.as_ref() == Some(&path);
         let name: SharedString = path.clone().into();
@@ -373,7 +373,7 @@ impl ArvineView {
                                 this.close_peek_tab(cx);
                             }),
                         )
-                        .child("x"),
+                        .child(icons::icon(icons::CLOSE, 12., t.icon())),
                 )
         };
         Some(entry.into_any_element())

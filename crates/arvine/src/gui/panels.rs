@@ -23,7 +23,7 @@ pub(super) fn render_arvine_mark(color: gpui::Rgba) -> gpui::AnyElement {
 
 /// Detailed layered-glass vector icon for the bottom-bar View settings button.
 pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement {
-    let (primary, muted, glass) = (t.text_primary(), t.text_muted(), t.glass_fill());
+    let (tint, glass) = (t.icon(), t.glass_fill());
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -49,7 +49,7 @@ pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement
             top.line_to(p(1.8, 5.4));
             top.close();
             if let Ok(path) = top.build() {
-                window.paint_path(path, primary);
+                window.paint_path(path, tint);
             }
 
             // Middle stacked glass layer.
@@ -58,16 +58,16 @@ pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement
             mid.line_to(p(8.0, 12.2));
             mid.line_to(p(14.2, 8.7));
             if let Ok(path) = mid.build() {
-                window.paint_path(path, primary);
+                window.paint_path(path, tint);
             }
 
-            // Bottom stacked glass layer (softer depth).
+            // Bottom stacked glass layer.
             let mut bot = PathBuilder::stroke(px(1.35));
             bot.move_to(p(1.8, 11.6));
             bot.line_to(p(8.0, 15.0));
             bot.line_to(p(14.2, 11.6));
             if let Ok(path) = bot.build() {
-                window.paint_path(path, muted);
+                window.paint_path(path, tint);
             }
         },
     )
@@ -218,7 +218,7 @@ impl ArvineView {
                                     .flex_row()
                                     .items_center()
                                     .gap(Space::sm())
-                                    .child(icons::icon(icons::SEARCH, 14., t.text_muted()))
+                                    .child(icons::icon(icons::SEARCH, 14., t.icon()))
                                     .child(
                                         div()
                                             .text_sm()
@@ -525,7 +525,7 @@ impl ArvineView {
                                     this.spawn_new_workspace(window, cx)
                                 }),
                             )
-                            .child(icons::icon(icons::PLUS, 12., t.text_primary())),
+                            .child(icons::icon(icons::PLUS, 12., t.icon())),
                     ),
             )
             .child(
@@ -600,7 +600,7 @@ impl ArvineView {
                                             this.close_workspace_by_id(ws_id, window, cx);
                                         }),
                                     )
-                                    .child("x"),
+                                    .child(icons::icon(icons::CLOSE, 12., t.icon())),
                             )
                     }))
                     .children(self.render_peek_entry(false, cx)),

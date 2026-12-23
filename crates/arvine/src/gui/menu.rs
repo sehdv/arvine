@@ -226,15 +226,7 @@ impl ArvineView {
                 })
                 .cursor_pointer()
                 .tooltip(tip_shortcut(t, label, shortcut))
-                .child(icons::icon(
-                    path,
-                    14.,
-                    if active {
-                        t.text_primary()
-                    } else {
-                        t.text_secondary()
-                    },
-                ))
+                .child(icons::icon(path, 14., t.icon()))
         };
         let (crumb, agent) = match active_ws {
             Some(w) => {
@@ -670,15 +662,7 @@ impl ArvineView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icons::icon(
-                                            path,
-                                            14.,
-                                            if live {
-                                                t.warm_orange(0xff)
-                                            } else {
-                                                t.text_muted()
-                                            },
-                                        )),
+                                        .child(icons::icon(path, 14., t.icon())),
                                 )
                                 .child(label)
                                 .when(live, |el| {
@@ -704,13 +688,13 @@ impl ArvineView {
                                     cx.notify();
                                 }
                             }))
-                            .child(icons::icon(icons::CHEVRON_RIGHT, 12., t.text_muted()))
+                            .child(icons::icon(icons::CHEVRON_RIGHT, 12., t.icon()))
                             .when(self.show_review_flyout, |el| {
                                 el.child(self.render_review_flyout(cx))
                             })
                         })
                         .when(matches!(item, MenuItem::NewWorktree), |el| {
-                            el.child(icons::icon(icons::CHEVRON_RIGHT, 12., t.text_muted()))
+                            el.child(icons::icon(icons::CHEVRON_RIGHT, 12., t.icon()))
                                 .when(self.worktree_input.is_some(), |el| {
                                     el.child(self.render_worktree_flyout())
                                 })
@@ -779,7 +763,7 @@ impl ArvineView {
                     }),
                 )
                 .child(div().w(px(14.)).when(t.review_mode == mode, |el| {
-                    el.child(icons::icon(icons::CHECK, 12., t.text_primary()))
+                    el.child(icons::icon(icons::CHECK, 12., t.icon()))
                 }))
                 .child(label)
         });

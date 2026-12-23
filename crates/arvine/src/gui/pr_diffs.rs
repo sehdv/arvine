@@ -363,7 +363,7 @@ impl ArvineView {
                     }),
                 )
                 .child(
-                    icons::icon(icons::CHEVRON_RIGHT, 10., t.text_muted())
+                    icons::icon(icons::CHEVRON_RIGHT, 10., t.icon())
                         .with_transformation(Transformation::rotate(chevron_angle(open))),
                 )
                 .child(icons::icon(
@@ -394,7 +394,7 @@ impl ArvineView {
                                 }
                             }),
                         )
-                        .child(icons::icon(icons::EXTERNAL, 12., t.text_muted())),
+                        .child(icons::icon(icons::EXTERNAL, 12., t.icon())),
                 );
             rows.push(header.into_any_element());
             if !open {
