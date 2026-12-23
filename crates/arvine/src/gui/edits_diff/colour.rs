@@ -77,13 +77,27 @@ fn marked_as_hidden(text: &str, i: usize, c: char) -> bool {
     let takes_selector = |c: Option<char>| {
         wide(c) || c.is_some_and(|c| c.is_ascii_digit() || matches!(c, '#' | '*'))
     };
+    // Emoji and skin tones, by block.
+    // shortcut: a joiner between two plain symbols of these blocks stays unmarked; take
+    // Unicode's emoji list if one ever hides there.
+    let emoji = |c: Option<char>| {
+        matches!(
+            c,
+            Some(
+                '\u{2194}'..='\u{2195}'
+                | '\u{2600}'..='\u{27bf}'
+                | '\u{2b00}'..='\u{2bff}'
+                | '\u{1f300}'..='\u{1faff}',
+            )
+        )
+    };
     let in_emoji = match c {
         '\u{200d}' => {
             let joins = match before.next() {
-                Some('\u{fe0f}') => takes_selector(before.next()),
-                c => wide(c),
+                Some('\u{fe0f}') => emoji(before.next()),
+                c => emoji(c),
             };
-            joins && wide(after)
+            joins && emoji(after)
         }
         '\u{fe0f}' => takes_selector(before.next()),
         _ => false,
@@ -251,6 +265,7 @@ mod tests {
             "❤\u{fe0f}",
             "❤\u{fe0f}\u{200d}🔥",
             "1\u{fe0f}⃣ #\u{fe0f} *\u{fe0f}",
+            "🙂\u{200d}↔\u{fe0f} 🐈\u{200d}⬛ ⛓\u{fe0f}\u{200d}💥 🧑\u{200d}\u{1fa70}",
         ] {
             assert_eq!(drawn(emoji), (emoji.into(), String::new()));
         }
@@ -264,6 +279,19 @@ mod tests {
             ("\u{fe0f}", "⟨U+FE0F⟩"),
         ] {
             assert_eq!(drawn(text).1, mark, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_joiner_after_a_selector_on_a_letter_or_keycap_base_is_marked() {
+        for base in ["é", "п", "密", "0", "1", "9", "#", "*"] {
+            let text = format!("{base}\u{fe0f}\u{200d}👩");
+            let shown = format!("{base}\u{fe0f}⟨U+200D⟩👩");
+            assert_eq!(drawn(&text), (shown, "⟨U+200D⟩".into()), "{text:?}");
+        }
+        // A joined pair of emoji stays whole, with and without the selector.
+        for emoji in ["❤\u{fe0f}\u{200d}🩹", "❤\u{200d}🩹"] {
+            assert_eq!(drawn(emoji), (emoji.into(), String::new()));
         }
     }
 
