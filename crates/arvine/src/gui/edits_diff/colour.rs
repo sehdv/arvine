@@ -69,16 +69,23 @@ impl Colours {
 }
 
 /// Whether `c`, at `i` of `text`, is drawn as its code point. Joiners and selectors that
-/// build an emoji are not.
+/// build an emoji are not, but a run of them is: it could hide data.
 fn marked_as_hidden(text: &str, i: usize, c: char) -> bool {
-    let before = text[..i].chars().next_back();
+    let mut before = text[..i].chars().rev();
     let after = text[i + c.len_utf8()..].chars().next();
-    let wide = |c: Option<char>| c.is_some_and(|c| !c.is_ascii());
+    let wide = |c: Option<char>| c.is_some_and(|c| !c.is_ascii() && !hidden_char(c));
+    let takes_selector = |c: Option<char>| {
+        wide(c) || c.is_some_and(|c| c.is_ascii_digit() || matches!(c, '#' | '*'))
+    };
     let in_emoji = match c {
-        '\u{200d}' => wide(before) && wide(after),
-        '\u{fe0f}' => {
-            wide(before) || before.is_some_and(|b| b.is_ascii_digit() || matches!(b, '#' | '*'))
+        '\u{200d}' => {
+            let joins = match before.next() {
+                Some('\u{fe0f}') => takes_selector(before.next()),
+                c => wide(c),
+            };
+            joins && wide(after)
         }
+        '\u{fe0f}' => takes_selector(before.next()),
         _ => false,
     };
     !in_emoji && hidden_char(c)
@@ -257,6 +264,34 @@ mod tests {
             ("\u{fe0f}", "⟨U+FE0F⟩"),
         ] {
             assert_eq!(drawn(text).1, mark, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn runs_of_joiners_and_selectors_are_marked() {
+        const J: &str = "⟨U+200D⟩";
+        const S: &str = "⟨U+FE0F⟩";
+        for (text, shown) in [
+            ("é\u{200d}\u{200d}é", format!("é{J}{J}é")),
+            ("é\u{200d}\u{200d}\u{200d}é", format!("é{J}{J}{J}é")),
+            // The first selector belongs to the character before it.
+            ("❤\u{fe0f}\u{fe0f}\u{fe0f}", format!("❤\u{fe0f}{S}{S}")),
+            ("❤\u{fe0f}\u{fe0f}\u{200d}🔥", format!("❤\u{fe0f}{S}{J}🔥")),
+            (
+                "é\u{200d}\u{fe0f}\u{200d}\u{fe0f}é",
+                format!("é{J}{S}{J}{S}é"),
+            ),
+            (
+                "é\u{fe0f}\u{200d}\u{fe0f}\u{200d}é",
+                format!("é\u{fe0f}{J}{S}{J}é"),
+            ),
+            ("a\u{fe0f}\u{200d}é", format!("a{S}{J}é")),
+            // Other invisible characters do not count as a neighbour.
+            ("é\u{200d}\u{200b}", format!("é{J}⟨U+200B⟩")),
+            ("\u{200b}\u{200d}é", format!("⟨U+200B⟩{J}é")),
+            ("\u{3164}\u{fe0f}", format!("⟨U+3164⟩{S}")),
+        ] {
+            assert_eq!(drawn(text).0, shown, "{text:?}");
         }
     }
 

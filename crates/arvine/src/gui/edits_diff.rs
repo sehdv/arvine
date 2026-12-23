@@ -9,8 +9,8 @@ use std::sync::Arc;
 use arvine_mux::file_tree::FileStatus;
 use arvine_mux::text_diff::{FileDiff, Line, LineEnd, RowAt, TextDiff};
 use gpui::{
-    div, font, point, prelude::*, px, uniform_list, AnyElement, App, Context, Div, Entity,
-    HighlightStyle, MouseButton, Rgba, ScrollEvent, SharedString, Stateful, StyledText,
+    div, font, pattern_slash, point, prelude::*, px, uniform_list, AnyElement, App, Context, Div,
+    Entity, HighlightStyle, MouseButton, Rgba, ScrollEvent, SharedString, Stateful, StyledText,
     UniformListScrollHandle, Window,
 };
 
@@ -54,7 +54,7 @@ fn question(ask: &Ask, state: &EditReview) -> Question {
                 }
             };
             Question {
-                title: "This file has changed",
+                title: "This file has changed.",
                 text: format!("{name} {differs}. Nothing has been written. {verb} {then}"),
                 confirm: format!("{verb} anyway"),
             }
@@ -131,6 +131,12 @@ impl Section {
         }
     }
 
+    /// Whether there are lines to compare and count, as far as is known yet.
+    fn has_lines(&self) -> bool {
+        let diff = self.diff.as_deref();
+        !matches!(diff, Some(Ok(FileDiff::Binary | FileDiff::TooLarge)))
+    }
+
     fn len(&self) -> usize {
         usize::from(self.head) + self.rows.len().max(1)
     }
@@ -189,6 +195,8 @@ pub(super) struct DiffView {
     /// The selection the rows were last scrolled to, or that scrolling made.
     followed: Option<String>,
     scroll: UniformListScrollHandle,
+    /// Of the list when it was last drawn; 0 before that.
+    height: f32,
     /// How far both halves are moved to the left.
     x: f32,
 }
@@ -327,6 +335,33 @@ impl DiffView {
         }
     }
 
+    /// Rows of the list. In review-all, blank ones let the last file reach the top.
+    fn rows(&self) -> usize {
+        let Some(last) = self.sections.last() else {
+            return 0;
+        };
+        let blank = match self.key {
+            Key::All => ((self.height / ROW).ceil() as usize).saturating_sub(last.len()),
+            Key::File(_) | Key::Compare(_) => 0,
+        };
+        last.first + last.len() + blank
+    }
+
+    /// Takes the height the list is drawn with. True if it is new: the list was laid out and its
+    /// position cut for the old one, so it has to be drawn again.
+    fn fit(&mut self, height: f32) -> bool {
+        if (height - self.height).abs() < 0.01 {
+            return false;
+        }
+        self.height = height;
+        let place = self.places.get(&self.key);
+        if let Some(y) = place.and_then(|p| self.y_of(p)) {
+            let handle = self.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(point(px(0.), px(-y)));
+        }
+        true
+    }
+
     fn y(&self) -> f32 {
         -f32::from(self.scroll.0.borrow().base_handle.offset().y)
     }
@@ -371,7 +406,7 @@ impl DiffView {
         let max = f32::from(self.scroll.0.borrow().base_handle.max_offset().y);
         let y = self.y();
         let before = self.places.get(&self.key).and_then(|p| self.y_of(p));
-        // At the end the wheel moves nothing, so a file selected down there stays selected.
+        // The note of a loading file can be too short to reach the kept position.
         if (before.unwrap_or(0.).min(max) - y).abs() < 0.01 {
             return None;
         }
@@ -399,12 +434,13 @@ impl DiffView {
     fn row(&self, row: usize, t: Theme, cx: &mut Context<ArvineView>) -> Div {
         let out = div().w_full().h(px(ROW)).flex().items_center();
         let muted = |text: String| div().text_color(t.text_muted()).child(text);
-        let Some((section, row)) = self.at(row) else {
+        // Blank rows count as the last file's, past its end.
+        let Some((section, row)) = self.at(row).filter(|(s, row)| *row < s.len()) else {
             return out;
         };
         let content = match (row.checked_sub(usize::from(section.head)), &section.file) {
             (Some(content), _) => content,
-            (None, Some(file)) => return head(out, file, t, cx),
+            (None, Some(file)) => return head(out, file, section.has_lines(), t, cx),
             (None, None) => return out,
         };
         match section.rows.get(content) {
@@ -459,7 +495,8 @@ impl DiffView {
             .flex()
             .when(is_new, |el| el.border_l_1().border_color(t.border()));
         let Some((line, (text, runs))) = painted else {
-            return out.bg(t.text_muted().alpha(0.07));
+            // 1 + 4 pixels fit a row's height, so the lines go on from row to row.
+            return out.bg(pattern_slash(t.text_muted().alpha(0.13), 1., 4.));
         };
         let (tint, strong) = if is_new {
             (t.diff_add_bg(), t.diff_add().alpha(0.34))
@@ -522,7 +559,7 @@ impl DiffView {
                 .filter(|_| !review.review_all)
                 .and_then(|section| {
                     let file = section.file.as_ref()?;
-                    Some(title(file, t).min_w(px(0.)))
+                    Some(title(file, section.has_lines(), t).min_w(px(0.)))
                 }),
         );
         if review.review_all {
@@ -644,8 +681,8 @@ fn pill(
         }))
 }
 
-/// Type icon, path in the colour of its status, and counts.
-fn title(file: &File, t: Theme) -> Div {
+/// Type icon, path in the colour of its status, and counts if it has lines.
+fn title(file: &File, lines: bool, t: Theme) -> Div {
     let (path, colour) = match &file.status {
         FileStatus::Added => (file.path.clone(), t.diff_add()),
         FileStatus::Modified => (file.path.clone(), t.warm_orange(0xff)),
@@ -666,12 +703,14 @@ fn title(file: &File, t: Theme) -> Div {
                 .text_color(colour)
                 .child(path),
         )
-        .child(count(t.diff_add(), format!("+{}", file.added)))
-        .child(count(t.diff_del(), format!("-{}", file.removed)))
+        .when(lines, |el| {
+            el.child(count(t.diff_add(), format!("+{}", file.added)))
+                .child(count(t.diff_del(), format!("-{}", file.removed)))
+        })
 }
 
 /// The row that starts a file in review-all.
-fn head(row: Div, file: &File, t: Theme, cx: &mut Context<ArvineView>) -> Div {
+fn head(row: Div, file: &File, lines: bool, t: Theme, cx: &mut Context<ArvineView>) -> Div {
     let id = &file.item.id;
     let buttons = [Act::Reject, Act::Accept].map(|act| {
         let action = Action::Act(act, id.clone());
@@ -683,7 +722,7 @@ fn head(row: Div, file: &File, t: Theme, cx: &mut Context<ArvineView>) -> Div {
         .bg(t.bg_header())
         .border_b_1()
         .border_color(t.border())
-        .child(title(file, t).flex_1().min_w(px(0.)))
+        .child(title(file, lines, t).flex_1().min_w(px(0.)))
         .children(buttons)
 }
 
@@ -735,12 +774,15 @@ impl ArvineView {
             edits.diff.x = edits.diff.x.min(edits.diff.max_x(window));
         }
         let (view, review) = (&edits.diff, &edits.review);
-        let rows = view.sections.last().map_or(0, |s| s.first + s.len());
         let mut list = uniform_list(
             "edit-diff",
-            rows,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                let (t, view) = (this.theme, &this.wiring.edits.diff);
+            view.rows(),
+            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                let (t, view) = (this.theme, &mut this.wiring.edits.diff);
+                let bounds = view.scroll.0.borrow().base_handle.bounds();
+                if view.fit(bounds.size.height.into()) {
+                    cx.on_next_frame(window, |_, _, cx| cx.notify());
+                }
                 range.map(|row| view.row(row, t, cx)).collect()
             }),
         );
@@ -752,7 +794,10 @@ impl ArvineView {
         } else {
             out.child(view.tool_line(review, t, cx))
         };
-        out.when(!review.review_all && review.compare.is_none(), |el| {
+        let columns = !review.review_all
+            && review.compare.is_none()
+            && view.sections.iter().all(Section::has_lines);
+        out.when(columns, |el| {
             let side = |name| div().flex_1().px(Space::md()).py(px(3.)).child(name);
             el.child(
                 div()
@@ -879,9 +924,16 @@ pub(super) fn render(state: &EditReview, t: Theme, cx: &mut Context<ArvineView>)
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::time::Duration;
+
+    use arvine_mux::edits::{EditContext, EditStore};
     use arvine_mux::text_diff::diff;
+    use tempfile::TempDir;
 
     use super::*;
+    use crate::edit_review::{run, Job};
 
     #[test]
     fn questions_say_what_happens_to_the_log() {
@@ -1020,5 +1072,227 @@ mod tests {
             assert_eq!(section.whole_label(), Some(label));
         }
         assert_eq!(Section::default().whole_label(), None);
+    }
+
+    #[test]
+    fn only_files_with_text_have_lines() {
+        for (content, lines) in [(&b"a\0b"[..], false), (b"a\n", true), (b"", true)] {
+            let section = Section {
+                diff: Some(Arc::new(Ok(diff(None, Some(content))))),
+                ..Section::default()
+            };
+            assert_eq!(section.has_lines(), lines, "{content:?}");
+        }
+        let large = Section {
+            diff: Some(Arc::new(Ok(FileDiff::TooLarge))),
+            ..Section::default()
+        };
+        assert!(!large.has_lines());
+        assert!(Section::default().has_lines());
+    }
+
+    /// Ten rows and a half.
+    const HEIGHT: f32 = 10.5 * ROW;
+
+    /// Review-all of new files "0", "1", ... with the given numbers of lines.
+    struct All {
+        dir: TempDir,
+        store: EditStore,
+        review: EditReview,
+        view: DiffView,
+        /// Diffs that are not loaded yet.
+        waiting: Vec<Job>,
+    }
+
+    impl All {
+        fn new(lengths: &[usize]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join("repo/.git")).unwrap();
+            let store = EditStore::new(&dir.path().join("home"), Duration::from_secs(2));
+            let context = EditContext {
+                agent: "agent".into(),
+                workspace: 1,
+                pane: 2,
+            };
+            for (i, &count) in lengths.iter().enumerate() {
+                let path = dir.path().join("repo").join(i.to_string());
+                store.begin_edit(&context, &path).unwrap();
+                fs::write(&path, numbered(count, 0)).unwrap();
+                store.finish_edit(&path).unwrap();
+            }
+            let mut all = Self {
+                dir,
+                store,
+                review: EditReview::new(true, true),
+                view: DiffView::default(),
+                waiting: Vec::new(),
+            };
+            all.act(Action::Reload);
+            all.act(Action::ToggleReviewAll);
+            all
+        }
+
+        /// Runs the action and its jobs, but leaves the diffs waiting.
+        fn act(&mut self, action: Action) {
+            self.view.before(&action);
+            let mut jobs = VecDeque::from(self.review.handle(action));
+            while let Some(job) = jobs.pop_front() {
+                if matches!(job, Job::Diff { .. }) {
+                    self.waiting.push(job);
+                } else {
+                    jobs.extend(self.review.finish(run(job, &self.store)));
+                }
+            }
+            self.view.sync(&self.review);
+        }
+
+        fn load(&mut self) {
+            for job in std::mem::take(&mut self.waiting) {
+                self.review.finish(run(job, &self.store));
+                self.view.sync(&self.review);
+            }
+        }
+
+        /// As the list does it: the position is cut to the rows, then the height is known.
+        fn draw(&mut self, height: f32) {
+            for _ in 0..2 {
+                let max = (self.view.rows() as f32 * ROW - height).max(0.);
+                let y = self.view.y().clamp(0., max);
+                let handle = self.view.scroll.0.borrow().base_handle.clone();
+                handle.set_offset(point(px(0.), px(-y)));
+                if !self.view.fit(height) {
+                    return;
+                }
+            }
+            panic!("the height did not settle");
+        }
+
+        /// Wheels to a row and draws.
+        fn wheel(&mut self, row: f32) {
+            let handle = self.view.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(point(px(0.), px(-row * ROW)));
+            if let Some(id) = self.view.scrolled() {
+                self.review.handle(Action::Select(id));
+                self.view.sync(&self.review);
+            }
+            self.draw(HEIGHT);
+        }
+
+        fn select(&mut self, path: &str) {
+            let file = self.review.pending.iter().find(|f| f.path == path);
+            self.act(Action::Select(file.unwrap().item.id.clone()));
+            self.draw(HEIGHT);
+        }
+
+        fn decide(&mut self, act: Act) {
+            let id = self.review.selected.clone().unwrap();
+            self.act(Action::Act(act, id));
+            self.draw(HEIGHT);
+        }
+
+        /// The file at the top, which must be the selected one, and the row of it there.
+        fn top(&self) -> (&str, f32) {
+            let place = self.view.place(self.view.y()).unwrap();
+            assert_eq!(self.review.selected.as_ref(), Some(&place.id));
+            let section = self.view.sections.iter().find(|s| s.id == place.id);
+            (&section.unwrap().path, place.row as f32 + place.part / ROW)
+        }
+    }
+
+    #[test]
+    fn the_file_after_a_decision_is_at_the_top() {
+        for act in [Act::Accept, Act::Reject] {
+            for (from, next) in [("1", "2"), ("3", "4"), ("4", "3")] {
+                let mut all = All::new(&[20, 3, 3, 3, 3]);
+                all.load();
+                all.select(from);
+                assert_eq!(all.top(), (from, 0.));
+                all.decide(act);
+                assert_eq!(all.top(), (next, 0.), "{act:?} {from}");
+                all.load();
+                all.draw(HEIGHT);
+                assert_eq!(all.top(), (next, 0.), "{act:?} {from}, loaded");
+            }
+        }
+    }
+
+    #[test]
+    fn every_file_can_be_decided_down_to_a_short_last_one() {
+        let mut all = All::new(&[1, 1, 1]);
+        all.load();
+        all.draw(HEIGHT);
+        for path in ["0", "1", "2"] {
+            assert_eq!(all.top(), (path, 0.));
+            all.decide(Act::Accept);
+        }
+        assert!(!all.review.review_all);
+        assert_eq!(all.view.rows(), 0);
+    }
+
+    #[test]
+    fn blank_rows_let_the_last_file_reach_the_top_and_no_further() {
+        for (last, blank) in [(1, 9), (8, 2), (10, 0), (30, 0)] {
+            let mut all = All::new(&[3, last]);
+            all.load();
+            let filled = 4 + 1 + last;
+            assert_eq!(all.view.rows(), filled);
+            all.draw(HEIGHT);
+            assert_eq!(all.view.rows(), filled + blank, "{last}");
+            all.wheel(1000.);
+            let end = (filled + blank) as f32 - HEIGHT / ROW;
+            assert!((all.view.y() / ROW - end).abs() < 0.01, "{last}");
+            assert_eq!(all.top().0, "1");
+        }
+        let mut one = view(Key::File("0".into()), &[40]);
+        one.fit(100. * ROW);
+        assert_eq!(one.rows(), one.sections[0].len());
+        one.key = Key::Compare("0".into());
+        assert_eq!(one.rows(), one.sections[0].len());
+    }
+
+    #[test]
+    fn the_selected_file_stays_at_the_top_when_the_height_changes() {
+        let mut all = All::new(&[20, 3, 3]);
+        all.load();
+        // Selected before the first layout.
+        all.select("2");
+        assert_eq!(all.top(), ("2", 0.));
+        for rows in [30.25, 4., 60., 10.5] {
+            all.draw(rows * ROW);
+            assert_eq!(all.top(), ("2", 0.), "{rows} rows");
+        }
+        all.wheel(22.5);
+        assert_eq!(all.top(), ("1", 1.5));
+        all.draw(60. * ROW);
+        assert_eq!(all.top(), ("1", 1.5));
+    }
+
+    #[test]
+    fn diffs_that_load_later_do_not_move_the_selected_file() {
+        let mut all = All::new(&[20, 3, 3, 3]);
+        all.draw(HEIGHT);
+        all.select("2");
+        assert_eq!(all.top(), ("2", 0.));
+        all.load();
+        all.draw(HEIGHT);
+        assert_eq!(all.top(), ("2", 0.));
+        all.act(Action::Reload);
+        all.load();
+        all.draw(HEIGHT);
+        assert_eq!(all.top(), ("2", 0.));
+    }
+
+    #[test]
+    fn a_question_title_ends_before_the_text_begins() {
+        let mut all = All::new(&[3]);
+        all.load();
+        fs::write(all.dir.path().join("repo/0"), "newer\n").unwrap();
+        all.decide(Act::Accept);
+        let conflict = all.review.ask.clone().unwrap();
+        assert!(matches!(conflict, Ask::Conflict(_)));
+        for ask in [conflict, Ask::Clear { pending: 1 }, Ask::DeleteArchives] {
+            let title = question(&ask, &all.review).title;
+            assert!(title.ends_with(['.', '?']), "{title}");
+        }
     }
 }
