@@ -350,7 +350,7 @@ impl ArvineView {
                             .flex_row()
                             .items_center()
                             .gap(Space::xs())
-                            .child(icons::icon(icons::DIFF, 14., t.text_primary()))
+                            .child(icons::icon(icons::DIFF, 14., t.icon()))
                             .child(div().text_sm().text_color(t.text_primary()).child("Git Diff"))
                             .child(
                                 div()
@@ -365,7 +365,7 @@ impl ArvineView {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(icons::icon(icons::BRANCH, 12., t.text_muted()))
+                                    .child(icons::icon(icons::BRANCH, 12., t.icon()))
                                     .child(branch.clone()),
                             )
                             .when(total_ins > 0 || total_del > 0, |el| {
@@ -415,7 +415,7 @@ impl ArvineView {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(icons::icon(icons::DIFF, 12., t.text_secondary()))
+                                    .child(icons::icon(icons::DIFF, 12., t.icon()))
                                     .child(format!("Changes ({})", files.len())),
                             )
                             .child(
@@ -446,7 +446,7 @@ impl ArvineView {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
-                                    .child(icons::icon(icons::PULL_REQUEST, 12., t.text_secondary()))
+                                    .child(icons::icon(icons::PULL_REQUEST, 12., t.icon()))
                                     .child(format!("PRs ({})", prs.len())),
                             ),
                     ),
@@ -529,7 +529,7 @@ impl ArvineView {
                                     .gap(px(4.))
                                     .text_size(px(10.))
                                     .text_color(t.text_muted())
-                                    .child(icons::icon(icons::EXTERNAL, 10., t.text_muted()))
+                                    .child(icons::icon(icons::EXTERNAL, 10., t.icon()))
                                     .child("Open"),
                                 ),
                         )
@@ -733,7 +733,7 @@ impl ArvineView {
                                                     icons::icon(
                                                         icons::FOLDER_OPEN,
                                                         12.,
-                                                        t.text_muted(),
+                                                        t.icon(),
                                                     )
                                                     .group_hover("diff-file-open", |s| {
                                                         s.text_color(t.text_primary())

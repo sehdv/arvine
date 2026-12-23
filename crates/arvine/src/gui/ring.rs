@@ -1,23 +1,10 @@
-//! The attention ring around a workspace logo, and the timer that pulses it.
-
-use std::time::Duration;
+//! Workspace status, drawn as a border on the logo tile.
 
 use arvine_mux::workspace::{NoticeKind, Workspace, WorkspaceId};
-use gpui::{div, prelude::*, px, Context, Div, Rgba, Task};
+use gpui::{Rgba, Styled};
 
 use super::ArvineView;
-use crate::theme::{Radius, Theme};
-
-/// About ten redraws a second.
-const PULSE_STEP: Duration = Duration::from_millis(100);
-const PULSE_STEPS: u8 = 16;
-
-#[derive(Default)]
-pub(super) struct Pulse {
-    phase: u8,
-    /// Alive only while a ring is on screen; dropping it stops the timer.
-    task: Option<Task<()>>,
-}
+use crate::theme::Theme;
 
 /// What a workspace's ring says, most urgent first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,13 +54,14 @@ impl WsStatus {
             Self::Idle => None,
         }
     }
-}
 
-/// Triangle wave between 1.0 and 0.4.
-fn pulse_alpha(phase: u8) -> f32 {
-    let step = phase % PULSE_STEPS;
-    let from_peak = step.min(PULSE_STEPS - step);
-    1.0 - 0.6 * f32::from(from_peak) / f32::from(PULSE_STEPS / 2)
+    /// `tile` with this status colour as a 2px inner edge; idle leaves it alone.
+    fn outline<E: Styled>(self, t: Theme, tile: E) -> E {
+        match self.color(t) {
+            Some(color) => tile.border_2().border_color(color),
+            None => tile,
+        }
+    }
 }
 
 impl ArvineView {
@@ -81,44 +69,9 @@ impl ArvineView {
         ws_status(ws, in_review.contains(&ws.id), self.is_streaming(ws))
     }
 
-    /// Runs the pulse timer only while a ring shows in a window that is on screen.
-    pub(super) fn sync_pulse(
-        &mut self,
-        workspaces: &[Workspace],
-        visible: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let in_review = self.workspaces_in_review();
-        let ringed = |ws| self.status_of(ws, &in_review) != WsStatus::Idle;
-        if !visible || !workspaces.iter().any(ringed) {
-            self.pulse = Pulse::default();
-        } else if self.pulse.task.is_none() {
-            self.pulse.task = Some(cx.spawn(async move |view, cx| loop {
-                cx.background_executor().timer(PULSE_STEP).await;
-                let ticked = view.update(cx, |this, cx| {
-                    this.pulse.phase = (this.pulse.phase + 1) % PULSE_STEPS;
-                    cx.notify();
-                });
-                if ticked.is_err() {
-                    break;
-                }
-            }));
-        }
-    }
-
-    /// `logo` inside its ring; idle keeps the same size with a clear border.
-    pub(super) fn ring(&self, status: WsStatus, logo: impl IntoElement) -> Div {
-        let color = status.color(self.theme).map(|c| Rgba {
-            a: pulse_alpha(self.pulse.phase),
-            ..c
-        });
-        div()
-            .flex_shrink_0()
-            .p(px(1.))
-            .rounded(Radius::sm())
-            .border_2()
-            .border_color(color.unwrap_or_default())
-            .child(logo)
+    /// `tile` with its status colour as a 2px inner edge; idle leaves it alone.
+    pub(super) fn ring<E: Styled>(&self, status: WsStatus, tile: E) -> E {
+        status.outline(self.theme, tile)
     }
 }
 
@@ -129,6 +82,7 @@ mod tests {
     use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 
     use super::*;
+    use crate::theme::{Appearance, UiPrefs};
 
     #[test]
     fn most_urgent_status_wins() {
@@ -151,10 +105,43 @@ mod tests {
     }
 
     #[test]
-    fn pulse_stays_visible_and_loops() {
-        assert_eq!(pulse_alpha(0), 1.0);
-        assert!((pulse_alpha(PULSE_STEPS / 2) - 0.4).abs() < 1e-6);
-        assert_eq!(pulse_alpha(PULSE_STEPS), pulse_alpha(0));
-        assert!((0..=u8::MAX).all(|p| (0.39..=1.0).contains(&pulse_alpha(p))));
+    fn outline_borders_every_status_but_idle() {
+        use WsStatus::{Finished, Idle, NeedsInput, Review, Working};
+        let border = |mut tile: gpui::Div| {
+            let style = tile.style();
+            (style.border_widths.clone(), style.border_color)
+        };
+        let own = || gpui::div().border_1().border_color(gpui::red());
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let t = Theme::from_prefs(UiPrefs {
+                appearance,
+                ..UiPrefs::default()
+            });
+            for status in [NeedsInput, Review, Finished, Working] {
+                let (widths, color) = border(status.outline(t, gpui::div()));
+                let px2 = Some(gpui::px(2.).into());
+                let edges = [widths.top, widths.right, widths.bottom, widths.left];
+                assert_eq!(edges, [px2; 4], "{status:?}");
+                assert_eq!(color, status.color(t).map(Into::into), "{status:?}");
+            }
+            assert_eq!(border(Idle.outline(t, gpui::div())), border(gpui::div()));
+            assert_eq!(border(Idle.outline(t, own())), border(own()));
+        }
+    }
+
+    #[test]
+    fn only_idle_has_no_colour_and_colours_are_solid() {
+        use WsStatus::{Finished, Idle, NeedsInput, Review, Working};
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let t = Theme::from_prefs(UiPrefs {
+                appearance,
+                ..UiPrefs::default()
+            });
+            assert_eq!(Idle.color(t), None);
+            for status in [NeedsInput, Review, Finished, Working] {
+                let color = status.color(t).expect("colour");
+                assert_eq!(color.a, 1.0, "{status:?}");
+            }
+        }
     }
 }

@@ -1,6 +1,9 @@
 use arvine_mux::workspace::{Workspace, WorkspaceId};
-use gpui::{canvas, div, point, prelude::*, px, Context, MouseButton, MouseDownEvent, PathBuilder};
+use gpui::{
+    canvas, div, point, prelude::*, px, Context, Div, MouseButton, MouseDownEvent, PathBuilder,
+};
 
+use super::sheen::sheen;
 use crate::gui::canvas::agent_breakdown;
 use crate::gui::tooltips::tip;
 use crate::gui::{feed_view, icons, ArvineView};
@@ -20,7 +23,7 @@ pub(super) fn render_arvine_mark(color: gpui::Rgba) -> gpui::AnyElement {
 
 /// Detailed layered-glass vector icon for the bottom-bar View settings button.
 pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement {
-    let (primary, muted, glass) = (t.text_primary(), t.text_muted(), t.glass_fill());
+    let (tint, glass) = (t.icon(), t.glass_fill());
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -46,7 +49,7 @@ pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement
             top.line_to(p(1.8, 5.4));
             top.close();
             if let Ok(path) = top.build() {
-                window.paint_path(path, primary);
+                window.paint_path(path, tint);
             }
 
             // Middle stacked glass layer.
@@ -55,16 +58,16 @@ pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement
             mid.line_to(p(8.0, 12.2));
             mid.line_to(p(14.2, 8.7));
             if let Ok(path) = mid.build() {
-                window.paint_path(path, primary);
+                window.paint_path(path, tint);
             }
 
-            // Bottom stacked glass layer (softer depth).
+            // Bottom stacked glass layer.
             let mut bot = PathBuilder::stroke(px(1.35));
             bot.move_to(p(1.8, 11.6));
             bot.line_to(p(8.0, 15.0));
             bot.line_to(p(14.2, 11.6));
             if let Ok(path) = bot.build() {
-                window.paint_path(path, muted);
+                window.paint_path(path, tint);
             }
         },
     )
@@ -97,6 +100,41 @@ pub(super) fn workspace_initials(name: &str) -> String {
     } else {
         out
     }
+}
+
+/// The sidebar card shared by workspace rows and the Code Peek entry.
+pub(super) fn sidebar_card(t: Theme, lit: bool) -> Div {
+    div()
+        .h(px(42.))
+        .flex_shrink_0()
+        .px(Space::sm())
+        .gap(Space::sm())
+        .rounded(Radius::md())
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .when(lit, |el| el.bg(t.bg_card_active()))
+        .hover(|s| s.bg(t.bg_card_active()))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .text_xs()
+        .text_color(t.text_primary())
+}
+
+fn workspaces_label(count: usize) -> String {
+    format!("Workspaces\u{2002}{count}")
+}
+
+/// The 24px logo tile on a sidebar card.
+pub(super) fn sidebar_tile(t: Theme) -> Div {
+    div()
+        .size(px(24.))
+        .flex_shrink_0()
+        .rounded(Radius::sm())
+        .bg(t.bg_card_active())
+        .flex()
+        .items_center()
+        .justify_center()
 }
 
 impl ArvineView {
@@ -155,6 +193,7 @@ impl ArvineView {
                     .flex()
                     .flex_col()
                     .gap(Space::sm())
+                    .child(sheen(Radius::lg() - px(1.), t.light))
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(
                         MouseButton::Left,
@@ -183,7 +222,7 @@ impl ArvineView {
                                     .flex_row()
                                     .items_center()
                                     .gap(Space::sm())
-                                    .child(icons::icon(icons::SEARCH, 14., t.text_muted()))
+                                    .child(icons::icon(icons::SEARCH, 14., t.icon()))
                                     .child(
                                         div()
                                             .text_sm()
@@ -458,6 +497,7 @@ impl ArvineView {
             .flex_col()
             .p(Space::sm())
             .gap(Space::xs())
+            .child(sheen(px(0.), t.light))
             .child(
                 div()
                     .px(Space::xs())
@@ -467,7 +507,7 @@ impl ArvineView {
                     .justify_between()
                     .text_xs()
                     .text_color(t.text_muted())
-                    .child(format!("{} workspaces", workspaces.len()))
+                    .child(workspaces_label(workspaces.len()))
                     .child(
                         div()
                             .id("ws-new")
@@ -489,7 +529,7 @@ impl ArvineView {
                                     this.spawn_new_workspace(window, cx)
                                 }),
                             )
-                            .child(icons::icon(icons::PLUS, 12., t.text_primary())),
+                            .child(icons::icon(icons::PLUS, 12., t.icon())),
                     ),
             )
             .child(
@@ -510,31 +550,9 @@ impl ArvineView {
                             Some(state) => format!("{} · {state}", ws.name),
                             None => ws.name.clone(),
                         };
-                        let branch = ws
-                            .git
-                            .as_ref()
-                            .and_then(|g| g.branch.clone())
-                            .or_else(|| ws.worktree_branch.clone());
-                        let diff_label = ws.git.as_ref().and_then(|g| {
-                            (g.insertions > 0 || g.deletions > 0)
-                                .then(|| format!("+{} -{}", g.insertions, g.deletions))
-                        });
-                        div()
-                            .px(Space::sm())
-                            .py(px(6.))
-                            .rounded(Radius::sm())
-                            .bg(if is_active {
-                                t.bg_card_active()
-                            } else {
-                                t.bg_card()
-                            })
-                            .border_1()
-                            .border_color(if is_active {
-                                t.border_focus()
-                            } else {
-                                t.border()
-                            })
-                            .cursor_pointer()
+                        let editing = matches!(&self.rename_edit, Some(e) if e.ws == ws_id);
+                        let label = self.sidebar_label(ws_id, &ws.name);
+                        sidebar_card(t, is_active)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -551,32 +569,18 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(Space::xs())
-                            .text_xs()
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
                                     .overflow_hidden()
                                     .flex()
-                                    .flex_row()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .gap(px(10.))
                                     .child(
                                         self.ring(
                                             status,
-                                            div()
-                                                .w(px(22.))
-                                                .h(px(22.))
-                                                .rounded(Radius::sm())
-                                                .bg(t.bg_base())
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
+                                            sidebar_tile(t)
                                                 .font_family("Consolas")
                                                 .text_size(px(10.))
                                                 .text_color(t.text_secondary())
@@ -585,71 +589,35 @@ impl ArvineView {
                                         .id(("ws-logo", ws_id))
                                         .tooltip(tip(t, logo_tip)),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .text_color(t.text_primary())
-                                                    .child(self.sidebar_label(ws_id, &ws.name)),
-                                            )
-                                            .when_some(agent_breakdown(ws), |el, agents| {
-                                                el.child(
-                                                    div()
-                                                        .text_size(px(10.))
-                                                        .text_color(t.text_muted())
-                                                        .child(agents),
-                                                )
-                                            }),
-                                    )
-                                    .when(is_active, |el| {
-                                        el.when_some(branch, |el, b| {
-                                            el.child(div().text_color(t.text_muted()).child(b))
-                                        })
-                                    }),
+                                    .child(div().flex_1().min_w(px(0.)).map(|el| {
+                                        if editing {
+                                            // Right-aligned overflow keeps the caret in view.
+                                            el.flex()
+                                                .justify_end()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(div().flex_shrink_0().mr_auto().child(label))
+                                        } else {
+                                            el.truncate().child(label)
+                                        }
+                                    })),
                             )
                             .child(
                                 div()
+                                    .id(("ws-close", ws_id))
                                     .flex_shrink_0()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(Space::xs())
-                                    .when_some(diff_label, |el, diff| {
-                                        el.child(
-                                            div()
-                                                .text_color(t.diff_add())
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.open_overview_page(
-                                                            crate::gui::overview::OverviewPage::Diff,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(diff),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(("ws-close", ws_id))
-                                            .px(px(3.))
-                                            .text_color(t.text_muted())
-                                            .cursor_pointer()
-                                            .tooltip(tip(t, "Close workspace".to_string()))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.close_workspace_by_id(ws_id, window, cx);
-                                                }),
-                                            )
-                                            .child("x"),
-                                    ),
+                                    .px(px(3.))
+                                    .text_color(t.text_muted())
+                                    .cursor_pointer()
+                                    .tooltip(tip(t, "Close workspace".to_string()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_workspace_by_id(ws_id, window, cx);
+                                        }),
+                                    )
+                                    .child(icons::icon(icons::CLOSE, 12., t.icon())),
                             )
                     }))
                     .children(self.render_peek_entry(false, cx)),
@@ -677,6 +645,7 @@ impl ArvineView {
             .items_center()
             .py(Space::sm())
             .gap(Space::xs())
+            .child(sheen(px(0.), t.light))
             .child(
                 div()
                     .id("compact-sidebar-scroll")
@@ -690,11 +659,8 @@ impl ArvineView {
                     .children(workspaces.iter().map(|ws| {
                         let ws_id = ws.id;
                         let is_active = Some(ws_id) == active_ws_id;
-                        let has_agent = ws.panes.values().any(|p| p.agent.is_some());
-                        let is_worktree = ws.worktree_branch.is_some();
                         let status = self.status_of(ws, &in_review);
                         let initials = workspace_initials(&ws.name);
-                        let micro_badge = has_agent.then_some(icons::SPARKLES);
                         let branch = ws
                             .git
                             .as_ref()
@@ -719,27 +685,20 @@ impl ArvineView {
 
                         let tile = div()
                             .id(("ws-compact", ws_id))
-                            .relative()
-                            .w(px(32.))
-                            .h(px(32.))
+                            .size(px(32.))
+                            .flex_shrink_0()
                             .rounded(Radius::sm())
                             .bg(if is_active {
                                 t.bg_card_active()
                             } else {
                                 t.bg_card()
                             })
-                            .border_1()
-                            .border_color(if is_active {
-                                t.border_focus()
-                            } else {
-                                t.border()
-                            })
                             .flex()
                             .items_center()
                             .justify_center()
                             .font_family("Consolas")
                             .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(if is_active {
                                 t.text_primary()
                             } else {
@@ -760,28 +719,7 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .child(initials)
-                            .when_some(micro_badge, |el, badge| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(1.))
-                                        .right(px(2.))
-                                        .child(icons::icon(badge, 9., t.text_muted())),
-                                )
-                            })
-                            .when(is_worktree, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(2.))
-                                        .left(px(2.))
-                                        .w(px(5.))
-                                        .h(px(5.))
-                                        .rounded(Radius::pill())
-                                        .bg(t.diff_add()),
-                                )
-                            });
+                            .child(initials);
                         self.ring(status, tile)
                     }))
                     .children(self.render_peek_entry(true, cx)),
@@ -792,7 +730,17 @@ impl ArvineView {
 
 #[cfg(test)]
 mod tests {
-    use super::workspace_initials;
+    use super::{workspace_initials, workspaces_label};
+
+    #[test]
+    fn workspaces_label_shows_the_count() {
+        for count in [0, 1, 12] {
+            assert_eq!(
+                workspaces_label(count),
+                format!("Workspaces\u{2002}{count}")
+            );
+        }
+    }
 
     #[test]
     fn workspace_initials_derives_two_letter_monograms() {

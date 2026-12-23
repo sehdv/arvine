@@ -8,6 +8,7 @@ use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 use super::feed_view::{self, parse_feed_entries};
 use super::icons;
 use super::pane_header::HEADER_PX;
+use super::sheen::sheen;
 use super::tooltips::tip_shortcut;
 use super::ArvineView;
 use crate::gui::{MENUBAR_PX, STATUS_BAR_PX};
@@ -48,13 +49,15 @@ impl Section {
     }
 }
 
-/// Every right-side panel starts below the pane headers (1px pane border + header), leaving
-/// them the same gap it leaves to the status bar.
+/// Every right-side panel leaves the same gap to the pane header line above, the pane border
+/// below and the pane border beside it.
 const PANEL_GAP_PX: f32 = 10.0;
-pub(super) const PANEL_TOP_PX: f32 = MENUBAR_PX + 1.0 + HEADER_PX + PANEL_GAP_PX;
-pub(super) const PANEL_BOTTOM_PX: f32 = STATUS_BAR_PX + PANEL_GAP_PX;
-
-pub(super) const PANEL_RIGHT_PX: f32 = 12.0;
+/// Panes are framed by this border, which sits between the header, status bar or window edge
+/// and the panel.
+const PANE_BORDER_PX: f32 = 1.0;
+pub(super) const PANEL_TOP_PX: f32 = MENUBAR_PX + PANE_BORDER_PX + HEADER_PX + PANEL_GAP_PX;
+pub(super) const PANEL_BOTTOM_PX: f32 = STATUS_BAR_PX + PANE_BORDER_PX + PANEL_GAP_PX;
+pub(super) const PANEL_RIGHT_PX: f32 = PANE_BORDER_PX + PANEL_GAP_PX;
 /// Pull requests listed before "Show all".
 pub(super) const PR_PREVIEW: usize = 3;
 
@@ -165,7 +168,7 @@ fn clickable_section_header(
                 .flex_row()
                 .items_center()
                 .gap(Space::xs())
-                .child(icons::icon(spec.icon, 12., t.text_secondary()))
+                .child(icons::icon(spec.icon, 12., t.icon()))
                 .child(
                     div()
                         .text_xs()
@@ -219,12 +222,36 @@ pub(super) fn hover_after_move(
     inside || *pinned
 }
 
+/// A click closes the panel only when what it asks for is already on screen;
+/// `same_subject` is false for another pane or a collapsed section.
+fn closes_panel(
+    mode: OverviewMode,
+    hovered: bool,
+    page: OverviewPage,
+    target: OverviewPage,
+    same_subject: bool,
+) -> bool {
+    overview_visible(mode, hovered) && page == target && same_subject
+}
+
 impl ArvineView {
     pub(super) fn open_overview_page(&mut self, target: OverviewPage, cx: &mut Context<Self>) {
-        if self.overview_mode == OverviewMode::Hidden
-            && self.overview_hover
-            && self.overview_page == target
-        {
+        self.show_overview_page(target, true, cx);
+    }
+
+    pub(super) fn show_overview_page(
+        &mut self,
+        target: OverviewPage,
+        same_subject: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if closes_panel(
+            self.overview_mode,
+            self.overview_hover,
+            self.overview_page,
+            target,
+            same_subject,
+        ) {
             self.overview_hover = false;
             self.overview_page = OverviewPage::Home;
         } else {
@@ -238,15 +265,18 @@ impl ArvineView {
 
     /// Opens the panel with `section` expanded, or closes it when that is already on screen.
     pub(super) fn open_overview_section(&mut self, section: Section, cx: &mut Context<Self>) {
-        if overview_visible(self.overview_mode, self.overview_hover)
-            && self.overview_page == OverviewPage::Home
-            && self.overview_expanded.remove(&section)
-        {
+        if closes_panel(
+            self.overview_mode,
+            self.overview_hover,
+            self.overview_page,
+            OverviewPage::Home,
+            self.overview_expanded.contains(&section),
+        ) {
+            self.overview_expanded.remove(&section);
             self.overview_hover = false;
         } else {
             self.overview_expanded.insert(section);
-            self.overview_hover = false; // open, never toggle shut
-            self.open_overview_page(OverviewPage::Home, cx);
+            self.show_overview_page(OverviewPage::Home, false, cx);
             self.overview_scroll
                 .scroll_to_top_of_item(section.home_child());
         }
@@ -386,7 +416,7 @@ impl ArvineView {
                                             );
                                         }),
                                     )
-                                    .child(icons::icon(icons::BRANCH, 12., t.text_muted()))
+                                    .child(icons::icon(icons::BRANCH, 12., t.icon()))
                                     .child(
                                         div()
                                             .flex_1()
@@ -672,6 +702,7 @@ impl ArvineView {
             .flex_col()
             .overflow_hidden()
             .text_xs()
+            .child(sheen(Radius::lg() - px(1.), t.light))
             .on_mouse_move(cx.listener(Self::peek_card_move))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -715,7 +746,7 @@ impl ArvineView {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(icons::icon(icons::ARROW_LEFT, 12., t.text_primary())),
+                                    .child(icons::icon(icons::ARROW_LEFT, 12., t.icon())),
                             )
                             .child(
                                 div()
@@ -742,7 +773,7 @@ impl ArvineView {
                                     cx.notify();
                                 }),
                             )
-                            .child(icons::icon(icons::CLOSE, 12., t.text_muted())),
+                            .child(icons::icon(icons::CLOSE, 12., t.icon())),
                     ),
             )
             .child(body)
@@ -796,19 +827,34 @@ mod tests {
     }
 
     #[test]
+    fn a_click_closes_only_what_is_already_on_screen() {
+        use OverviewMode::{Hidden, Off};
+        use OverviewPage::{Diff, Home};
+        // Pinned and hover-opened panels share these inputs, so both behave alike.
+        assert!(closes_panel(Hidden, true, Diff, Diff, true));
+        // Another pane, Home showing, panel shut, panel off.
+        assert!(!closes_panel(Hidden, true, Diff, Diff, false));
+        assert!(!closes_panel(Hidden, true, Home, Diff, true));
+        assert!(!closes_panel(Hidden, false, Diff, Diff, true));
+        assert!(!closes_panel(Off, true, Diff, Diff, true));
+    }
+
+    #[test]
     fn overview_panel_width_expands_for_diff() {
         let w = overview_panel_width;
         assert!(w(OverviewPage::Diff) > w(OverviewPage::Home));
     }
 
     #[test]
-    fn panel_clears_pane_headers_with_the_same_gap_as_the_status_bar() {
-        let header_bottom = MENUBAR_PX + 1.0 + HEADER_PX;
-        assert_eq!(
-            PANEL_TOP_PX - header_bottom,
-            PANEL_BOTTOM_PX - STATUS_BAR_PX
-        );
-        assert!(PANEL_TOP_PX > header_bottom);
+    fn panel_gaps_to_header_and_pane_borders_are_even() {
+        let header_line = MENUBAR_PX + PANE_BORDER_PX + HEADER_PX;
+        let bottom_border = STATUS_BAR_PX + PANE_BORDER_PX;
+        let gaps = [
+            PANEL_TOP_PX - header_line,
+            PANEL_BOTTOM_PX - bottom_border,
+            PANEL_RIGHT_PX - PANE_BORDER_PX,
+        ];
+        assert_eq!(gaps, [10.0; 3]);
     }
 
     #[test]

@@ -707,7 +707,7 @@ impl ArvineView {
                                     .items_center()
                                     .gap(Space::xs())
                                     .overflow_hidden()
-                                    .child(icons::icon(icons::BRANCH, 12., t.text_muted()))
+                                    .child(icons::icon(icons::BRANCH, 12., t.icon()))
                                     .child(
                                         div()
                                             .min_w(px(0.))
@@ -800,7 +800,7 @@ impl ArvineView {
                                 }),
                             )
                             .child(
-                                icons::icon(icons::FOLDER_OPEN, 12., t.text_muted())
+                                icons::icon(icons::FOLDER_OPEN, 12., t.icon())
                                     .group_hover("wt-reveal", |s| s.text_color(t.text_primary())),
                             ),
                     )
@@ -828,7 +828,7 @@ impl ArvineView {
                                     }),
                                 )
                                 .child(
-                                    icons::icon(icons::CLOSE, 12., t.text_muted())
+                                    icons::icon(icons::CLOSE, 12., t.icon())
                                         .group_hover("wt-rm", |s| s.text_color(t.diff_del())),
                                 ),
                         )
