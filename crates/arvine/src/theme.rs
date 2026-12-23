@@ -139,6 +139,8 @@ const NOTIFY_HEX: u32 = 0xe5e5e5;
 /// Warm accents (deliberately outside the neutral surface set).
 pub const WARM_ORANGE_HEX: u32 = 0xfb923c;
 pub const WARM_YELLOW_HEX: u32 = 0xfacc15;
+const ICON_ORANGE_HEX: u32 = 0xf7630c;
+const LIGHT_ICON_ORANGE_HEX: u32 = 0xe8590c;
 const DIFF_ADD_HEX: u32 = 0x73c991;
 const DIFF_DEL_HEX: u32 = 0xe06c75;
 const DIFF_HUNK_HEX: u32 = 0xa3a3a3;
@@ -384,6 +386,11 @@ impl Theme {
     /// Warm yellow (activity pulse) at the given alpha.
     pub fn warm_yellow(&self, alpha: u8) -> Rgba {
         with_alpha(self.pick(WARM_YELLOW_HEX, LIGHT_YELLOW_HEX), alpha)
+    }
+
+    /// Accent matching the raster icon, darker on light surfaces.
+    pub fn icon(&self) -> Rgba {
+        with_alpha(self.pick(ICON_ORANGE_HEX, LIGHT_ICON_ORANGE_HEX), 0xff)
     }
 
     pub fn ring_needs_input(&self) -> Rgba {
@@ -674,6 +681,22 @@ mod tests {
         }
         let (bg, fg) = t.selection();
         assert!(contrast(fg, bg) >= 3.0);
+    }
+
+    #[test]
+    fn icon_colour_stands_out_on_chrome_surfaces() {
+        for (appearance, hex) in [(Appearance::Dark, 0xf7630c), (Appearance::Light, 0xe8590c)] {
+            let t = themed(appearance);
+            assert_eq!(t.icon(), with_alpha(hex, 0xff));
+            for (name, bg) in [
+                ("sidebar", t.bg_sidebar()),
+                ("header", t.bg_header()),
+                ("floating", t.bg_floating()),
+            ] {
+                let ratio = contrast(t.icon(), bg);
+                assert!(ratio >= 3.0, "{appearance:?} {name}: {ratio}");
+            }
+        }
     }
 
     #[test]

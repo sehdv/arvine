@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use gpui::{prelude::*, px, svg, AssetSource, Rgba, SharedString, Svg};
+use gpui::{img, prelude::*, px, svg, AssetSource, Img, Rgba, SharedString, Svg};
 
 use crate::theme::Theme;
 
@@ -10,12 +10,18 @@ macro_rules! icons {
     ($($name:ident = $file:literal,)*) => {
         $(pub const $name: &str = concat!("icons/", $file, ".svg");)*
 
-        const ALL: &[(&str, &[u8])] = &[$((
-            $name,
-            include_bytes!(concat!("../../assets/icons/", $file, ".svg")),
-        )),*];
+        const ALL: &[(&str, &[u8])] = &[
+            $((
+                $name,
+                include_bytes!(concat!("../../assets/icons/", $file, ".svg")),
+            ),)*
+            (CODE_PEEK_PNG, include_bytes!("../../assets/icons/code-peek.png")),
+        ];
     };
 }
+
+/// Pre-coloured raster of `CODE_PEEK`.
+const CODE_PEEK_PNG: &str = "icons/code-peek.png";
 
 icons! {
     ARROW_LEFT = "arrow-left",
@@ -84,6 +90,11 @@ pub fn icon(path: &'static str, size: f32, color: Rgba) -> Svg {
         .text_color(color)
 }
 
+/// The pre-coloured code peek icon, square.
+pub fn code_peek(size: f32) -> Img {
+    img(CODE_PEEK_PNG).size(px(size)).flex_shrink_0()
+}
+
 /// Icon for a repo path, chosen by name; a trailing slash marks a folder.
 fn file_kind(path: &str) -> &'static str {
     if path.ends_with('/') {
@@ -127,12 +138,19 @@ mod tests {
 
     #[test]
     fn every_icon_resolves_to_an_svg() {
-        for (path, _) in ALL {
+        for (path, _) in ALL.iter().filter(|(path, _)| path.ends_with(".svg")) {
             let bytes = Assets.load(path).expect("load").expect("embedded");
             assert!(bytes.starts_with(b"<svg"), "{path}");
         }
         assert_eq!(Assets.list("icons/").expect("list").len(), ALL.len());
         assert!(Assets.load("icons/nope.svg").expect("load").is_none());
+    }
+
+    #[test]
+    fn code_peek_png_is_embedded_at_64px() {
+        let bytes = Assets.load(CODE_PEEK_PNG).expect("load").expect("embedded");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(bytes[16..24], [0, 0, 0, 64, 0, 0, 0, 64]);
     }
 
     #[test]
