@@ -353,3 +353,26 @@ fn pty_tail_keeps_scroll_offset_and_generation() {
     assert_eq!(s.scrollback_offset(), 3);
     assert_eq!(s.generation(), generation);
 }
+
+#[test]
+fn pty_session_reports_a_hidden_cursor_after_resize() {
+    #[cfg(windows)]
+    let (program, script) = (
+        "node",
+        [
+            "-e",
+            "process.stdout.write('\\x1b[?25lhidden'); setTimeout(() => {}, 4000);",
+        ],
+    );
+    #[cfg(not(windows))]
+    let (program, script) = ("sh", ["-c", "printf '\\033[?25lhidden'; sleep 4"]);
+    let s = PtySession::spawn(PtyConfig {
+        program: Some(program.to_string()),
+        args: script.map(String::from).to_vec(),
+        ..Default::default()
+    })
+    .unwrap();
+    wait_for(&s, "hidden");
+    s.resize(60, 20).unwrap();
+    assert!(!s.snapshot().cursor_visible);
+}

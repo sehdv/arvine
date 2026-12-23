@@ -176,9 +176,9 @@ pub(super) fn highlight_segments(
         .collect()
 }
 
-/// `(row, cell column)` of the cursor, hidden while scrolled back.
+/// `(row, cell column)` of the cursor; none while scrolled back or hidden by the program.
 fn cursor_cell(snap: &ScreenSnapshot, show_cursor: bool) -> Option<(usize, usize)> {
-    (show_cursor && snap.scrollback_offset == 0)
+    (show_cursor && snap.cursor_visible && snap.scrollback_offset == 0)
         .then(|| (snap.cursor_row.into(), snap.cursor_col.into()))
 }
 
@@ -487,6 +487,7 @@ mod tests {
             wrapped: vec![false; 3],
             cursor_row: 1,
             cursor_col: 1,
+            cursor_visible: true,
             scrollback_offset: 0,
             alive: true,
         };
@@ -502,6 +503,9 @@ mod tests {
 
         assert_eq!(cursor_cell(&snap, true), Some((1, 1)));
         assert_eq!(cursor_cell(&snap, false), None);
+        snap.cursor_visible = false;
+        assert_eq!(cursor_cell(&snap, true), None);
+        snap.cursor_visible = true;
         snap.scrollback_offset = 2;
         assert_eq!(cursor_cell(&snap, true), None);
     }
@@ -755,6 +759,7 @@ mod cell_filling_glyphs {
             wrapped: vec![false],
             cursor_row: 0,
             cursor_col: 0,
+            cursor_visible: true,
             scrollback_offset: 0,
             alive: true,
         };

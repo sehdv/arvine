@@ -201,6 +201,7 @@ impl Emulator {
             cursor_row: cursor.point.line.0 as u16,
             // One past the last column while the next char is due to wrap.
             cursor_col: cursor.point.column.0 as u16 + u16::from(cursor.input_needs_wrap),
+            cursor_visible: self.term.mode().contains(TermMode::SHOW_CURSOR),
             scrollback_offset: self.scrollback_offset(),
             alive,
         }
@@ -766,6 +767,27 @@ mod tests {
             assert_eq!(e.scrollback_offset(), 0, "{seq:?}");
             assert_bounds(&e, 100);
         }
+    }
+
+    #[test]
+    fn a_hidden_cursor_is_reported_until_shown_or_reset() {
+        let visible = |e: &Emulator| e.snapshot(true).cursor_visible;
+        let mut e = emu(8, 3, "");
+        assert!(visible(&e));
+        let _ = e.advance(b"\x1b[?2");
+        let _ = e.advance(b"5l");
+        assert!(!visible(&e));
+        e.resize(4, 5);
+        assert!(!visible(&e));
+        let _ = e.advance(b"\x1b[?1049h");
+        e.resize(10, 4);
+        assert!(!visible(&e));
+        let _ = e.advance(b"\x1b[?1049l");
+        assert!(!visible(&e));
+        let _ = e.advance(b"\x1b[?25h");
+        assert!(visible(&e));
+        let _ = e.advance(b"\x1b[?25l\x1bc");
+        assert!(visible(&e));
     }
 
     #[test]

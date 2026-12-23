@@ -72,6 +72,8 @@ pub struct ScreenSnapshot {
     pub wrapped: Vec<bool>,
     pub cursor_row: u16,
     pub cursor_col: u16,
+    /// False while the program has the cursor hidden.
+    pub cursor_visible: bool,
     pub scrollback_offset: usize,
     pub alive: bool,
 }
