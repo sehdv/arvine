@@ -13,8 +13,10 @@ use gpui::{div, prelude::*, px, AnyView, App, Context, KeyDownEvent, MouseButton
 use super::code_peek::{self, run_job, Action, CodePeekState, Done, Job, PeekTab};
 use super::diff_view::{DiffLineKind, ParsedDiffLine};
 use super::edits::{Edits, Opened, PeekView};
+use super::edits_diff::DiffView;
 use super::icons;
 use super::pane_io::GuiPaneIo;
+use super::pr_list::PrList;
 use super::ArvineView;
 use crate::theme::{Radius, Space, Theme, UiPrefs};
 
@@ -22,6 +24,7 @@ pub(super) struct Wiring {
     pub code_peek: CodePeekState,
     pub tab: PeekTab,
     pub edits: Edits,
+    pub pr_list: PrList,
     /// Reviews already announced.
     seen_reviews: HashSet<u64>,
 }
@@ -32,7 +35,15 @@ impl Wiring {
             code_peek: CodePeekState::default(),
             tab: PeekTab::default(),
             edits: Edits::new(home, prefs),
+            pr_list: PrList::default(),
             seen_reviews: HashSet::new(),
+        }
+    }
+
+    pub fn diff_of(&mut self, view: PeekView) -> &mut DiffView {
+        match view {
+            PeekView::Edits => &mut self.edits.diff,
+            PeekView::Pr => &mut self.pr_list.view,
         }
     }
 }
@@ -68,6 +79,14 @@ pub(super) fn peek_tip(
     }
 }
 
+/// The action picks a held file, so a pull request's file gives way to it.
+fn selects(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Select(_) | Action::Approve(_) | Action::Deny(_)
+    )
+}
+
 impl ArvineView {
     /// A prompt that is off screen must not swallow keys. Called from render.
     pub(super) fn sync_pages(&mut self) {
@@ -91,9 +110,14 @@ impl ArvineView {
         self.open_edits(cx);
     }
 
-    /// Switches to the PR view, on the review it showed last or else the oldest.
+    /// Switches to the PR view: on the pull request's file it showed, else on the review it showed
+    /// last or the oldest.
     pub(super) fn open_held(&mut self, cx: &mut Context<Self>) {
         self.wiring.edits.opened(Opened::Review);
+        if self.wiring.pr_list.selected.is_some() {
+            cx.notify();
+            return;
+        }
         let id = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             let last = self.wiring.code_peek.review_id;
@@ -120,6 +144,7 @@ impl ArvineView {
         };
         let Some(review) = review else { return };
         self.wiring.edits.opened(Opened::Review);
+        self.wiring.pr_list.deselect();
         self.wiring.tab.open(active);
         self.overview_hover = false;
         if self.wiring.code_peek.review_id != Some(id) {
@@ -135,6 +160,9 @@ impl ArvineView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if selects(&action) {
+            self.wiring.pr_list.deselect();
+        }
         let job = {
             let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             self.wiring.code_peek.handle(&mut mgr, action, &self.home)
@@ -217,6 +245,7 @@ impl ArvineView {
                 // The pane may be gone already; the review stays listed in the Overview.
                 let _ = mgr.notify_pane(ws, pane, Some("review".to_string()), body);
                 self.wiring.edits.opened(Opened::NewReview);
+                self.wiring.pr_list.deselect();
                 changed = true;
             }
         }
@@ -281,5 +310,30 @@ impl ArvineView {
                     )
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_actions_on_one_held_file_select_it() {
+        let path = || "a".to_string();
+        for action in [
+            Action::Select(path()),
+            Action::Approve(path()),
+            Action::Deny(path()),
+        ] {
+            assert!(selects(&action), "{action:?}");
+        }
+        for action in [
+            Action::SubmitReason,
+            Action::CancelReason,
+            Action::AcceptAll,
+            Action::Retry,
+        ] {
+            assert!(!selects(&action), "{action:?}");
+        }
     }
 }

@@ -13,7 +13,7 @@ use arvine_mux::review::PendingReview;
 use gpui::{prelude::*, Context, ElementId, KeyDownEvent, Modifiers};
 
 use super::code_peek_view::button;
-use super::edits_diff::{Colours, DiffView};
+use super::edits_diff::{Colours, DiffView, Plain};
 use super::edits_rail::Scroll;
 use super::settings_overlay::pending_files;
 use super::ArvineView;
@@ -264,21 +264,27 @@ impl ArvineView {
     /// other than the one an accept takes.
     fn edits_changed(&mut self, cx: &mut Context<Self>) {
         let edits = &mut self.wiring.edits;
-        for plain in edits.diff.sync(&edits.review) {
+        let plain = edits.diff.sync(&edits.review);
+        self.colour(PeekView::Edits, plain, cx);
+        cx.notify();
+    }
+
+    /// Colours new texts of a view in the background.
+    pub(super) fn colour(&mut self, view: PeekView, texts: Vec<Plain>, cx: &mut Context<Self>) {
+        for plain in texts {
             let (id, number) = (plain.id, plain.number);
             let task = cx
                 .background_executor()
                 .spawn(async move { Colours::of(&plain.path, &plain.diff) });
-            cx.spawn(async move |view, cx| {
+            cx.spawn(async move |this, cx| {
                 let colours = task.await;
-                let _ = view.update(cx, |this, cx| {
-                    this.wiring.edits.diff.coloured(&id, number, colours);
+                let _ = this.update(cx, |this, cx| {
+                    this.wiring.diff_of(view).coloured(&id, number, colours);
                     cx.notify();
                 });
             })
             .detach();
         }
-        cx.notify();
     }
 
     /// True if the key was for the Edits view.

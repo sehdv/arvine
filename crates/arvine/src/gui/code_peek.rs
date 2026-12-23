@@ -195,11 +195,16 @@ impl CodePeekState {
         action: Action,
         home: &Path,
     ) -> Option<Job> {
-        let id = self.review_id?;
-        let Some(review) = mgr.review(id).cloned() else {
-            self.status = Some(format!("Review #{id} is already finished"));
+        let shown = self.review_id;
+        let Some(review) = shown.and_then(|id| mgr.review(id).cloned()) else {
+            // The bar owns the keyboard, so it closes even with nothing left to deny.
+            self.reason = None;
+            if let Some(id) = shown.filter(|_| action != Action::CancelReason) {
+                self.status = Some(format!("Review #{id} is already finished"));
+            }
             return None;
         };
+        let id = review.id;
         let verdicts = match action {
             Action::Retry => {
                 let selected = self.selected.take();
@@ -627,6 +632,31 @@ mod tests {
         assert!(matches!(job, Some(Job::Run { pane: p, .. }) if p == pane));
         assert!(state.handle(&mut mgr, Action::AcceptAll, home).is_none());
         assert_eq!(mgr.reviews().count(), 0);
+    }
+
+    #[test]
+    fn a_vanished_review_never_keeps_the_reason_bar_open() {
+        let home = Path::new("h");
+        let gone = Some("Review #1 is already finished");
+        for (action, status) in [
+            (Action::CancelReason, None),
+            (Action::SubmitReason, gone),
+            (Action::Select("a".into()), gone),
+        ] {
+            let (mut mgr, mut state, _) = queued(&["a"], Path::new("/r"));
+            state.handle(&mut mgr, Action::Deny("a".into()), home);
+            mgr.remove_review(state.review_id.unwrap());
+            assert!(state.handle(&mut mgr, action.clone(), home).is_none());
+            assert!(state.reason.is_none(), "{action:?}");
+            assert_eq!(state.status.as_deref(), status, "{action:?}");
+        }
+        // No review was ever shown.
+        let mut state = CodePeekState {
+            reason: Some(("a".into(), String::new())),
+            ..CodePeekState::default()
+        };
+        state.handle(&mut WorkspaceManager::new(), Action::CancelReason, home);
+        assert!(state.reason.is_none() && state.status.is_none());
     }
 
     #[test]
