@@ -269,6 +269,20 @@ fn only_a_forced_reject_of_a_users_change_makes_the_next_reject_ask() {
 }
 
 #[test]
+fn the_list_says_when_the_user_changed_the_file_between_agent_edits() {
+    for user_wrote in [false, true] {
+        let f = Fixture::new();
+        let (path, id) = f.edited();
+        if user_wrote {
+            fs::write(&path, USER).unwrap();
+        }
+        assert_eq!(f.edit(&path, b"agent\n"), id);
+        let pending = f.list().pending;
+        assert_eq!(pending[0].outside(), user_wrote, "user wrote: {user_wrote}");
+    }
+}
+
+#[test]
 fn a_user_edit_blocks_reapply_until_forced_and_is_kept() {
     let f = Fixture::new();
     let (path, id) = f.edited();

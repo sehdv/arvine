@@ -651,7 +651,8 @@ mod tests {
         }
         // Name, act, whether the result was recorded, what happens before the comparison, then
         // its lines added and removed and whether its left side is the original.
-        let cases: [(&str, Act, bool, fn(&Entry), _); 5] = [
+        type Case = (&'static str, Act, bool, fn(&Entry), (usize, usize, bool));
+        let cases: [Case; 5] = [
             (
                 "between the edits",
                 Act::Reject,
