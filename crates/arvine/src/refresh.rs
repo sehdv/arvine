@@ -25,3 +25,8 @@ pub fn git_refresh_due(
         }
     }
 }
+
+/// True on the change from minimised to shown, when what was skipped is run once.
+pub fn came_back(was_shown: bool, shown: bool) -> bool {
+    shown && !was_shown
+}
