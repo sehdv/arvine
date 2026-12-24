@@ -46,6 +46,7 @@ impl WorkspaceManager {
             }
             ws.follow_active_cwd();
         }
+        self.bump();
         Ok((ws_id, pane_id))
     }
 

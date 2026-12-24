@@ -357,6 +357,9 @@ pub struct WorkspaceManager {
     review_mode: ReviewMode,
     #[serde(skip)]
     stale_worktrees: BTreeSet<WorkspaceId>,
+    /// Each pane folder and listed worktree path, resolved; None if it did not resolve.
+    #[serde(skip)]
+    folders: BTreeMap<PathBuf, Option<PathBuf>>,
     active_workspace: Option<WorkspaceId>,
     order: Vec<WorkspaceId>,
     workspaces: BTreeMap<WorkspaceId, Workspace>,
@@ -379,6 +382,7 @@ impl WorkspaceManager {
     }
 
     fn bump(&mut self) {
+        self.remember_folders();
         self.revision += 1;
         self.wake.notify();
     }

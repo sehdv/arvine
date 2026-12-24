@@ -97,14 +97,51 @@ impl WorkspaceManager {
         self.stale_worktrees.remove(&ws_id)
     }
 
-    /// The worktree holding the pane's live directory; the deepest one when they nest.
+    /// Resolves each new pane folder and worktree path, and forgets the ones nothing has any
+    /// more. A known path is not looked up on disk again.
+    pub(super) fn remember_folders(&mut self) {
+        let mut known = std::mem::take(&mut self.folders);
+        for ws in self.workspaces.values() {
+            let panes = ws.panes.values().map(|p| &p.cwd);
+            for path in panes.chain(ws.worktrees.iter().map(|w| &w.path)) {
+                if !self.folders.contains_key(path) {
+                    let real = known.remove(path);
+                    let real = real.unwrap_or_else(|| std::fs::canonicalize(path).ok());
+                    self.folders.insert(path.clone(), real);
+                }
+            }
+        }
+    }
+
+    /// The worktree holding the pane's live directory; the deepest one when they nest. The
+    /// pane's own workspace is asked first, then the others. No disk access: it runs per row
+    /// on every render.
     pub fn pane_worktree(&self, ws_id: WorkspaceId, pane_id: PaneId) -> Option<&WorktreeInfo> {
         let ws = self.workspaces.get(&ws_id)?;
         let cwd = &ws.panes.get(&pane_id)?.cwd;
-        ws.worktrees
-            .iter()
-            .filter(|w| cwd.starts_with(&w.path))
-            .max_by_key(|w| w.path.components().count())
+        self.deepest_holding(cwd, ws.worktrees.iter()).or_else(|| {
+            let all = self.workspaces.values().flat_map(|ws| &ws.worktrees);
+            self.deepest_holding(cwd, all)
+        })
+    }
+
+    /// Compares the resolved forms; as given unless both paths resolved.
+    fn deepest_holding<'a>(
+        &self,
+        cwd: &Path,
+        trees: impl Iterator<Item = &'a WorktreeInfo>,
+    ) -> Option<&'a WorktreeInfo> {
+        let real = |path: &Path| self.folders.get(path).and_then(Option::as_ref);
+        trees
+            .filter_map(|w| {
+                let (at, root) = match (real(cwd), real(&w.path)) {
+                    (Some(at), Some(root)) => (at.as_path(), root.as_path()),
+                    _ => (cwd, w.path.as_path()),
+                };
+                at.starts_with(root).then(|| (root.components().count(), w))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, w)| w)
     }
 }
 
