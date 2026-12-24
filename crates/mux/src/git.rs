@@ -660,7 +660,11 @@ pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
     let git = |args: &[&str]| run_git(cwd, args).map_err(short);
     // Outside a repository `diff` answers with its whole usage text, so ask first.
     git(&["rev-parse", "--show-toplevel"])?;
-    let branch = Some(git(&["branch", "--show-current"])?).filter(|b| !b.is_empty());
+    // `branch` also fails for a HEAD outside refs/heads, which has changes and no branch.
+    let branch = match git(&["branch", "--show-current"]) {
+        Err(e) if e == GIT_TIMED_OUT => return Err(e),
+        name => name.ok().filter(|b| !b.is_empty()),
+    };
     let has_head = match git(&["rev-parse", "--verify", "HEAD"]) {
         Err(e) if e == GIT_TIMED_OUT => return Err(e),
         head => head.is_ok(),
@@ -679,28 +683,16 @@ pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
     })
 }
 
-/// The summary of a refresh of `cwd`, to be stored by the caller. A folder git cannot read
-/// loses its old state here; a time-out says nothing about the folder and keeps it.
+/// The summary of a refresh of `cwd`, to be stored by the caller. A failure is recorded here,
+/// by [`WorkspaceManager::git_failed`].
 pub fn readable_git(
     mgr: &mut WorkspaceManager,
     ws_id: WorkspaceId,
     cwd: &Path,
     git: Result<GitSummary, String>,
 ) -> Option<GitSummary> {
-    match git {
-        Ok(git) => return Some(git),
-        Err(e) if e == GIT_TIMED_OUT => {}
-        // Nothing to drop: no bump, or every refresh of a plain folder would redraw.
-        Err(_) if mgr.workspace(ws_id).is_none_or(|ws| ws.git.is_none()) => {}
-        Err(_) => {
-            // Storing an empty summary first bumps the revision, so the UI redraws.
-            mgr.set_workspace_git(ws_id, cwd, GitSummary::default());
-            if let Some(ws) = mgr.workspace_mut(ws_id).filter(|ws| ws.cwd == cwd) {
-                ws.git = None;
-            }
-        }
-    }
-    None
+    git.map_err(|e| mgr.git_failed(ws_id, cwd, e == GIT_TIMED_OUT))
+        .ok()
 }
 
 /// The line totals of [`inspect_git`] without building the unified diff.
