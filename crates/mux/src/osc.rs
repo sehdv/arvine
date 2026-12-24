@@ -1,3 +1,5 @@
+use std::io::BufRead;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OscEvent {
     Notification {
@@ -24,6 +26,7 @@ pub struct OscParser {
 }
 
 const MAX_OSC_LEN: usize = 8192;
+const ESC: u8 = 0x1b;
 
 impl Default for OscParser {
     fn default() -> Self {
@@ -39,20 +42,28 @@ impl OscParser {
         }
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<OscEvent> {
+    pub fn feed(&mut self, mut bytes: &[u8]) -> Vec<OscEvent> {
         let mut events = Vec::new();
-        for &b in bytes {
+        while let Some((&b, tail)) = bytes.split_first() {
+            let chunk = bytes;
+            bytes = tail;
             match self.state {
                 State::Normal => {
-                    if b == 0x1b {
+                    // Only ESC leaves this state (the 8-bit OSC byte 0x9D is
+                    // not a start: in UTF-8 it is part of a character), so
+                    // std's memchr jumps straight past the next one.
+                    let mut after = chunk;
+                    let skipped = after.skip_until(ESC);
+                    if skipped.is_ok_and(|n| chunk[..n].ends_with(&[ESC])) {
                         self.state = State::Esc;
                     }
+                    bytes = after;
                 }
                 State::Esc => {
                     if b == b']' {
                         self.buf.clear();
                         self.state = State::Osc;
-                    } else if b == 0x1b {
+                    } else if b == ESC {
                         self.state = State::Esc;
                     } else {
                         self.state = State::Normal;
@@ -65,7 +76,7 @@ impl OscParser {
                         }
                         self.buf.clear();
                         self.state = State::Normal;
-                    } else if b == 0x1b {
+                    } else if b == ESC {
                         self.state = State::OscEsc;
                     } else if self.buf.len() < MAX_OSC_LEN {
                         self.buf.push(b);
@@ -84,7 +95,7 @@ impl OscParser {
                     } else if b == b']' {
                         self.buf.clear();
                         self.state = State::Osc;
-                    } else if b == 0x1b {
+                    } else if b == ESC {
                         self.buf.clear();
                         self.state = State::Esc;
                     } else {
