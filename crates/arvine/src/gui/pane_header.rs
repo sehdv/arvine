@@ -50,18 +50,27 @@ impl ArvineView {
             .text_xs()
             .child(
                 div()
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .gap(Space::sm())
                     .items_center()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .w(px(6.))
                             .h(px(6.))
                             .rounded(Radius::pill())
                             .bg(dot_color),
                     )
-                    .child(div().text_color(t.text_primary()).child(title))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(t.text_primary())
+                            .child(title),
+                    )
                     .child(
                         div()
                             .px(px(6.))
@@ -136,6 +145,7 @@ impl ArvineView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
