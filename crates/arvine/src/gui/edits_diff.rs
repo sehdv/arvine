@@ -15,8 +15,7 @@ use arvine_mux::syntax::Token;
 use arvine_mux::text_diff::{FileDiff, Line, LineEnd, RowAt, Side, TextDiff, WholeRow};
 use gpui::{
     div, font, pattern_slash, point, prelude::*, px, uniform_list, AnyElement, App, Context, Div,
-    Entity, HighlightStyle, Rgba, ScrollEvent, Stateful, StyledText, UniformListScrollHandle,
-    Window,
+    Entity, HighlightStyle, Rgba, ScrollEvent, StyledText, UniformListScrollHandle, Window,
 };
 
 pub(super) use colour::Colours;
@@ -32,7 +31,7 @@ use super::whole_file::{self, GUTTER};
 use super::wiring::Wiring;
 use super::ArvineView;
 use crate::edit_review::{Act, Action, Ask, Diff, EditReview, File, Tab};
-use crate::theme::{Radius, Space, Theme};
+use crate::theme::{Space, Theme};
 
 /// Height of every row.
 pub(super) const ROW: f32 = 20.;
@@ -57,6 +56,9 @@ enum Key {
     /// A comparison or a pull request's file; its position goes when something else shows.
     Compare(String),
 }
+
+/// The syntax colours of a line: byte ranges and what is in them.
+pub(super) type Spans = [(Range<usize>, Token)];
 
 /// One file's part of the rows.
 #[derive(Debug, Default)]
@@ -158,17 +160,6 @@ impl Section {
     fn updated_ms(&self) -> u64 {
         self.file.as_ref().map_or(0, |f| f.item.updated_ms)
     }
-
-    /// The label of the button that opens or closes all folds; None without folds.
-    // shortcut: only the pull request's line has it, until its files have the view toggle.
-    fn whole_label(&self) -> Option<&'static str> {
-        let folded = self.rows.iter().any(|r| matches!(r, RowAt::Fold { .. }));
-        if folded {
-            Some("Whole file")
-        } else {
-            (!self.rows.is_empty() && !self.open.is_empty()).then_some("Changes only")
-        }
-    }
 }
 
 /// First pair that a row shows or hides.
@@ -257,15 +248,16 @@ impl DiffView {
         };
         let plain = self.lay_out(key, wanted, review.review_all, review.selected.as_deref());
         if review.compare.is_none() {
-            self.scroll_to_change(review);
+            self.scroll_to_change(|id| review.take_scroll(id));
         }
         plain
     }
 
     /// Puts the first change of a file just opened whole at the top, once its rows are there.
-    fn scroll_to_change(&mut self, review: &mut EditReview) {
+    /// `take` answers once for the id of that file.
+    pub fn scroll_to_change(&mut self, mut take: impl FnMut(&str) -> bool) {
         let mut sections = self.sections.iter();
-        let Some(section) = sections.find(|s| s.number > 0 && review.take_scroll(&s.id)) else {
+        let Some(section) = sections.find(|s| s.number > 0 && take(&s.id)) else {
             return;
         };
         // Without a change, the top of the file.
@@ -288,9 +280,11 @@ impl DiffView {
         number: u64,
         diff: Option<&Arc<Diff>>,
         open: &HashSet<usize>,
+        whole: bool,
     ) -> Vec<Plain> {
         let number = diff.map_or(0, |_| number);
-        let section = Section::single(path, path, number, diff);
+        let mut section = Section::single(path, path, number, diff);
+        section.is_whole = whole;
         let key = Key::Compare(path.into());
         self.lay_out(key, vec![(section, open)], false, None)
     }
@@ -575,7 +569,7 @@ impl DiffView {
     fn half(
         &self,
         t: Theme,
-        line: Option<(&Line, &[(Range<usize>, Token)])>,
+        line: Option<(&Line, &Spans)>,
         changed: bool,
         is_new: bool,
         end: Option<&'static str>,
@@ -689,7 +683,7 @@ pub(super) fn tints(t: Theme, is_new: bool) -> (Rgba, Rgba) {
 pub(super) fn marked_text(
     t: Theme,
     line: &Line,
-    spans: &[(Range<usize>, Token)],
+    spans: &Spans,
     changed: bool,
     is_new: bool,
 ) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
@@ -726,17 +720,12 @@ fn read_only_line<T>(
     cx: &mut Context<ArvineView>,
 ) -> Div {
     let lines = view.sections.iter().all(Section::has_lines);
-    let whole = view.sections.first().and_then(|s| whole_pill(s, t, cx));
+    let section = view.sections.first();
+    let whole = section.and_then(|s| Some(view_toggle(t, &s.id, s.toggle()?, cx)));
     bar(t)
         .child(title(file, lines, t).flex_1().min_w(px(0.)))
         .children(whole)
         .child(badge(t, "read only"))
-}
-
-fn whole_pill(section: &Section, t: Theme, cx: &mut Context<ArvineView>) -> Option<Stateful<Div>> {
-    let label = section.whole_label()?;
-    let action = Action::ToggleWhole(section.id.clone());
-    Some(pill(t, "edit-whole", label, None, false, action, cx))
 }
 
 /// Names of two line ends that differ; the text alone would look unchanged.
@@ -1061,8 +1050,8 @@ mod tests {
         };
         let (mut edits, mut pr) = (view(Key::File("0".into()), &[40]), DiffView::default());
         let (one, closed) = (whole(40), HashSet::new());
-        assert_eq!(pr.sync_file("0", 1, None, &closed).len(), 0);
-        assert_eq!(pr.sync_file("0", 1, Some(&one), &closed).len(), 1);
+        assert_eq!(pr.sync_file("0", 1, None, &closed, false).len(), 0);
+        assert_eq!(pr.sync_file("0", 1, Some(&one), &closed, false).len(), 1);
         let to = |view: &mut DiffView, row: f32| {
             let handle = view.scroll.0.borrow().base_handle.clone();
             handle.set_offset(point(px(0.), px(-row * ROW)));
@@ -1072,14 +1061,16 @@ mod tests {
         to(&mut pr, 2.);
         pr.coloured("0", 1, Colours::default());
         // Fold 0 of the PR's file opens: the line at the top stays there, and nothing is redone.
-        assert!(pr.sync_file("0", 1, Some(&one), &[0].into()).is_empty());
+        assert!(pr
+            .sync_file("0", 1, Some(&one), &[0].into(), false)
+            .is_empty());
         assert_eq!((pr.y(), pr.sections[0].rows.len()), (17. * ROW, 24));
         assert_eq!((edits.y(), edits.sections[0].rows.len()), (4. * ROW, 9));
         assert!(pr.sections[0].colours.is_some() && edits.sections[0].colours.is_none());
         // Another file starts at its top, also when the first one comes back.
-        pr.sync_file("1", 2, Some(&whole(60)), &closed);
+        pr.sync_file("1", 2, Some(&whole(60)), &closed, false);
         assert_eq!(pr.y(), 0.);
-        pr.sync_file("0", 3, Some(&one), &closed);
+        pr.sync_file("0", 3, Some(&one), &closed, false);
         assert_eq!(pr.y(), 0.);
         assert_eq!(edits.y(), 4. * ROW);
     }
@@ -1100,18 +1091,33 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_file_button_follows_the_folds() {
-        let mut view = view(Key::File("0".into()), &[40]);
-        let section = &mut view.sections[0];
-        for (open, label) in [
-            (vec![], "Whole file"),
-            (vec![0], "Whole file"),
-            (vec![0, 1], "Changes only"),
-        ] {
-            lay_out(section, &open);
-            assert_eq!(section.whole_label(), Some(label));
+    fn a_file_of_a_pull_request_has_the_toggle_and_opens_whole_at_its_change() {
+        let file = |count, changed| {
+            let (old, new) = (numbered(count, 0), numbered(count, changed));
+            Arc::new(Ok(diff(Some(old.as_bytes()), Some(new.as_bytes()))))
+        };
+        let closed = HashSet::new();
+        // Lines, the changed one, and the row the first change is at: the old line.
+        for (count, changed, row) in [(5, 3, 2), (60, 1, 0), (60, 40, 39)] {
+            let (mut view, diff) = (DiffView::default(), file(count, changed));
+            view.sync_file("a", 1, Some(&diff), &closed, false);
+            assert_eq!(view.sections[0].toggle(), Some(false), "{count}");
+            view.sync_file("a", 1, Some(&diff), &closed, true);
+            assert_eq!(view.sections[0].toggle(), Some(true));
+            assert_eq!(view.sections[0].whole.len(), count + 1);
+            view.scroll_to_change(|id| id == "a");
+            assert_eq!(view.y(), row as f32 * ROW, "{count} {changed}");
+            view.sync_file("a", 1, Some(&diff), &closed, false);
+            assert!(view.sections[0].whole.is_empty());
         }
-        assert_eq!(Section::default().whole_label(), None);
+        // Nothing to switch between without a text diff, or while it loads.
+        for diff in [Some(Arc::new(Ok(FileDiff::Binary))), None] {
+            let mut view = DiffView::default();
+            view.sync_file("a", 1, diff.as_ref(), &closed, true);
+            assert_eq!(view.sections[0].toggle(), None);
+            view.scroll_to_change(|_| diff.is_some());
+            assert_eq!(view.y(), 0.);
+        }
     }
 
     #[test]

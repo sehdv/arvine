@@ -1,13 +1,10 @@
 //! The whole file in one column, one row at a time. Contents are untrusted and only ever drawn
 //! as text.
 
-use std::ops::Range;
-
-use arvine_mux::syntax::Token;
 use arvine_mux::text_diff::{Line, Side, TextDiff, WholeRow};
 use gpui::{div, prelude::*, px, Div, Rgba, StyledText};
 
-use super::edits_diff::{end_labels, marked_text, CODE, CODE_FONT, ROW};
+use super::edits_diff::{end_labels, marked_text, Spans, CODE, CODE_FONT, ROW};
 use crate::theme::{Space, Theme};
 
 /// Width of the line number with its gap; its left end is free for the comment button.
@@ -82,13 +79,7 @@ fn cells(text: &TextDiff, at: WholeRow) -> Option<Cells<'_>> {
 
 /// One row of the whole file. `spans` are the syntax colours of the line that `at` shows, and `x`
 /// is how far the texts are moved to the left.
-pub fn row(
-    t: Theme,
-    text: &TextDiff,
-    at: WholeRow,
-    spans: &[(Range<usize>, Token)],
-    x: f32,
-) -> Div {
+pub fn row(t: Theme, text: &TextDiff, at: WholeRow, spans: &Spans, x: f32) -> Div {
     let out = div()
         .w_full()
         .h(px(ROW))

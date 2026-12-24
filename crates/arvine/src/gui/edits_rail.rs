@@ -112,15 +112,18 @@ fn letter(status: &FileStatus) -> &'static str {
 /// pressed on the file that is on screen whole, it goes back to the changes.
 fn open_button(state: &EditReview, id: &str) -> (Action, &'static str, bool) {
     let on = state.shows_whole(id);
-    let tooltip = if on {
+    (Action::OpenWhole(id.into()), open_tooltip(on), on)
+}
+
+pub(super) fn open_tooltip(on: bool) -> &'static str {
+    if on {
         "Back to changes only"
     } else {
         "Show the whole file"
-    };
-    (Action::OpenWhole(id.into()), tooltip, on)
+    }
 }
 
-fn open_glyph(on: bool, t: Theme) -> Svg {
+pub(super) fn open_glyph(on: bool, t: Theme) -> Svg {
     button_glyph(icons::LIST_OPEN, t).when(on, |glyph| glyph.text_color(t.list_text()))
 }
 
