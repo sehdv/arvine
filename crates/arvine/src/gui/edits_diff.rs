@@ -20,17 +20,20 @@ use gpui::{
 
 pub(super) use colour::Colours;
 use colour::{paint, token_colour};
-use controls::{bar, head, key_name, pill, status_text, view_toggle};
+use controls::{bar, head, pill, tool_line, view_toggle};
 use question::{comparison, question};
 use title::title;
 
 use super::code_peek_diff::visible;
-use super::edits::{acts, PeekView};
+use super::comment_messages;
+use super::edits::PeekView;
 use super::pr_list::badge;
-use super::whole_file::{self, GUTTER};
+use super::whole_file::{self, At, Kind, Note, GUTTER};
 use super::wiring::Wiring;
 use super::ArvineView;
-use crate::edit_review::{Act, Action, Ask, Diff, EditReview, File, Tab};
+#[cfg(test)]
+use crate::edit_review::Act;
+use crate::edit_review::{Action, Ask, Diff, EditReview, File, Tab};
 use crate::theme::{Space, Theme};
 
 /// Height of every row.
@@ -78,6 +81,12 @@ struct Section {
     is_whole: bool,
     /// Rows of the whole file, drawn instead of `rows`; empty while the changes are shown.
     whole: Vec<WholeRow>,
+    /// Lines can be commented on: a pending file.
+    commentable: bool,
+    /// Saved comments, for the pill beside the view toggle.
+    comments: usize,
+    /// Rows of the comments and the input, between those of `whole`.
+    notes: Vec<Note>,
     /// Row this section starts at.
     first: usize,
     colours: Option<Colours>,
@@ -120,10 +129,10 @@ impl Section {
     }
 
     fn len(&self) -> usize {
-        let rows = if self.whole.is_empty() {
+        let rows = if self.whole.is_empty() && self.notes.is_empty() {
             self.rows.len()
         } else {
-            self.whole.len()
+            self.whole.len() + self.notes.len()
         };
         usize::from(self.head) + rows.max(1)
     }
@@ -137,7 +146,8 @@ impl Section {
     fn first_change(&self) -> Option<usize> {
         let text = self.text()?;
         let changed = |at: &WholeRow| text.pair(at.pair).is_some_and(|(.., changed)| changed);
-        self.whole.iter().position(changed)
+        let line = self.whole.iter().position(changed)?;
+        Some(whole_file::row_of(&self.notes, line))
     }
 
     /// The row that shows a line, or the fold that hides it. `side` is None if the line was
@@ -154,7 +164,24 @@ impl Section {
             .position(|at| *at == WholeRow { pair, side });
         // A removed line has no new side, and an unchanged one no old row.
         let other = || self.whole.iter().position(|at| at.pair == pair);
-        exact.or_else(other).unwrap_or(0)
+        let line = exact.or_else(other).unwrap_or(0);
+        whole_file::row_of(&self.notes, line)
+    }
+
+    /// The line of `whole` at a row, or above the row of a comment; the first line above those
+    /// at the top.
+    fn line_at(&self, row: usize) -> usize {
+        let line = |row| match whole_file::at(&self.notes, row) {
+            At::Line(line) => Some(line),
+            At::Note(_) => None,
+        };
+        (0..=row).rev().find_map(line).unwrap_or(0)
+    }
+
+    /// The row `lead` rows from a line's, if that is still a comment's; else the line's.
+    fn beside(&self, row: usize, lead: isize) -> usize {
+        let note = |row: &usize| matches!(whole_file::at(&self.notes, *row), At::Note(_));
+        row.checked_add_signed(lead).filter(note).unwrap_or(row)
     }
 
     fn updated_ms(&self) -> u64 {
@@ -182,6 +209,8 @@ struct Place {
     pair: Option<usize>,
     /// Which line of the pair, in the whole file only.
     side: Option<Side>,
+    /// Rows from that line down to the one at the top, which is a comment's then.
+    lead: isize,
     /// Pixels of the row above the edge.
     part: f32,
 }
@@ -202,6 +231,8 @@ pub(super) struct DiffView {
     places: HashMap<Key, Place>,
     /// The selection the rows were last scrolled to, or that scrolling made.
     followed: Option<String>,
+    /// The file and row the input was last brought into view at.
+    input: Option<(String, usize)>,
     scroll: UniformListScrollHandle,
     /// Of the list when it was last drawn; 0 before that.
     height: f32,
@@ -234,6 +265,11 @@ impl DiffView {
                     file: Some((*file).clone()),
                     head: review.review_all,
                     is_whole: review.is_whole(&id),
+                    commentable: review.tab == Tab::Pending,
+                    comments: match review.tab {
+                        Tab::Pending => review.comment_count(&id),
+                        _ => 0,
+                    },
                     number: loaded.map_or(0, |(number, _)| number),
                     diff: loaded.map(|(_, diff)| Arc::clone(diff)),
                     id,
@@ -246,10 +282,12 @@ impl DiffView {
                 _ => Key::All,
             }
         };
-        let plain = self.lay_out(key, wanted, review.review_all, review.selected.as_deref());
+        let selected = review.selected.as_deref();
+        let plain = self.lay_out(key, wanted, review.review_all, selected, Some(review));
         if review.compare.is_none() {
             self.scroll_to_change(|id| review.take_scroll(id));
         }
+        self.show_input();
         plain
     }
 
@@ -286,16 +324,46 @@ impl DiffView {
         let mut section = Section::single(path, path, number, diff);
         section.is_whole = whole;
         let key = Key::Compare(path.into());
-        self.lay_out(key, vec![(section, open)], false, None)
+        self.lay_out(key, vec![(section, open)], false, None, None)
     }
 
-    /// `selected` matters only in review-all.
+    /// Scrolls the least that brings the input wholly into view, once it is new or has another
+    /// last row. Without a height yet, [`Self::fit`] comes back to it.
+    fn show_input(&mut self) {
+        let input = self.sections.iter().find_map(|s| {
+            let last = |n: &&Note| matches!(n.kind, Kind::Draft { last: true });
+            let row = usize::from(s.head) + s.notes.iter().find(last)?.row;
+            Some((s.id.clone(), row, s.first + row))
+        });
+        let seen = input.as_ref().map(|(id, row, _)| (id.clone(), *row));
+        if seen == self.input || (seen.is_some() && self.height <= 0.) {
+            return;
+        }
+        self.input = seen;
+        let Some((.., row)) = input else {
+            return;
+        };
+        let top = row as f32 * ROW;
+        let y = self.y();
+        let to = y.min(top).max(top + ROW - self.height);
+        if to != y {
+            let handle = self.scroll.0.borrow().base_handle.clone();
+            handle.set_offset(point(px(0.), px(-to)));
+            if let Some(place) = self.place(to) {
+                self.places.insert(self.key.clone(), place);
+            }
+        }
+    }
+
+    /// `selected` matters only in review-all. `review` has the comments; None for a file that is
+    /// no edit.
     fn lay_out(
         &mut self,
         key: Key,
         wanted: Vec<(Section, &HashSet<usize>)>,
         review_all: bool,
         selected: Option<&str>,
+        review: Option<&EditReview>,
     ) -> Vec<Plain> {
         let old = std::mem::take(&mut self.sections).into_iter();
         let mut old: HashMap<String, Section> = old.map(|s| (s.id.clone(), s)).collect();
@@ -315,6 +383,12 @@ impl DiffView {
                     Some(old) if !old.whole.is_empty() => std::mem::take(&mut old.whole),
                     _ => section.text().map(TextDiff::whole).unwrap_or_default(),
                 };
+            }
+            let comments = review
+                .filter(|_| section.is_whole && section.commentable)
+                .and_then(|r| r.comments(&section.id));
+            if let Some((comments, text)) = comments.zip(section.text()) {
+                section.notes = whole_file::notes(text, &section.whole, comments);
             }
             if let Some(old) = same {
                 section.colours = old.colours;
@@ -419,6 +493,7 @@ impl DiffView {
             let handle = self.scroll.0.borrow().base_handle.clone();
             handle.set_offset(point(px(0.), px(-y)));
         }
+        self.show_input();
         true
     }
 
@@ -437,7 +512,14 @@ impl DiffView {
         let top = (y / ROW).max(0.).floor();
         let (section, row) = self.at(top as usize)?;
         let content = row.checked_sub(usize::from(section.head));
-        let whole = content.and_then(|i| section.whole.get(i));
+        let line = content.map(|i| section.line_at(i));
+        let whole = line.and_then(|i| section.whole.get(i));
+        let lead = match (content.zip(line), whole) {
+            (Some((row, line)), Some(_)) => {
+                row as isize - whole_file::row_of(&section.notes, line) as isize
+            }
+            _ => 0,
+        };
         let folded = || content.and_then(|i| section.rows.get(i)).map(pair_of);
         Some(Place {
             id: section.id.clone(),
@@ -446,6 +528,7 @@ impl DiffView {
             row,
             pair: whole.map(|at| at.pair).or_else(folded),
             side: whole.map(|at| at.side),
+            lead,
             part: y - top * ROW,
         })
     }
@@ -454,7 +537,8 @@ impl DiffView {
         let section = self.sections.iter().find(|s| s.id == place.id)?;
         let row = match place.pair {
             Some(pair) if place.number == section.number => {
-                usize::from(section.head) + section.row_of(pair, place.side)
+                let line = section.row_of(pair, place.side);
+                usize::from(section.head) + section.beside(line, place.lead)
             }
             _ => place.row.min(section.len() - 1),
         };
@@ -493,7 +577,10 @@ impl DiffView {
     /// How much of the longest line does not fit, in a list of the given width.
     fn past_edge(&self, advance: f32, width: f32) -> f32 {
         let past = self.sections.iter().filter_map(|s| {
-            let longest = s.colours.as_ref()?.widest as f32 * advance + AFTER;
+            // A comment's characters, and one for the caret.
+            let notes = s.notes.iter().map(|n| n.text.chars().count() + 1);
+            let widest = notes.fold(s.colours.as_ref()?.widest, usize::max);
+            let longest = widest as f32 * advance + AFTER;
             let room = if s.whole.is_empty() {
                 width / 2. - NUMBER
             } else {
@@ -516,7 +603,14 @@ impl DiffView {
             (None, Some(file)) => return head(out, file, section, t, cx),
             (None, None) => return out,
         };
-        if let (Some(at), Some(text)) = (section.whole.get(content), section.text()) {
+        let line = match whole_file::at(&section.notes, content) {
+            At::Line(line) => line,
+            At::Note(note) => {
+                let note = whole_file::note_row(t, &section.id, note, self.x, cx);
+                return div().w_full().h(px(ROW)).child(note);
+            }
+        };
+        if let (Some(at), Some(text)) = (section.whole.get(line), section.text()) {
             let colours = section.colours.as_ref();
             let spans = colours
                 .zip(text.pair(at.pair))
@@ -525,7 +619,11 @@ impl DiffView {
                     let line = if is_new { new } else { old };
                     Some(c.line(line?, is_new))
                 });
-            return whole_file::row(t, text, *at, spans.unwrap_or_default(), self.x);
+            let button = section
+                .commentable
+                .then(|| whole_file::comment_button(t, &section.id, text, *at, cx));
+            let spans = spans.unwrap_or_default();
+            return whole_file::row(t, text, *at, spans, self.x, button.flatten());
         }
         match section.rows.get(content) {
             None => out
@@ -612,62 +710,6 @@ impl DiffView {
             )
             .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(moved))
     }
-
-    /// The line above the rows: what is shown and what can be done with it.
-    fn tool_line(&self, review: &EditReview, t: Theme, cx: &mut Context<ArvineView>) -> Div {
-        let muted = |text: String| div().text_color(t.text_muted()).child(text);
-        let out = bar(t).children(
-            self.sections
-                .first()
-                .filter(|_| !review.review_all)
-                .and_then(|section| {
-                    let file = section.file.as_ref()?;
-                    Some(title(file, section.has_lines(), t).min_w(px(0.)))
-                }),
-        );
-        if review.review_all {
-            let count = review.pending.len();
-            return out
-                .child(format!("Reviewing {count} pending file(s)"))
-                .child(status_text(review, t))
-                .child(muted("Keys act on the file at the top".into()))
-                .child(key_name(t, "Ctrl+Backspace"))
-                .child(key_name(t, "Ctrl+Enter"));
-        }
-        let out = out.child(status_text(review, t));
-        let Some(section) = self.sections.first() else {
-            return out;
-        };
-        let state = section.file.as_ref().map(|f| f.item.state);
-        let state = state.map(|s| format!("{s:?}").to_lowercase());
-        let state = state.and_then(|state| match review.tab {
-            Tab::Pending => None,
-            Tab::Accepted | Tab::Rejected => Some(state),
-            Tab::History => Some(format!("view only · was {state}")),
-        });
-        let mut out = out.children(state.map(muted));
-        let whole = section.toggle();
-        out = out.children(whole.map(|whole| view_toggle(t, &section.id, whole, cx)));
-        for act in acts(review.tab) {
-            let key = match act {
-                Act::Reject => Some("Ctrl+Backspace"),
-                Act::Accept => Some("Ctrl+Enter"),
-                Act::Reapply | Act::Revert => None,
-            };
-            let action = Action::Act(act, section.id.clone());
-            let id = format!("edit-do-{act:?}");
-            out = out.child(pill(
-                t,
-                id,
-                act.label(),
-                key,
-                act == Act::Accept,
-                action,
-                cx,
-            ));
-        }
-        out
-    }
 }
 
 /// The background of a changed line of one side, and of the words marked in it.
@@ -753,6 +795,21 @@ impl RenderOnce for Pane {
     }
 }
 
+/// Messages that reached no pane, or the one just placed. An element of its own, because
+/// [`render`] is given only the review.
+#[derive(IntoElement)]
+struct Unsent(Entity<ArvineView>);
+
+impl RenderOnce for Unsent {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.0.update(cx, |view, cx| {
+            let t = view.theme;
+            let messages = comment_messages::render(&view.wiring.edits.messages, t, cx);
+            div().flex_shrink_0().children(messages)
+        })
+    }
+}
+
 impl ArvineView {
     fn render_diff(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -788,13 +845,14 @@ impl ArvineView {
         let out = div().flex_1().min_h(px(0.)).flex().flex_col();
         let line = match shown {
             PeekView::Edits if comparing => None,
-            PeekView::Edits => Some(view.tool_line(review, t, cx)),
+            PeekView::Edits => Some(tool_line(view.sections.first(), review, t, cx)),
             PeekView::Pr => {
                 let file = pr_list.selected.as_ref();
                 file.map(|file| read_only_line(view, file, t, cx))
             }
         };
-        let out = out.children(line);
+        let unsent = (shown == PeekView::Edits).then(|| Unsent(cx.entity()));
+        let out = out.children(line).children(unsent);
         let lines = view.sections.iter().all(Section::has_lines);
         let whole = view.sections.first().is_some_and(|s| s.is_whole);
         out.when(!titled && !comparing && !whole && lines, |el| {
@@ -914,6 +972,8 @@ pub(super) fn render(state: &EditReview, t: Theme, cx: &mut Context<ArvineView>)
             None
         };
         return out
+            // No pane to draw them, and the last file may just have been accepted.
+            .child(Unsent(cx.entity()))
             .children(empty.map(|(title, text)| nothing(title, text, t)))
             .into_any_element();
     }
@@ -1138,7 +1198,7 @@ mod tests {
     }
 
     /// Ten rows and a half.
-    const HEIGHT: f32 = 10.5 * ROW;
+    pub(super) const HEIGHT: f32 = 10.5 * ROW;
 
     /// Review-all of new files "0", "1", ... with the given numbers of lines.
     pub(super) struct All {
@@ -1209,7 +1269,7 @@ mod tests {
         }
 
         /// As the list does it: the position is cut to the rows, then the height is known.
-        fn draw(&mut self, height: f32) {
+        pub(super) fn draw(&mut self, height: f32) {
             for _ in 0..2 {
                 let max = (self.view.rows() as f32 * ROW - height).max(0.);
                 let y = self.view.y().clamp(0., max);
@@ -1223,7 +1283,7 @@ mod tests {
         }
 
         /// Wheels to a row and draws.
-        fn wheel(&mut self, row: f32) {
+        pub(super) fn wheel(&mut self, row: f32) {
             let handle = self.view.scroll.0.borrow().base_handle.clone();
             handle.set_offset(point(px(0.), px(-row * ROW)));
             if let Some(id) = self.view.scrolled() {
@@ -1239,7 +1299,7 @@ mod tests {
             self.draw(HEIGHT);
         }
 
-        fn decide(&mut self, act: Act) {
+        pub(super) fn decide(&mut self, act: Act) {
             let id = self.review.selected.clone().unwrap();
             self.act(Action::Act(act, id));
             self.draw(HEIGHT);

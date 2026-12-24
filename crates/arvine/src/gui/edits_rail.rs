@@ -335,6 +335,23 @@ pub(super) fn file_cells_as<T>(
     (color, struck): (Rgba, bool),
     t: Theme,
 ) -> Stateful<Div> {
+    name_cells(row, file, id, selected, path, (color, struck), t).children(counts(
+        file.added,
+        file.removed,
+        t,
+    ))
+}
+
+/// A file's row up to its name, for what goes before the counts.
+fn name_cells<T>(
+    row: &TreeRow,
+    file: &TreeFile<T>,
+    id: &str,
+    selected: bool,
+    path: String,
+    (color, struck): (Rgba, bool),
+    t: Theme,
+) -> Stateful<Div> {
     let name = div()
         .id(SharedString::from(format!("edit-name-{id}")))
         .flex_1()
@@ -356,7 +373,23 @@ pub(super) fn file_cells_as<T>(
         .children(guides(row.depth, t))
         .child(icons::file_icon(t, &file.path))
         .child(name)
-        .children(counts(file.added, file.removed, t))
+}
+
+/// The tooltip of a file row's comment count: only pending files with comments show one.
+fn comment_tip(tab: Tab, count: usize) -> Option<String> {
+    let s = if count == 1 { "" } else { "s" };
+    (tab == Tab::Pending && count > 0)
+        .then(|| format!("{count} comment{s}, sent when you accept or reject"))
+}
+
+pub(super) fn comment_badge(t: Theme, id: &str, count: usize, text: String) -> Stateful<Div> {
+    small(t, count.to_string())
+        .id(SharedString::from(format!("edit-comments-{id}")))
+        .px(px(4.))
+        .border_1()
+        .border_color(t.border())
+        .rounded(px(3.))
+        .tooltip(tip(t, text))
 }
 
 /// The lines added and removed, where there are any.
@@ -382,7 +415,13 @@ fn file_row(
 ) -> Stateful<Div> {
     let id = &file.item.id;
     let path = shell_path(&file.item.path).display().to_string();
-    let el = file_cells(row, file, id, state.selected.as_ref() == Some(id), path, t);
+    let selected = state.selected.as_ref() == Some(id);
+    let look = name_look(&file.status, t);
+    let count = state.comment_count(id);
+    let comments = comment_tip(state.tab, count).map(|text| comment_badge(t, id, count, text));
+    let el = name_cells(row, file, id, selected, path, look, t)
+        .children(comments)
+        .children(counts(file.added, file.removed, t));
     let mut acts: Vec<Act> = acts(state.tab).collect();
     acts.reverse(); // Accept first
     let el = if acts.is_empty() {
@@ -932,6 +971,33 @@ mod tests {
             (Act::Revert, icons::LIST_UNDO),
         ] {
             assert_eq!(act_icon(act), icon, "{act:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_pending_file_with_comments_has_a_count() {
+        for (count, want) in [
+            (0, None),
+            (1, Some("1 comment, sent when you accept or reject")),
+            (2, Some("2 comments, sent when you accept or reject")),
+            (11, Some("11 comments, sent when you accept or reject")),
+        ] {
+            assert_eq!(comment_tip(Tab::Pending, count).as_deref(), want, "{count}");
+            for tab in [Tab::Accepted, Tab::Rejected, Tab::History] {
+                assert_eq!(comment_tip(tab, count), None, "{tab:?} {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_comment_count_is_a_small_muted_badge_that_keeps_its_width() {
+        for t in themes() {
+            let mut badge = comment_badge(t, "f", 2, "2 comments".into());
+            let style = badge.style();
+            assert_eq!(style.text.color, Some(t.text_muted().into()));
+            assert_eq!(style.text.font_size, Some(px(10.).into()));
+            assert_eq!(style.border_color, Some(t.border().into()));
+            assert_eq!(style.flex_shrink, Some(0.));
         }
     }
 

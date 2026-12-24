@@ -13,11 +13,14 @@ use arvine_mux::review::PendingReview;
 use gpui::{prelude::*, Context, ElementId, KeyDownEvent, Modifiers};
 
 use super::code_peek_view::button;
+use super::comment_messages::Messages;
 use super::edits_diff::{Colours, DiffView, Plain};
 use super::edits_rail::Scroll;
+use super::pane_io::GuiPaneIo;
 use super::settings_overlay::pending_files;
 use super::ArvineView;
 use crate::edit_review::{run, Act, Action, EditReview, Job, Tab};
+use crate::line_comments::Side;
 use crate::shortcuts::leader_live;
 use crate::theme::{save_ui_prefs, Theme, UiPrefs};
 
@@ -48,6 +51,10 @@ pub(super) struct Edits {
     /// What is on screen of `review`; synced in `edits_changed`.
     pub diff: DiffView,
     pub scroll: Scroll,
+    /// Comment messages on their way to panes, and those that did not arrive.
+    pub messages: Messages,
+    /// The key that closed the comment input, until another is pressed.
+    pub(super) closer: Option<String>,
     /// Open right-click menu of a file row.
     menu: Option<menu::FileMenu>,
     store: Arc<EditStore>,
@@ -64,6 +71,8 @@ impl Edits {
             review: EditReview::new(prefs.auto_advance, prefs.keep_history),
             diff: DiffView::default(),
             scroll: Scroll::default(),
+            messages: Messages::default(),
+            closer: None,
             menu: None,
             store: Arc::new(EditStore::new(home, LOCK_WAIT)),
             loads: Loads::default(),
@@ -193,6 +202,47 @@ fn edit_key(
     }
 }
 
+/// True for a repeat of the key that closed the comment input: held, Enter would reach the pane
+/// behind and could approve something there. Any fresh press forgets the key.
+fn repeats_closer(closer: &mut Option<String>, event: &KeyDownEvent) -> bool {
+    if !event.is_held {
+        *closer = None;
+    }
+    closer.as_ref() == Some(&event.keystroke.key)
+}
+
+/// Gives the key to the open comment input while the Edits view has the keyboard. None: no input
+/// was open, or a question is. Some(false): one was, but its file had left the screen, so it closed
+/// without the key.
+/// Cmd counts as Ctrl, so a macOS shortcut types nothing.
+fn comment_input(
+    view: Option<PeekView>,
+    typing: bool,
+    review: &mut EditReview,
+    closer: &mut Option<String>,
+    event: &KeyDownEvent,
+) -> Option<bool> {
+    let open = review.pending.iter().any(|file| {
+        let comments = review.comments(&file.item.id);
+        comments.is_some_and(|comments| comments.draft().is_some())
+    });
+    if view != Some(PeekView::Edits) || typing || !open {
+        return None;
+    }
+    review.close_hidden_input();
+    // A question comes first: Escape cancels it and the typed text stays.
+    if review.ask.is_some() && review.draft_of().is_some() {
+        return None;
+    }
+    let ks = &event.keystroke;
+    let ctrl = ks.modifiers.control || ks.modifiers.platform;
+    let taken = review.comment_key(&ks.key, ks.key_char.as_deref(), ctrl, ks.modifiers.alt);
+    if taken && review.draft_of().is_none() {
+        *closer = Some(ks.key.clone());
+    }
+    Some(taken)
+}
+
 /// Files that wait for a decision: agent edits, and files of held commits and merges.
 fn pending_number<'a>(review: &EditReview, held: impl Iterator<Item = &'a PendingReview>) -> usize {
     review.pending.len() + pending_files(held)
@@ -255,9 +305,43 @@ impl ArvineView {
 
     pub(super) fn do_edit_action(&mut self, action: Action, cx: &mut Context<Self>) {
         let jobs = self.wiring.edits.review.handle(action);
+        self.wiring.edits.review.close_hidden_input();
         self.wiring.edits.drop_gone_menu();
         self.run_edit_jobs(jobs, cx);
         self.edits_changed(cx);
+    }
+
+    /// Opens the comment input of a line.
+    pub(super) fn start_comment(
+        &mut self,
+        id: &str,
+        side: Side,
+        line: usize,
+        quoted: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let edits = &mut self.wiring.edits;
+        // Only notes the place, so that the rows do not jump.
+        edits.diff.before(&Action::ToggleFold(id.into(), 0));
+        edits.review.start_comment(id, side, line, quoted);
+        self.edits_changed(cx);
+    }
+
+    /// Opens a saved comment.
+    pub(super) fn edit_comment(&mut self, id: &str, index: usize, cx: &mut Context<Self>) {
+        let edits = &mut self.wiring.edits;
+        edits.diff.before(&Action::ToggleFold(id.into(), 0));
+        edits.review.edit_comment(id, index);
+        self.edits_changed(cx);
+    }
+
+    /// Shows the file whole and opens its first comment.
+    pub(super) fn show_comments(&mut self, id: &str, cx: &mut Context<Self>) {
+        // `OpenWhole` on a file already shown whole would go back to the changes.
+        if !self.wiring.edits.review.shows_whole(id) {
+            self.on_edit_action(Action::OpenWhole(id.into()), cx);
+        }
+        self.edit_comment(id, 0, cx);
     }
 
     /// Call after every change of the review state, so the rows on screen are never of a diff
@@ -287,21 +371,36 @@ impl ArvineView {
         }
     }
 
-    /// True if the key was for the Edits view.
-    pub(super) fn edits_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        if self.key_closes_file_menu(event, cx) {
-            return true;
-        }
-        let edits = &self.wiring.edits;
-        let view = self.wiring.tab.shown().then_some(edits.view);
-        let typing = self.wiring.code_peek.reason.is_some()
-            || self.show_palette
+    /// True while an input or overlay outside Code Peek has the keyboard.
+    pub(super) fn typing_elsewhere(&self) -> bool {
+        self.show_palette
             || self.rename_edit.is_some()
             || self.worktree_input.is_some()
             || self.show_menu
             || self.show_view_settings
-            || leader_live(self.leader_armed, Instant::now());
-        match edit_key(view, typing, &edits.review, event) {
+            || leader_live(self.leader_armed, Instant::now())
+    }
+
+    /// True if the key was for the Edits view.
+    pub(super) fn edits_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        // First, whatever is on screen by now.
+        if repeats_closer(&mut self.wiring.edits.closer, event) {
+            return true;
+        }
+        if self.key_closes_file_menu(event, cx) {
+            return true;
+        }
+        let view = self.wiring.tab.shown().then_some(self.wiring.edits.view);
+        let typing = self.wiring.code_peek.reason.is_some() || self.typing_elsewhere();
+        let edits = &mut self.wiring.edits;
+        let commented = comment_input(view, typing, &mut edits.review, &mut edits.closer, event);
+        if commented.is_some() {
+            self.edits_changed(cx);
+        }
+        if commented == Some(true) {
+            return true;
+        }
+        match edit_key(view, typing, &self.wiring.edits.review, event) {
             EditKey::Pass => return false,
             EditKey::Swallow => {}
             EditKey::Do(action) => self.on_edit_action(action, cx),
@@ -363,7 +462,19 @@ impl ArvineView {
             let _ = view.update(cx, |this, cx| {
                 let edits = &mut this.wiring.edits;
                 let jobs = edits.review.finish(done);
+                edits.review.close_hidden_input();
                 edits.drop_gone_menu();
+                // Decisions and reloads, the only sources of messages, both end up here.
+                let new = edits.review.take_messages();
+                if !new.is_empty() {
+                    let io = GuiPaneIo {
+                        ptys: Arc::clone(&this.ptys),
+                        failures: Arc::clone(&this.spawn_failures),
+                    };
+                    edits
+                        .messages
+                        .deliver(new, |pane, text| io.paste(pane, text));
+                }
                 if let Some(next) = entry.and_then(|id| edits.queue.next(&id)) {
                     this.spawn_edit_job(next, cx);
                 }
@@ -426,6 +537,161 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         }
+    }
+
+    /// A key press that also types `typed`.
+    fn typing_press(keys: &'static str, typed: &str) -> KeyDownEvent {
+        let mut event = press(keys);
+        event.keystroke.key_char = Some(typed.into());
+        event
+    }
+
+    fn feed(edits: &mut Edits, event: &KeyDownEvent) -> Option<bool> {
+        let view = Some(PeekView::Edits);
+        comment_input(view, false, &mut edits.review, &mut edits.closer, event)
+    }
+
+    /// The open input's text and the number of saved comments of a file.
+    fn noted(edits: &Edits, id: &str) -> (Option<String>, usize) {
+        let comments = edits.review.comments(id);
+        let draft = comments.and_then(|c| c.draft().map(|(_, c)| c.text.clone()));
+        (draft, edits.review.comment_count(id))
+    }
+
+    /// `two_pending` with an input open on the selected file.
+    fn commenting() -> (TempDir, Edits, String) {
+        let (dir, mut edits) = two_pending();
+        let id = edits.review.selected.clone().unwrap();
+        // An input only stays open on a file shown whole.
+        drive(&mut edits, Action::OpenWhole(id.clone()));
+        edits.review.start_comment(&id, Side::New, 1, "line");
+        (dir, edits, id)
+    }
+
+    #[test]
+    fn an_open_input_takes_every_key_and_nothing_is_decided() {
+        let (_dir, mut edits, id) = commenting();
+        for event in [
+            typing_press("a", "a"),
+            typing_press("space", " "),
+            typing_press("b", "b"),
+            press("ctrl-backspace"),
+            typing_press("c", "c"),
+            typing_press("cmd-v", "v"),
+            typing_press("ctrl-x", "x"),
+            typing_press("alt-y", "y"),
+            press("tab"),
+        ] {
+            assert_eq!(
+                feed(&mut edits, &event),
+                Some(true),
+                "{:?}",
+                event.keystroke
+            );
+        }
+        // Backspace took the "b" and "c" was typed; shortcuts typed nothing.
+        assert_eq!(noted(&edits, &id), (Some("a c".into()), 0));
+        assert_eq!(feed(&mut edits, &press("ctrl-enter")), Some(true));
+        assert_eq!(noted(&edits, &id), (None, 1));
+        assert_eq!(edits.review.pending.len(), 2);
+        // With the input closed the same key accepts again.
+        assert_eq!(feed(&mut edits, &press("ctrl-enter")), None);
+        let key = edit_key(
+            Some(PeekView::Edits),
+            false,
+            &edits.review,
+            &press("ctrl-enter"),
+        );
+        assert_eq!(key, EditKey::Do(Action::Act(Act::Accept, id)));
+    }
+
+    #[test]
+    fn a_question_gets_the_keys_and_the_typed_text_stays() {
+        let (_dir, mut edits, id) = commenting();
+        assert_eq!(feed(&mut edits, &typing_press("a", "a")), Some(true));
+        edits.review.ask = Some(Ask::DeleteArchives);
+        for (keys, want) in [
+            ("escape", EditKey::Do(Action::Cancel)),
+            ("ctrl-enter", EditKey::Swallow),
+            ("ctrl-backspace", EditKey::Swallow),
+        ] {
+            assert_eq!(feed(&mut edits, &press(keys)), None, "{keys}");
+            let key = edit_key(Some(PeekView::Edits), false, &edits.review, &press(keys));
+            assert_eq!(key, want, "{keys}");
+            assert_eq!(noted(&edits, &id), (Some("a".into()), 0), "{keys}");
+        }
+    }
+
+    #[test]
+    fn a_held_closing_key_is_swallowed_until_a_fresh_press() {
+        let held = |keys| KeyDownEvent {
+            is_held: true,
+            ..press(keys)
+        };
+        for (closing, other) in [
+            ("enter", "escape"),
+            ("escape", "enter"),
+            ("ctrl-enter", "backspace"),
+        ] {
+            let (_dir, mut edits, _id) = commenting();
+            assert_eq!(feed(&mut edits, &press(closing)), Some(true), "{closing}");
+            let mut repeat = held(closing);
+            // Ctrl may be let go before the key.
+            repeat.keystroke.modifiers = Modifiers::default();
+            for _ in 0..2 {
+                assert!(repeats_closer(&mut edits.closer, &repeat), "{closing}");
+            }
+            assert!(!repeats_closer(&mut edits.closer, &held(other)), "{other}");
+            assert!(!repeats_closer(&mut edits.closer, &press(closing)));
+            assert!(!repeats_closer(&mut edits.closer, &held(closing)));
+        }
+        // Saved without a key, as by a click elsewhere: nothing is swallowed.
+        let (_dir, mut edits, id) = commenting();
+        assert_eq!(feed(&mut edits, &typing_press("a", "a")), Some(true));
+        edits.review.start_comment(&id, Side::New, 2, "other");
+        for keys in ["enter", "escape", "a"] {
+            assert!(!repeats_closer(&mut edits.closer, &held(keys)), "{keys}");
+        }
+    }
+
+    #[test]
+    fn enter_cmd_enter_and_escape_close_the_input() {
+        for (keys, saved) in [("enter", 1), ("cmd-enter", 1), ("escape", 0)] {
+            let (_dir, mut edits, id) = commenting();
+            assert_eq!(feed(&mut edits, &typing_press("a", "a")), Some(true));
+            assert_eq!(feed(&mut edits, &press(keys)), Some(true), "{keys}");
+            assert_eq!(noted(&edits, &id), (None, saved), "{keys}");
+        }
+    }
+
+    #[test]
+    fn without_an_input_or_the_keyboard_no_key_is_taken() {
+        let (_dir, mut edits) = two_pending();
+        for keys in ["ctrl-enter", "ctrl-backspace", "escape", "a"] {
+            assert_eq!(feed(&mut edits, &press(keys)), None, "{keys}");
+        }
+        let (_dir, mut edits, id) = commenting();
+        for (view, typing) in [
+            (None, false),
+            (Some(PeekView::Pr), false),
+            (Some(PeekView::Edits), true),
+        ] {
+            let event = typing_press("a", "a");
+            let taken = comment_input(view, typing, &mut edits.review, &mut edits.closer, &event);
+            assert_eq!(taken, None, "{view:?} {typing}");
+            assert_eq!(noted(&edits, &id), (Some(String::new()), 0));
+        }
+    }
+
+    #[test]
+    fn an_input_whose_file_left_the_screen_closes_and_lets_the_key_through() {
+        let (_dir, mut edits, id) = commenting();
+        assert_eq!(feed(&mut edits, &typing_press("a", "a")), Some(true));
+        let other = edits.review.pending.iter().find(|f| f.item.id != id);
+        let other = other.unwrap().item.id.clone();
+        drive(&mut edits, Action::Select(other));
+        assert_eq!(feed(&mut edits, &typing_press("b", "b")), Some(false));
+        assert_eq!(noted(&edits, &id), (None, 1));
     }
 
     #[test]
