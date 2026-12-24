@@ -261,7 +261,7 @@ impl ArvineView {
         let t = self.theme;
         let rows = snap.map_or_else(Vec::new, |s| {
             screen_rows(s, &t, |row, line| {
-                self.mouse.row_highlight(pid, row, line, &t)
+                self.mouse.row_highlight(pid, s.selection, row, line, &t)
             })
         });
         TerminalElement {
