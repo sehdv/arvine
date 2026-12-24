@@ -184,6 +184,41 @@ pub fn insert_cursor_marker(line: &str, cursor_col: usize) -> String {
     out
 }
 
+/// Characters of a comment.
+pub const MAX_CHARS: usize = 500;
+
+/// What a key did to the text being typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typed {
+    Edited,
+    Cancel,
+    Save,
+}
+
+/// Feeds one key to a one-line input of at most [`MAX_CHARS`] characters.
+pub fn type_key(
+    text: &mut String,
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+) -> Typed {
+    match key.to_ascii_lowercase().as_str() {
+        "escape" => return Typed::Cancel,
+        "enter" => return Typed::Save,
+        "backspace" => {
+            text.pop();
+        }
+        _ if !ctrl && !alt => {
+            let room = MAX_CHARS.saturating_sub(text.chars().count());
+            let typed = key_char.unwrap_or_default().chars();
+            text.extend(typed.filter(|c| !c.is_control()).take(room));
+        }
+        _ => {}
+    }
+    Typed::Edited
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +233,22 @@ mod tests {
             map_keystroke("enter", None, false, false, false),
             InputAction::WritePty(b"\r".to_vec())
         );
+    }
+
+    #[test]
+    fn type_key_types_deletes_cancels_and_saves() {
+        let mut text = "a".repeat(MAX_CHARS - 1);
+        let full = format!("{text}é");
+        let cut = "a".repeat(MAX_CHARS - 1);
+        for (key, key_char, ctrl, typed, left) in [
+            ("e", Some("é\nz"), false, Typed::Edited, &full),
+            ("v", Some("v"), true, Typed::Edited, &full),
+            ("Backspace", None, false, Typed::Edited, &cut),
+            ("escape", None, false, Typed::Cancel, &cut),
+            ("enter", None, false, Typed::Save, &cut),
+        ] {
+            assert_eq!(type_key(&mut text, key, key_char, ctrl, false), typed);
+            assert_eq!(&text, left, "{key}");
+        }
     }
 }

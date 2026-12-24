@@ -1,3 +1,6 @@
+// Tests include gui files by path, so those files name this crate's modules as `arvine::`.
+extern crate self as arvine;
+
 pub mod capture;
 pub mod cli;
 pub mod context_menu;

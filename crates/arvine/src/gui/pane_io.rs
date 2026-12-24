@@ -37,7 +37,6 @@ impl GuiPaneIo {
     }
 
     /// Puts `text` into the pane's input without submitting it.
-    #[allow(dead_code)] // no caller until review comments are sent
     pub fn paste(&self, pane: PaneId, text: &str) -> Result<(), String> {
         let ptys = self.ptys.lock().map_err(|e| e.to_string())?;
         let s = self.live(&ptys, pane)?;

@@ -4,10 +4,8 @@
 use arvine_mux::flatten_line;
 use arvine_mux::text_diff::TextDiff;
 
+pub use crate::terminal_input::{type_key, Typed, MAX_CHARS};
 pub use arvine_mux::text_diff::Side;
-
-/// Characters of a comment.
-pub const MAX_CHARS: usize = 500;
 
 const ROW_CHARS: usize = 100;
 const QUOTE_CHARS: usize = 120;
@@ -22,38 +20,6 @@ pub struct Comment {
     pub text: String,
     /// The line is no longer there ("line changed").
     pub lost: bool,
-}
-
-/// What a key did to the text being typed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Typed {
-    Edited,
-    Cancel,
-    Save,
-}
-
-/// Feeds one key to a one-line input of at most [`MAX_CHARS`] characters.
-pub fn type_key(
-    text: &mut String,
-    key: &str,
-    key_char: Option<&str>,
-    ctrl: bool,
-    alt: bool,
-) -> Typed {
-    match key.to_ascii_lowercase().as_str() {
-        "escape" => return Typed::Cancel,
-        "enter" => return Typed::Save,
-        "backspace" => {
-            text.pop();
-        }
-        _ if !ctrl && !alt => {
-            let room = MAX_CHARS.saturating_sub(text.chars().count());
-            let typed = key_char.unwrap_or_default().chars();
-            text.extend(typed.filter(|c| !c.is_control()).take(room));
-        }
-        _ => {}
-    }
-    Typed::Edited
 }
 
 /// The comments of one file.
@@ -215,22 +181,29 @@ pub fn message(path: &str, accepted: bool, comments: &[Comment]) -> Option<Strin
     };
     let mut message = format!("arvine: {} was {decision}. Comments:", clean(path));
     for comment in comments {
-        let removed = match comment.side {
-            Side::Old => "removed ",
-            Side::New => "",
-        };
-        message.push_str(&format!("\n- {removed}line {}", comment.line));
-        let quoted = clean(&comment.quoted);
-        let quoted: String = quoted.trim().chars().take(QUOTE_CHARS).collect();
-        if !quoted.is_empty() {
-            message.push_str(&format!(" `{quoted}`"));
-        }
-        if comment.lost {
-            message.push_str(" (changed since)");
-        }
-        message.push_str(&format!(": {}", clean(&comment.text).trim()));
+        message.push('\n');
+        message.push_str(&message_line(comment));
     }
     Some(message)
+}
+
+/// One comment as a line of a message: "- line N `quoted`: text".
+pub fn message_line(comment: &Comment) -> String {
+    let removed = match comment.side {
+        Side::Old => "removed ",
+        Side::New => "",
+    };
+    let mut line = format!("- {removed}line {}", comment.line);
+    let quoted = clean(&comment.quoted);
+    let quoted: String = quoted.trim().chars().take(QUOTE_CHARS).collect();
+    if !quoted.is_empty() {
+        line.push_str(&format!(" `{quoted}`"));
+    }
+    if comment.lost {
+        line.push_str(" (changed since)");
+    }
+    line.push_str(&format!(": {}", clean(&comment.text).trim()));
+    line
 }
 
 /// No control character, line break or bidi mark. Without its escape a paste
