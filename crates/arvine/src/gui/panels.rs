@@ -705,6 +705,10 @@ impl ArvineView {
                         };
                         let label = self.sidebar_label(pane_id, &row.name);
                         let name = row.name.clone();
+                        let editing = self
+                            .rename_edit
+                            .as_ref()
+                            .is_some_and(|(e, _)| e.ws == pane_id);
                         let number = div()
                             .flex()
                             .items_center()
@@ -765,7 +769,18 @@ impl ArvineView {
                                     .min_w(px(0.))
                                     .flex()
                                     .flex_col()
-                                    .child(div().truncate().child(label))
+                                    .child(div().map(|el| {
+                                        if editing {
+                                            // Right-aligned overflow keeps the caret in view.
+                                            el.flex()
+                                                .justify_end()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(div().flex_shrink_0().mr_auto().child(label))
+                                        } else {
+                                            el.truncate().child(label)
+                                        }
+                                    }))
                                     .child(
                                         div()
                                             .truncate()
@@ -1149,6 +1164,28 @@ mod tests {
                 assert_eq!(got, want, "{workspaces} workspaces, query {query:?}");
             }
             manager.create_workspace(format!("ws{workspaces}"), std::env::temp_dir());
+        }
+    }
+
+    /// The caret ends the label, so only the row being renamed keeps its right end in view.
+    #[test]
+    fn only_the_renamed_row_shows_the_end_of_its_name() {
+        let source: String = include_str!("panels.rs")
+            .split("mod tests")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        for need in [
+            "letediting=self.rename_edit.as_ref().is_some_and(|(e,_)|e.ws==pane_id);",
+            ".child(div().map(|el|{ifediting{",
+            "el.flex().justify_end().overflow_hidden().whitespace_nowrap()\
+             .child(div().flex_shrink_0().mr_auto().child(label))",
+            "}else{el.truncate().child(label)}})).child(div().truncate()\
+             .text_color(t.text_muted()).child(row.place()),)",
+        ] {
+            let need: String = need.split_whitespace().collect();
+            assert!(source.contains(&need), "missing {need}");
         }
     }
 
