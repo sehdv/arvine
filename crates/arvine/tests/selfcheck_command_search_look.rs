@@ -5,7 +5,9 @@ use std::path::Path;
 
 fn source() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui/panels.rs");
-    std::fs::read_to_string(path).expect("read panels.rs")
+    std::fs::read_to_string(path)
+        .expect("read panels.rs")
+        .replace("\r\n", "\n")
 }
 
 fn between(src: &str, from: &str, to: &str) -> String {
