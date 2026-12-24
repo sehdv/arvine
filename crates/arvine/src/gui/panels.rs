@@ -116,7 +116,7 @@ impl PaneRow {
     }
 }
 
-fn leaves(node: &SplitNode, out: &mut Vec<PaneId>) {
+pub(super) fn leaves(node: &SplitNode, out: &mut Vec<PaneId>) {
     match node {
         SplitNode::Leaf(pane) => out.push(*pane),
         SplitNode::Split { first, second, .. } => {
@@ -579,9 +579,11 @@ impl ArvineView {
                         .flex_col()
                         .gap(Space::xs())
                         .child(div().text_color(t.text_primary()).child("Nothing here yet"))
-                        .child(div().text_color(t.text_muted()).child(
-                            "Agent tool hooks and workspace activity appear here automatically.",
-                        ))
+                        .child(
+                            div().text_color(t.text_muted()).child(
+                                "Agent tool hooks and pane activity appear here automatically.",
+                            ),
+                        )
                         .child(
                             div()
                                 .mt(px(2.))
@@ -618,7 +620,7 @@ impl ArvineView {
     }
 
     /// A click on a row or tile: its workspace and pane become the focused ones, in view.
-    fn show_pane(
+    pub(super) fn show_pane(
         &mut self,
         ws: WorkspaceId,
         pane: PaneId,
@@ -675,10 +677,7 @@ impl ArvineView {
                             .hover(|s| s.bg(t.bg_card_active()))
                             .tooltip(tip(
                                 t,
-                                crate::shortcuts::tip(
-                                    "New workspace",
-                                    Some(AppShortcut::NewWorkspace),
-                                ),
+                                crate::shortcuts::tip("New pane", Some(AppShortcut::NewWorkspace)),
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,

@@ -551,19 +551,6 @@ impl ArvineView {
         cx.notify();
     }
 
-    pub(super) fn cycle_workspace(&mut self, delta: isize) {
-        self.wiring.tab.leave();
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
-        let cur = mgr
-            .active_workspace_id()
-            .and_then(|a| ids.iter().position(|id| *id == a))
-            .unwrap_or(0);
-        if let Some(next) = crate::menu_state::wrap_index(ids.len(), cur, delta) {
-            let _ = mgr.select_workspace(ids[next]);
-        }
-    }
-
     pub(super) fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         self.show_palette = !self.show_palette;
         self.palette_query.clear();
@@ -1253,7 +1240,7 @@ impl Render for ArvineView {
                 .justify_center()
                 .gap(Space::md())
                 .text_color(t.text_muted())
-                .child("No active workspace.")
+                .child("No open panes.")
                 .child(
                     div()
                         .px(Space::md())
@@ -1270,7 +1257,7 @@ impl Render for ArvineView {
                         .items_center()
                         .gap(Space::xs())
                         .child(icons::icon(icons::PLUS, 14., t.icon()))
-                        .child("New workspace"),
+                        .child("New pane"),
                 )
                 .child(format!(
                     "or press {}",
