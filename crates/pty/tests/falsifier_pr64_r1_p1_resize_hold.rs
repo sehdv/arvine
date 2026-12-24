@@ -360,7 +360,10 @@ fn keeps_resizes_returning_while_output_floods() {
     let js = "let k=0;const p=()=>{let s='';for(let i=0;i<50;i++)s+='flood '+(k++)+' '+'y'.repeat(60)+'\\r\\n';\
               process.stdout.write(s,()=>setImmediate(p))};p();setTimeout(()=>process.exit(),120000)";
     let session = Arc::new(node(js.to_string(), 80, 24, 500));
-    wait_for(&session, "flood 200 ");
+    wait_until("a long history of flood", || {
+        let kept = session.tail(usize::MAX);
+        kept.len() >= 200 && kept.concat().contains("flood ")
+    });
     let (done, finished) = mpsc::channel();
     let other = Arc::clone(&session);
     let before = console.resized();
