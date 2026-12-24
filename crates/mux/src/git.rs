@@ -339,6 +339,7 @@ pub fn worktree_status(path: &Path) -> Result<WorktreeStatus, String> {
             "-l1000",
             "--no-ext-diff",
             "--no-relative",
+            "--",
         ],
     )?;
     for line in numstat.lines() {
@@ -682,9 +683,10 @@ pub fn folder_git(cwd: &Path) -> Option<FolderGit> {
     let has_head = head.is_ok();
     let branch = match head {
         // A detached HEAD prints "HEAD", which has no such prefix.
-        Ok(name) => name.strip_prefix("refs/heads/").map(str::to_string),
-        // No commit yet (the branch still has a name), or no repository.
-        Err(_) => Some(run_git(cwd, &["branch", "--show-current"]).ok()?).filter(|b| !b.is_empty()),
+        Ok(name) if !name.is_empty() => name.strip_prefix("refs/heads/").map(str::to_string),
+        // Nothing printed (another ref is called HEAD too), no commit yet (the branch still
+        // has a name), or no repository.
+        _ => Some(run_git(cwd, &["branch", "--show-current"]).ok()?).filter(|b| !b.is_empty()),
     };
     let files = parse_numstat(&run_diff(cwd, has_head, &["--numstat", "-z"]).ok()?);
     Some(FolderGit {
@@ -702,6 +704,8 @@ fn run_diff(cwd: &Path, has_head: bool, format: &[&str]) -> Result<String, Strin
     args.extend(["--no-color", "--no-ext-diff", "--no-relative"]);
     args.extend(["--no-textconv", "--submodule=short", "-l1000"]);
     args.extend(format);
+    // Ends the revisions, so a file called HEAD is not ambiguous.
+    args.push("--");
     run_git(cwd, &args)
 }
 
@@ -855,6 +859,35 @@ mod tests {
                 "{state}: {log}"
             );
             repo_git(root, &["checkout", "-q", "--detach"]);
+        }
+    }
+
+    #[test]
+    fn a_file_or_ref_called_head_changes_neither_branch_nor_counts() {
+        let strays = [None, Some("refs/heads/HEAD"), Some("refs/tags/HEAD")];
+        for stray in strays {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            init(root, "main");
+            put(root, "HEAD", "a\n");
+            repo_git(root, &["add", "."]);
+            check(root, Some("main"), (1, 0), "no commit yet");
+            commit_all(root);
+            if let Some(name) = stray {
+                // Written as a file: some git versions refuse to make such a ref.
+                let sha = run_git(root, &["rev-parse", "--verify", "HEAD"]).expect("head");
+                put(&root.join(".git"), name, &sha);
+            }
+            put(root, "HEAD", "a\nb\n");
+            for (detached, branch) in [(false, Some("main")), (true, None)] {
+                if detached {
+                    repo_git(root, &["checkout", "-q", "--detach"]);
+                }
+                let case = format!("{stray:?}, detached: {detached}");
+                check(root, branch, (1, 0), &case);
+                let status = worktree_status(root).expect("status");
+                assert_eq!((status.insertions, status.deletions), (1, 0), "{case}");
+            }
         }
     }
 
