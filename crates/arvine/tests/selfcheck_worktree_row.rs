@@ -51,7 +51,6 @@ fn plain(d: &str) -> bool {
         "border_1",
         "Radius::pill",
         ".bg(t.bg_card())",
-        "BOLD",
         "border_focus",
     ]
     .iter()
@@ -159,9 +158,9 @@ fn the_row_has_the_short_lists_shape(d: &str) -> bool {
     d.contains(
         ".id((\"wt-row\",idx)).group(\"wt-item\").px(Space::xs()).py(px(3.)).rounded(Radius::sm())",
     ) && d.contains(".flex_col().gap(Space::xs())")
-        && d.matches("text_size(").count() == 1
+        && d.matches("text_size(").count() == 2
         && d.contains(".text_size(px(10.))")
-        && !d.contains("font_weight")
+        && d.matches("font_weight").count() == 1
 }
 
 fn the_tooltip_gets_path_agents_and_error(d: &str) -> bool {
@@ -310,7 +309,7 @@ fn run(src: &str, checks: &[Check]) {
 }
 
 #[test]
-fn the_worktree_row_is_plain_and_single_line() {
+fn the_worktree_row_is_plain() {
     run(&drawer(), &ROW);
 }
 

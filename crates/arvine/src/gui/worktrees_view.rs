@@ -655,6 +655,7 @@ impl ArvineView {
                 let wt_main = main_path.clone();
                 let reveal = wt.path.clone();
                 let status = statuses.remove(&wt.path);
+                let path_str = wt.path.to_string_lossy().to_string();
                 let tooltip = row_tooltip(
                     &wt.path.to_string_lossy(),
                     agents
@@ -713,25 +714,46 @@ impl ArvineView {
                             .flex_1()
                             .min_w(px(0.))
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(Space::xs())
+                            .flex_col()
+                            .gap(px(2.))
                             .overflow_hidden()
                             .tooltip(tip(t, tooltip))
-                            .child(icons::icon(icons::BRANCH, 12., t.icon()).flex_shrink_0())
                             .child(
                                 div()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .text_color(t.text_primary())
-                                    .child(label),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(Space::xs())
+                                    .overflow_hidden()
+                                    .child(
+                                        icons::icon(icons::BRANCH, 12., t.icon()).flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.text_primary())
+                                            .child(label),
+                                    )
+                                    .when(is_main, |el| {
+                                        el.child(tag("main".into(), t.text_muted()))
+                                    })
+                                    .when(is_open, |el| el.child(tag("open".into(), t.diff_add())))
+                                    .when(wt.prunable, |el| {
+                                        el.child(tag("prunable".into(), t.warm_orange(0xff)))
+                                    })
+                                    .children(counts),
                             )
-                            .when(is_main, |el| el.child(tag("main".into(), t.text_muted())))
-                            .when(is_open, |el| el.child(tag("open".into(), t.diff_add())))
-                            .when(wt.prunable, |el| {
-                                el.child(tag("prunable".into(), t.warm_orange(0xff)))
-                            })
-                            .children(counts),
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_start()
+                                    .text_size(px(10.))
+                                    .text_color(t.text_muted())
+                                    .child(path_str),
+                            ),
                     )
                     .child(
                         // Hidden, not absent: the row must not move when the buttons appear.
