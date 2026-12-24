@@ -57,7 +57,6 @@ type Span = Option<((usize, usize), (usize, usize))>;
 
 /// Presses the row, sends the output and drags to the last cell of the view where a twin with
 /// unique rows has the pressed one. Returns the highlighted cells and the right ones.
-
 fn press(alternate: bool, mark: fn(usize) -> String, output: &str, row: usize) -> (Span, Span) {
     let mut twin = filled(alternate, unique);
     let _ = twin.advance(output.as_bytes());
