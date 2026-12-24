@@ -182,6 +182,15 @@ fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
 }
 
 impl ArvineView {
+    /// The highlighted row of command search: the stored one, limited to what matches now.
+    pub(super) fn palette_row(&self) -> usize {
+        let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+        let open: Vec<_> = mgr.workspaces().into_iter().cloned().collect();
+        let all = build_palette_entries(&open);
+        let count = filter_palette(&all, &self.palette_query).len();
+        self.palette_selected.min(count.saturating_sub(1))
+    }
+
     pub(super) fn render_palette_overlay(
         &self,
         workspaces: &[Workspace],

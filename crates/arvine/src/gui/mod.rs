@@ -856,7 +856,7 @@ impl ArvineView {
                 cx.notify();
             }
             "up" => {
-                self.select_palette(self.palette_selected.saturating_sub(1));
+                self.select_palette(self.palette_row().saturating_sub(1));
                 cx.notify();
             }
             "down" => {
