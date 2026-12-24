@@ -754,7 +754,11 @@ impl ArvineView {
                             .tooltip(tip(t, "Close pane".to_string()))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    // The next row moves under the pointer after a close.
+                                    if ev.click_count > 1 {
+                                        return cx.stop_propagation();
+                                    }
                                     cx.stop_propagation();
                                     this.close_pane_or_workspace(ws_id, pane_id, window, cx);
                                 }),
@@ -1300,6 +1304,31 @@ mod tests {
             assert_eq!(heading, (idx == 0).then_some("Commands"), "{}", entry.title);
             previous = Some(&entry.action);
         }
+    }
+
+    /// The first click moves the next row under the pointer, so a repeated one closes nothing.
+    #[test]
+    fn a_rows_close_button_closes_on_a_first_click_only() {
+        let source: String = include_str!("panels.rs")
+            .split("mod tests")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or_default())
+            .flat_map(str::split_whitespace)
+            .collect();
+        let button = source
+            .split_once("(\"row-close\",pane_id)")
+            .and_then(|(_, rest)| rest.split_once("icons::CLOSE"))
+            .map(|(button, _)| button)
+            .unwrap_or_default();
+        // A repeated click is still swallowed, or it would reach the row and focus its pane.
+        let guarded = "cx.listener(move|this,ev:&MouseDownEvent,window,cx|{\
+            ifev.click_count>1{returncx.stop_propagation();}\
+            cx.stop_propagation();\
+            this.close_pane_or_workspace(ws_id,pane_id,window,cx);}";
+        assert!(button.contains(guarded), "{button}");
+        assert_eq!(button.matches("close_pane_or_workspace(").count(), 1);
     }
 
     #[test]
