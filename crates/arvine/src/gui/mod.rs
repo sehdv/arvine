@@ -482,7 +482,7 @@ impl ArvineView {
                 self.git_last = Some((id, now));
                 self.git_focus_gained = false;
                 dirty |= self.pr_diffs.retry_failed();
-                self.refresh_pane_diffs(mgr.workspace(id));
+                self.refresh_pane_diffs(&mgr);
                 let bg_mgr = Arc::clone(&self.manager);
                 let git_gen = Arc::clone(&self.git_gen);
                 let gen = git_gen.fetch_add(1, Ordering::SeqCst) + 1;
