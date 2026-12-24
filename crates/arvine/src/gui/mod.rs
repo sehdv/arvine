@@ -461,9 +461,7 @@ impl ArvineView {
                 }
             }
         }
-        if !cwd_reports.is_empty() {
-            cwd::apply_reports(&mut mgr, cwd_reports);
-        }
+        let mut folders_stale = cwd::apply_reports(&mut mgr, cwd_reports);
         if self.last_rss_refresh.elapsed() >= Duration::from_secs(2) {
             self.last_rss_refresh = Instant::now();
             if let Some(bytes) = process_rss_bytes() {
@@ -487,7 +485,7 @@ impl ArvineView {
                 self.git_last = Some((id, now));
                 self.git_focus_gained = false;
                 dirty |= self.pr_diffs.retry_failed();
-                self.refresh_pane_diffs(&mgr);
+                folders_stale = true;
                 let bg_mgr = Arc::clone(&self.manager);
                 let git_gen = Arc::clone(&self.git_gen);
                 let gen = git_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -517,6 +515,9 @@ impl ArvineView {
                     }
                 });
             }
+        }
+        if folders_stale {
+            self.refresh_pane_diffs(&mgr);
         }
         dirty
     }
