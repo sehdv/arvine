@@ -4,10 +4,11 @@ const START: &str = "\x1b[200~";
 const END: &str = "\x1b[201~";
 
 /// Bytes to send for a paste. In bracketed mode, embedded markers are stripped
-/// (repeatedly, so fragments cannot rebuild one) before wrapping.
+/// (repeatedly, so fragments cannot rebuild one) before wrapping. Otherwise each
+/// line break is sent as Enter (`\r`).
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     if !bracketed {
-        return text.as_bytes().to_vec();
+        return text.replace("\r\n", "\r").replace('\n', "\r").into_bytes();
     }
     let mut clean = text.to_string();
     while clean.contains(START) || clean.contains(END) {
