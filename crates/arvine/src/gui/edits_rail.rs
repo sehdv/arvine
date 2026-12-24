@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 use arvine_mux::file_tree::{FileStatus, NodeKind, TreeFile, TreeRow};
 use gpui::{
     div, prelude::*, px, transparent_black, turns, uniform_list, AnyElement, Context, Div,
-    MouseButton, MouseDownEvent, Pixels, Rgba, ScrollStrategy, SharedString, Stateful,
-    Transformation, UniformListScrollHandle,
+    FontWeight, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollStrategy, SharedString, Stateful,
+    Svg, Transformation, UniformListScrollHandle,
 };
 
 use super::code_peek_diff::visible;
@@ -23,7 +23,14 @@ use crate::opener::shell_path;
 use crate::theme::{Radius, Space, Theme};
 use crate::window_controls::Os;
 
-pub(super) const ROW_H: f32 = 24.;
+pub(super) const ROW_H: f32 = 22.;
+/// Name of the group on an element that holds tree rows; their indent lines show while the
+/// pointer is over it.
+pub(super) const TREE_GROUP: &str = "edit-tree";
+/// Width of a tree row's first slot: a folder's arrow or a file's icon.
+const SLOT: f32 = 16.;
+/// Name of the group on an [`icon_button`], so that its glyph can follow the pointer over it.
+const BUTTON_GROUP: &str = "row-button";
 
 /// What the list last showed: tab, open archive, selected file.
 type Shown = (Tab, Option<String>, Option<String>);
@@ -70,22 +77,50 @@ fn newly_selected<'a>(last: &Shown, now: &'a Shown) -> Option<&'a str> {
     now.2.as_deref().filter(|_| same_list && last.2 != now.2)
 }
 
-fn act_icon(act: Act, t: Theme) -> (&'static str, Rgba) {
+fn act_icon(act: Act) -> &'static str {
     match act {
-        Act::Accept => (icons::CHECK, t.diff_add()),
-        Act::Reject => (icons::CLOSE, t.diff_del()),
-        Act::Reapply => (icons::REDO, t.icon()),
-        Act::Revert => (icons::UNDO, t.icon()),
+        Act::Accept => icons::LIST_CHECK,
+        Act::Reject => icons::LIST_CLOSE,
+        Act::Reapply => icons::LIST_REDO,
+        Act::Revert => icons::LIST_UNDO,
     }
+}
+
+/// The glyph of an [`icon_button`] in a row.
+pub(super) fn button_glyph(path: &'static str, t: Theme) -> Svg {
+    icons::icon(path, 16., t.list_icon())
+        .group_hover(BUTTON_GROUP, move |s| s.text_color(t.list_text()))
 }
 
 /// Colour of a file's name, and whether it is struck through.
 pub(super) fn name_look(status: &FileStatus, t: Theme) -> (Rgba, bool) {
     match status {
-        FileStatus::Added => (t.diff_add(), false),
-        FileStatus::Modified | FileStatus::Renamed { .. } => (t.warm_orange(0xff), false),
-        FileStatus::Deleted => (t.diff_del(), true),
+        FileStatus::Added => (t.file_added(), false),
+        FileStatus::Modified => (t.file_modified(), false),
+        FileStatus::Renamed { .. } => (t.file_renamed(), false),
+        FileStatus::Deleted => (t.file_deleted(), true),
     }
+}
+
+fn letter(status: &FileStatus) -> &'static str {
+    match status {
+        FileStatus::Added => "A",
+        FileStatus::Modified => "M",
+        FileStatus::Deleted => "D",
+        FileStatus::Renamed { .. } => "R",
+    }
+}
+
+/// Names a file's status at the end of its row.
+pub(super) fn status_letter(status: &FileStatus, t: Theme) -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .justify_center()
+        .w(px(14.))
+        .text_size(px(12.))
+        .text_color(name_look(status, t).0)
+        .child(letter(status))
 }
 
 fn file_label(name: &str, status: &FileStatus) -> String {
@@ -111,6 +146,11 @@ fn ago(ms: u64) -> String {
 
 /// A row of either list; all have the same height.
 pub(super) fn list_row(t: Theme, id: String, indent: Pixels) -> Stateful<Div> {
+    shaded_row(t, id, indent, t.list_hover())
+}
+
+/// [`list_row`] with another shade under the pointer.
+fn shaded_row(t: Theme, id: String, indent: Pixels, hover: Rgba) -> Stateful<Div> {
     div()
         .id(SharedString::from(id))
         .w_full()
@@ -120,10 +160,11 @@ pub(super) fn list_row(t: Theme, id: String, indent: Pixels) -> Stateful<Div> {
         .gap(px(6.))
         .pl(indent)
         .pr(Space::xs())
-        .rounded(Radius::sm())
+        .rounded(px(3.))
         .overflow_hidden()
         .cursor_pointer()
-        .hover(move |s| s.bg(t.bg_card_active()))
+        .text_color(t.list_text())
+        .hover(move |s| s.bg(hover))
 }
 
 pub(super) fn small(t: Theme, text: impl IntoElement) -> Div {
@@ -142,6 +183,7 @@ pub(super) fn icon_button(el: Stateful<Div>, t: Theme, tooltip: &str) -> Statefu
         .flex_shrink_0()
         .items_center()
         .justify_center()
+        .group(BUTTON_GROUP)
         .tooltip(tip(t, tooltip.into()))
 }
 
@@ -201,28 +243,53 @@ fn on_press(row: Stateful<Div>, action: Action, cx: &mut Context<ArvineView>) ->
     )
 }
 
+/// The arrow of a folder or pull request row, pointing down when `open`.
+pub(super) fn arrow(open: bool, t: Theme) -> Svg {
+    icons::icon(icons::LIST_ARROW, SLOT, t.list_icon()).when(open, |glyph| {
+        glyph.with_transformation(Transformation::rotate(turns(0.25)))
+    })
+}
+
+/// The text of a folder row's name.
+fn folder_label(row: &TreeRow) -> String {
+    visible(&row.name)
+}
+
 pub(super) fn folder_row(row: &TreeRow, t: Theme) -> Stateful<Div> {
-    let icon = match row.kind {
-        NodeKind::Repo => icons::FOLDER_GIT,
-        NodeKind::Worktree => icons::BRANCH,
-        _ if row.open => icons::FOLDER_OPEN,
-        _ => icons::FOLDER,
-    };
-    let mut chevron = icons::icon(icons::CHEVRON_RIGHT, 10., t.icon());
-    if row.open {
-        chevron = chevron.with_transformation(Transformation::rotate(turns(0.25)));
-    }
+    let name = div()
+        .min_w(px(0.))
+        .truncate()
+        .text_size(px(13.))
+        .when(row.kind == NodeKind::Repo, |el| {
+            el.font_weight(FontWeight::SEMIBOLD)
+        })
+        .child(folder_label(row));
     list_row(t, format!("edit-folder-{}", row.key), indent(row.depth))
-        .child(chevron)
-        .child(icons::icon(icon, 14., t.icon()))
-        .child(div().min_w(px(0.)).truncate().child(visible(&row.name)))
+        .children(guides(row.depth, t))
+        .child(arrow(row.open, t))
+        .child(name)
         .when(row.kind == NodeKind::Worktree, |el| {
             el.child(small(t, "worktree"))
         })
 }
 
 fn indent(depth: usize) -> Pixels {
-    Space::sm() + px(11.) * depth as f32
+    Space::sm() + px(8.) * depth as f32
+}
+
+/// A line for each level above a row, at the middle of that level's first slot.
+fn guides(depth: usize, t: Theme) -> impl Iterator<Item = Div> {
+    (0..depth).map(move |level| {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(indent(level) + px(SLOT / 2.))
+            .w(px(1.))
+            .bg(t.list_guide())
+            .invisible()
+            .group_hover(TREE_GROUP, |s| s.visible())
+    })
 }
 
 /// A file's row up to its counts; `path` is for the tooltip.
@@ -252,20 +319,37 @@ pub(super) fn file_cells_as<T>(
         .flex_1()
         .min_w(px(0.))
         .truncate()
+        .text_size(px(13.))
         .text_color(color)
         .when(struck, |el| el.line_through())
         .tooltip(tip(t, visible(&path)))
         .child(file_label(&row.name, &file.status));
-    let count = |n: usize, sign: char, color: Rgba| {
-        let text = div().flex_shrink_0().text_color(color);
-        (n > 0).then(|| text.child(format!("{sign}{n}")))
+    // A selected row keeps its shade under the pointer.
+    let shade = if selected {
+        t.list_selected()
+    } else {
+        t.list_hover()
     };
-    list_row(t, format!("edit-file-{id}"), indent(row.depth) + px(14.))
-        .when(selected, |el| el.bg(t.bg_card_active()))
-        .child(icons::file_icon(t, &file.path).size(px(14.)))
+    shaded_row(t, format!("edit-file-{id}"), indent(row.depth), shade)
+        .when(selected, |el| el.bg(shade))
+        .children(guides(row.depth, t))
+        .child(icons::file_icon(t, &file.path))
         .child(name)
-        .children(count(file.added, '+', t.diff_add()))
-        .children(count(file.removed, '-', t.diff_del()))
+        .children(counts(file.added, file.removed, t))
+}
+
+/// The lines added and removed, where there are any.
+fn counts(added: usize, removed: usize, t: Theme) -> impl Iterator<Item = Div> {
+    [
+        (added, '+', t.file_added()),
+        (removed, '-', t.file_deleted()),
+    ]
+    .into_iter()
+    .filter(|&(n, ..)| n > 0)
+    .map(|(n, sign, color)| {
+        let text = div().flex_shrink_0().text_color(color);
+        text.child(format!("{sign}{n}"))
+    })
 }
 
 fn file_row(
@@ -285,10 +369,9 @@ fn file_row(
         el.child(small(t, was))
     } else {
         let buttons = acts.into_iter().map(|act| {
-            let (icon, color) = act_icon(act, t);
             let button = SharedString::from(format!("edit-{act:?}-{id}"));
-            let icon = icons::icon(icon, 13., color);
-            let button = action_button(t, button, icon, Action::Act(act, id.clone()), cx);
+            let glyph = button_glyph(act_icon(act), t);
+            let button = action_button(t, button, glyph, Action::Act(act, id.clone()), cx);
             icon_button(button, t, act.label())
         });
         let buttons: Vec<_> = buttons.collect();
@@ -296,7 +379,7 @@ fn file_row(
         let open = button(
             t,
             SharedString::from(format!("edit-open-{id}")),
-            icons::icon(icons::EXTERNAL, 13., t.icon()),
+            button_glyph(icons::LIST_OPEN, t),
             move |view, _, cx| view.open_file(&root, &path, cx),
             cx,
         );
@@ -308,6 +391,7 @@ fn file_row(
                 .child(icon_button(open, t, open_label(Os::current()))),
         )
     };
+    let el = el.child(status_letter(&file.status, t));
     let menu = id.clone();
     on_press(el, Action::Select(id.clone()), cx).on_mouse_down(
         MouseButton::Right,
@@ -330,12 +414,12 @@ fn archive_rows(
         let delete = action_button(
             t,
             SharedString::from(format!("edit-archive-del-{id}")),
-            icons::icon(icons::CLOSE, 13., t.icon()),
+            button_glyph(icons::LIST_CLOSE, t),
             Action::DeleteArchive(id.clone()),
             cx,
         );
         let el = list_row(t, format!("edit-archive-{id}"), Space::md())
-            .child(icons::icon(icons::FILE_TEXT, 14., t.icon()))
+            .child(icons::icon(icons::FILE_TEXT, 14., t.list_icon()))
             .child(when.child(ago(archive.cleared_ms)))
             .child(small(t, format!("{} file(s)", archive.entries)))
             .child(icon_button(delete, t, "Delete this archive"));
@@ -513,6 +597,7 @@ pub(super) fn render(
         .children(empty_text(state).map(note))
         .child(
             div()
+                .group(TREE_GROUP)
                 .flex_1()
                 .min_h(px(0.))
                 .px(px(6.))
@@ -526,18 +611,51 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{JustifyContent, Visibility};
+
+    /// The dark and the light theme.
+    fn themes() -> [Theme; 2] {
+        let dark = Theme::from_frosted(false);
+        let mut light = dark;
+        light.light = true;
+        [dark, light]
+    }
 
     #[test]
     fn status_sets_the_name_colour_and_strike() {
-        let t = Theme::from_frosted(false);
-        let renamed = FileStatus::Renamed { from: "a".into() };
-        for (status, look) in [
-            (FileStatus::Added, (t.diff_add(), false)),
-            (FileStatus::Modified, (t.warm_orange(0xff), false)),
-            (renamed, (t.warm_orange(0xff), false)),
-            (FileStatus::Deleted, (t.diff_del(), true)),
-        ] {
-            assert_eq!(name_look(&status, t), look, "{status:?}");
+        for t in themes() {
+            let renamed = FileStatus::Renamed { from: "a".into() };
+            for (status, look) in [
+                (FileStatus::Added, (t.file_added(), false)),
+                (FileStatus::Modified, (t.file_modified(), false)),
+                (renamed, (t.file_renamed(), false)),
+                (FileStatus::Deleted, (t.file_deleted(), true)),
+            ] {
+                assert_eq!(name_look(&status, t), look, "{status:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_status_has_its_letter_in_the_colour_of_its_name() {
+        for t in themes() {
+            let renamed = FileStatus::Renamed { from: "a".into() };
+            for (status, text, color) in [
+                (FileStatus::Added, "A", t.file_added()),
+                (FileStatus::Modified, "M", t.file_modified()),
+                (renamed, "R", t.file_renamed()),
+                (FileStatus::Deleted, "D", t.file_deleted()),
+            ] {
+                assert_eq!(letter(&status), text);
+                let mut element = status_letter(&status, t);
+                let style = element.style();
+                assert_eq!(style.text.color, Some(color.into()), "{text}");
+                assert_eq!(style.text.strikethrough, None, "{text}");
+                assert_eq!(style.text.font_size, Some(px(12.).into()), "{text}");
+                assert_eq!(style.size.width, Some(px(14.).into()), "{text}");
+                assert_eq!(style.flex_shrink, Some(0.), "{text}");
+                assert_eq!(style.justify_content, Some(JustifyContent::Center));
+            }
         }
     }
 
@@ -605,6 +723,146 @@ mod tests {
         }
     }
 
+    fn tree_row(kind: NodeKind, depth: usize) -> TreeRow {
+        TreeRow {
+            key: "k".into(),
+            depth,
+            name: "n".into(),
+            kind,
+            added: 0,
+            removed: 0,
+            open: true,
+        }
+    }
+
+    fn drawn_file(selected: bool, depth: usize, t: Theme) -> Stateful<Div> {
+        let row = tree_row(NodeKind::File(0), depth);
+        let file = TreeFile {
+            repo: "r".into(),
+            worktree: String::new(),
+            path: "a.rs".into(),
+            status: FileStatus::Modified,
+            added: 1,
+            removed: 1,
+            item: (),
+        };
+        file_cells(&row, &file, "f", selected, "a.rs".into(), t)
+    }
+
+    fn drawn(kind: NodeKind, depth: usize, t: Theme) -> Stateful<Div> {
+        if kind != NodeKind::File(0) {
+            return folder_row(&tree_row(kind, depth), t);
+        }
+        drawn_file(false, depth, t)
+    }
+
+    #[test]
+    fn every_row_of_a_depth_has_one_indent_and_the_height_the_lists_count_on() {
+        let t = Theme::from_frosted(false);
+        assert_eq!(ROW_H, 22.);
+        for (depth, left) in [(0, 8.), (1, 16.), (3, 32.)] {
+            let kinds = [
+                NodeKind::Repo,
+                NodeKind::Worktree,
+                NodeKind::Folder,
+                NodeKind::File(0),
+            ];
+            for kind in kinds {
+                let mut row = drawn(kind, depth, t);
+                let style = row.style();
+                assert_eq!(
+                    style.padding.left,
+                    Some(px(left).into()),
+                    "{kind:?} {depth}"
+                );
+                assert_eq!(
+                    style.size.height,
+                    Some(px(ROW_H).into()),
+                    "{kind:?} {depth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_level_above_a_row_has_a_hidden_full_height_line_in_its_first_slot() {
+        for t in themes() {
+            for (depth, xs) in [(0, &[][..]), (1, &[16.]), (3, &[16., 24., 32.])] {
+                let lines: Vec<Div> = guides(depth, t).collect();
+                assert_eq!(lines.len(), xs.len(), "depth {depth}");
+                for (mut line, x) in lines.into_iter().zip(xs) {
+                    let style = line.style();
+                    assert_eq!(style.inset.left, Some(px(*x).into()), "depth {depth}");
+                    assert_eq!(style.inset.top, Some(px(0.).into()));
+                    assert_eq!(style.inset.bottom, Some(px(0.).into()));
+                    assert_eq!(style.size.width, Some(px(1.).into()));
+                    assert_eq!(style.background, Some(t.list_guide().into()));
+                    assert_eq!(style.visibility, Some(Visibility::Hidden));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_have_the_list_text_colour_and_corners_and_shade_only_when_selected() {
+        for t in themes() {
+            for (mut row, background) in [
+                (drawn(NodeKind::Folder, 1, t), None),
+                (drawn_file(false, 1, t), None),
+                (drawn_file(true, 1, t), Some(t.list_selected().into())),
+            ] {
+                let style = row.style();
+                assert_eq!(style.text.color, Some(t.list_text().into()));
+                assert_eq!(style.corner_radii.top_left, Some(px(3.).into()));
+                assert_eq!(style.corner_radii.bottom_right, Some(px(3.).into()));
+                assert_eq!(style.background, background);
+            }
+        }
+    }
+
+    #[test]
+    fn the_folder_arrow_and_the_row_buttons_are_16px_in_the_list_tint() {
+        for t in themes() {
+            let button = button_glyph(icons::LIST_OPEN, t);
+            for mut glyph in [arrow(false, t), arrow(true, t), button] {
+                let style = glyph.style();
+                assert_eq!(style.text.color, Some(t.list_icon().into()));
+                assert_eq!(style.size.width, Some(px(16.).into()));
+                assert_eq!(style.size.height, Some(px(16.).into()));
+            }
+        }
+    }
+
+    #[test]
+    fn each_action_has_its_list_icon() {
+        for (act, icon) in [
+            (Act::Accept, icons::LIST_CHECK),
+            (Act::Reject, icons::LIST_CLOSE),
+            (Act::Reapply, icons::LIST_REDO),
+            (Act::Revert, icons::LIST_UNDO),
+        ] {
+            assert_eq!(act_icon(act), icon, "{act:?}");
+        }
+    }
+
+    #[test]
+    fn line_counts_are_added_then_removed_in_their_status_colours() {
+        for t in themes() {
+            for (added, removed, colors) in [
+                (3, 2, vec![t.file_added(), t.file_deleted()]),
+                (3, 0, vec![t.file_added()]),
+                (0, 2, vec![t.file_deleted()]),
+                (0, 0, vec![]),
+            ] {
+                let got: Vec<_> = counts(added, removed, t)
+                    .map(|mut count| count.style().text.color)
+                    .collect();
+                let want: Vec<_> = colors.into_iter().map(|c| Some(c.into())).collect();
+                assert_eq!(got, want, "+{added} -{removed}");
+            }
+        }
+    }
+
     /// The names the rail draws once an agent has made these files.
     fn drawn_names(files: &[String]) -> Vec<String> {
         use crate::edit_review::run;
@@ -662,5 +920,23 @@ mod tests {
         assert_eq!(drawn.len(), files.len());
         let raw: Vec<_> = drawn.iter().filter(|n| n.contains(hidden_char)).collect();
         assert!(raw.is_empty(), "drawn as they are: {raw:?}");
+    }
+
+    #[test]
+    fn a_folder_rows_name_is_marked_like_a_files() {
+        for (name, drawn) in [
+            ("src/gui", "src/gui"),
+            ("fdp_\u{202e}exe", "fdp_⟨U+202E⟩exe"),
+            ("\u{200b}a\u{2066}", "⟨U+200B⟩a⟨U+2066⟩"),
+            ("a\nb\tc", "a⟨U+000A⟩b→   c"),
+            // The held list hands over names that are marked already.
+            ("a⟨U+202E⟩", "a⟨U+202E⟩"),
+        ] {
+            let row = TreeRow {
+                name: name.into(),
+                ..tree_row(NodeKind::Folder, 1)
+            };
+            assert_eq!(folder_label(&row), drawn, "{name:?}");
+        }
     }
 }

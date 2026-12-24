@@ -2,28 +2,29 @@
 //! shows its files in the same rows. Paths and contents are untrusted and only ever drawn as text.
 
 mod colour;
+mod title;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arvine_mux::file_tree::{FileStatus, TreeFile};
+use arvine_mux::file_tree::TreeFile;
 use arvine_mux::text_diff::{FileDiff, Line, LineEnd, RowAt, TextDiff};
 use gpui::{
     div, font, pattern_slash, point, prelude::*, px, uniform_list, AnyElement, App, Context, Div,
-    Entity, HighlightStyle, MouseButton, Rgba, ScrollEvent, SharedString, Stateful, StyledText,
+    Entity, HighlightStyle, MouseButton, ScrollEvent, SharedString, Stateful, StyledText,
     UniformListScrollHandle, Window,
 };
 
 pub(super) use colour::Colours;
 use colour::{paint, token_colour};
+use title::title;
 
 use super::code_peek_diff::visible;
 use super::edits::{acts, PeekView};
-use super::edits_rail::name_look;
 use super::pr_list::badge;
 use super::tooltips::tip;
 use super::wiring::Wiring;
-use super::{icons, ArvineView};
+use super::ArvineView;
 use crate::edit_review::{Act, Action, Ask, Diff, EditReview, File, Tab, Target};
 use crate::theme::{Radius, Space, Theme};
 
@@ -754,37 +755,6 @@ fn pill(
         }))
 }
 
-/// Type icon, path in the colour of its status, and counts if it has lines.
-fn title<T>(file: &TreeFile<T>, lines: bool, t: Theme) -> Div {
-    let colour = name_look(&file.status, t).0;
-    let count = |colour: Rgba, text: String| div().flex_shrink_0().text_color(colour).child(text);
-    div()
-        .flex()
-        .items_center()
-        .gap(Space::sm())
-        .child(icons::file_icon(t, &file.path))
-        .child(
-            div()
-                .min_w(px(0.))
-                .truncate()
-                .font_family(CODE_FONT)
-                .text_color(colour)
-                .child(title_path(file)),
-        )
-        .when(lines, |el| {
-            el.child(count(t.diff_add(), format!("+{}", file.added)))
-                .child(count(t.diff_del(), format!("-{}", file.removed)))
-        })
-}
-
-/// The path as the title draws it; a rename names both sides.
-fn title_path<T>(file: &TreeFile<T>) -> String {
-    match &file.status {
-        FileStatus::Renamed { from } => visible(&format!("{from} → {}", file.path)),
-        _ => visible(&file.path),
-    }
-}
-
 /// The row that starts a file in review-all.
 fn head(row: Div, file: &File, lines: bool, t: Theme, cx: &mut Context<ArvineView>) -> Div {
     let id = &file.item.id;
@@ -1207,17 +1177,17 @@ mod tests {
     const HEIGHT: f32 = 10.5 * ROW;
 
     /// Review-all of new files "0", "1", ... with the given numbers of lines.
-    struct All {
+    pub(super) struct All {
         dir: TempDir,
         store: EditStore,
-        review: EditReview,
+        pub(super) review: EditReview,
         view: DiffView,
         /// Diffs that are not loaded yet.
         waiting: Vec<Job>,
     }
 
     impl All {
-        fn new(lengths: &[usize]) -> Self {
+        pub(super) fn new(lengths: &[usize]) -> Self {
             let dir = tempfile::tempdir().unwrap();
             fs::create_dir_all(dir.path().join("repo/.git")).unwrap();
             let store = EditStore::new(&dir.path().join("home"), Duration::from_secs(2));
@@ -1258,7 +1228,7 @@ mod tests {
             self.view.sync(&self.review);
         }
 
-        fn load(&mut self) {
+        pub(super) fn load(&mut self) {
             for job in std::mem::take(&mut self.waiting) {
                 self.review.finish(run(job, &self.store));
                 self.view.sync(&self.review);
@@ -1446,24 +1416,11 @@ mod tests {
     }
 
     /// Names with a character that reorders or hides text, and an ordinary one, as drawn.
-    const NAMES: [(&str, &str); 3] = [
+    pub(super) const NAMES: [(&str, &str); 3] = [
         ("bill_\u{202e}fdp.exe", "bill_⟨U+202E⟩fdp.exe"),
         ("src/a\u{200b}b.rs", "src/a⟨U+200B⟩b.rs"),
         ("src/main plan.rs", "src/main plan.rs"),
     ];
-
-    #[test]
-    fn the_title_marks_names_that_hide_or_reorder_text() {
-        let mut all = All::new(&[1]);
-        all.load();
-        let mut file = all.review.pending[0].clone();
-        for (name, drawn) in NAMES {
-            (file.path, file.status) = (name.into(), FileStatus::Added);
-            assert_eq!(title_path(&file), drawn);
-            file.status = FileStatus::Renamed { from: name.into() };
-            assert_eq!(title_path(&file), format!("{drawn} → {drawn}"));
-        }
-    }
 
     #[test]
     fn questions_and_messages_mark_names_that_hide_or_reorder_text() {

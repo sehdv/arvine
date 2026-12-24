@@ -1474,6 +1474,7 @@ pub fn launch_gui(home: PathBuf) -> Result<(), String> {
     Application::with_platform(gpui_platform::current_platform(false))
         .with_assets(icons::Assets)
         .run(move |cx: &mut App| {
+            icons::add_type_font(cx);
             let bounds = Bounds::centered(None, size(px(1400.), px(880.)), cx);
             let h = home.clone();
             cx.spawn(async move |cx| {

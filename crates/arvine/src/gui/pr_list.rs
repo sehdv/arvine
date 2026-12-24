@@ -14,15 +14,17 @@ use arvine_mux::git::PullRequestInfo;
 use arvine_mux::pr_files::{pr_files, read_pr_file, PrFile};
 use arvine_mux::text_diff::{diff, FileDiff, RowAt};
 use gpui::{
-    div, prelude::*, px, relative, turns, uniform_list, AnyElement, Context, Div, MouseButton,
-    Stateful, Transformation, UniformListScrollHandle,
+    div, prelude::*, px, relative, uniform_list, AnyElement, Context, Div, MouseButton, Stateful,
+    UniformListScrollHandle,
 };
 
 use super::code_peek_view::button;
 use super::diff_view::{load_error, pr_color};
 use super::edits::PeekView;
 use super::edits_diff::{DiffView, Plain};
-use super::edits_rail::{file_cells, folder_row, list_row, small, ROW_H};
+use super::edits_rail::{
+    arrow, file_cells, folder_row, list_row, small, status_letter, ROW_H, TREE_GROUP,
+};
 use super::tooltips::tip;
 use super::{icons, ArvineView};
 use crate::edit_review::{self, Diff};
@@ -366,13 +368,9 @@ fn pr_row(
     t: Theme,
     cx: &mut Context<ArvineView>,
 ) -> Stateful<Div> {
-    let mut chevron = icons::icon(icons::CHEVRON_RIGHT, 10., t.icon());
-    if list.open == Some(pr.number) {
-        chevron = chevron.with_transformation(Transformation::rotate(turns(0.25)));
-    }
     let title = format!("#{} {}", pr.number, pr.title);
     let el = list_row(t, format!("pr-{}", pr.number), Space::sm())
-        .child(chevron)
+        .child(arrow(list.open == Some(pr.number), t))
         .child(icons::icon(
             icons::PULL_REQUEST,
             12.,
@@ -424,7 +422,8 @@ fn draw(list: &PrList, row: &Row, t: Theme, cx: &mut Context<ArvineView>) -> Any
                 return on_press(folder_row(row, t), folder, cx).into_any_element();
             };
             let selected = list.selected.as_ref().is_some_and(|f| f.item == file.item);
-            let el = file_cells(row, file, &row.key, selected, file.path.clone(), t);
+            let el = file_cells(row, file, &row.key, selected, file.path.clone(), t)
+                .child(status_letter(&file.status, t));
             on_press(el, Action::Select(file.item.clone()), cx).into_any_element()
         }
     }
@@ -469,6 +468,7 @@ pub(super) fn render(
         rows.map(|row| draw(list, row, t, cx)).collect()
     });
     div()
+        .group(TREE_GROUP)
         .h(px(ROW_H * list.rows.len() as f32))
         .min_h(px(0.))
         .when(held, |el| el.max_h(relative(0.6)))
