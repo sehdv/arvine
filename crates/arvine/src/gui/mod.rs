@@ -20,6 +20,7 @@ mod pane_io;
 mod panels;
 mod pr_diffs;
 mod pr_list;
+mod refresh;
 mod rename;
 mod resize;
 mod ring;
@@ -56,7 +57,7 @@ use gpui::{
 use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
-use crate::refresh::git_refresh_due;
+use crate::refresh::{git_refresh_due, may_refresh};
 use crate::shortcuts::{is_leader, leader_action, leader_live};
 use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
 use crate::theme::{load_ui_prefs, save_ui_prefs, Radius, Space, Theme, UiPrefs};
@@ -119,6 +120,8 @@ pub(super) struct ArvineView {
     wake: Wake,
     git_last: Option<(WorkspaceId, Instant)>,
     git_focus_gained: bool,
+    /// False while the window is minimised: no timed work runs then.
+    shown: bool,
     git_cwd: Option<(WorkspaceId, PathBuf)>,
     /// Bumped by every newer git write, so a late background result is dropped.
     pub(super) git_gen: Arc<AtomicU64>,
@@ -220,7 +223,7 @@ impl ArvineView {
         })
         .detach();
 
-        // Coarse 2s tick, only for what has no event source: the RSS label and the 30s git refresh.
+        // Coarse 2s tick for what has no event source; a minimised window has no use for it.
         let tick_wake = wake.clone();
         cx.spawn(async move |view, cx| loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -230,7 +233,9 @@ impl ArvineView {
                 if this.last_activity.values().any(recent) {
                     cx.notify();
                 }
-                tick_wake.notify();
+                if this.shown || this.launch_exited() {
+                    tick_wake.notify();
+                }
             });
             if ticked.is_err() {
                 break;
@@ -238,13 +243,7 @@ impl ArvineView {
         })
         .detach();
 
-        cx.observe_window_activation(window, |this, window, _cx| {
-            if window.is_window_active() {
-                this.git_focus_gained = true;
-                this.wake.notify();
-            }
-        })
-        .detach();
+        Self::watch_window(window, cx);
 
         Self {
             wiring: wiring::Wiring::new(&home, prefs),
@@ -298,6 +297,7 @@ impl ArvineView {
             git_last,
             git_gen: Arc::default(),
             git_focus_gained: false,
+            shown: window.is_visible(),
             git_cwd: None,
             last_pty_gens: BTreeMap::new(),
             last_pty_sizes: BTreeMap::new(),
@@ -320,16 +320,7 @@ impl ArvineView {
         }
 
         // a non-keep-open launch that has exited falls back to a plain shell
-        let exited: Vec<(WorkspaceId, PaneId)> = mgr
-            .workspaces()
-            .iter()
-            .flat_map(|ws| ws.panes.keys().map(move |&pid| (ws.id, pid)))
-            .filter(|&(ws, pid)| {
-                mgr.pane_launch(ws, pid).is_some_and(|l| !l.keep_open)
-                    && ptys.get(&pid).is_some_and(|s| s.exit_code().is_some())
-            })
-            .collect();
-        for (ws, pid) in exited {
+        for (ws, pid) in Self::exited_launches(&mgr, &ptys) {
             ptys.remove(&pid);
             self.last_pty_gens.remove(&pid);
             self.cached_snapshots.remove(&pid);
@@ -452,7 +443,7 @@ impl ArvineView {
         if !cwd_reports.is_empty() {
             cwd::apply_reports(&mut mgr, cwd_reports);
         }
-        if self.last_rss_refresh.elapsed() >= Duration::from_secs(2) {
+        if self.shown && self.last_rss_refresh.elapsed() >= Duration::from_secs(2) {
             self.last_rss_refresh = Instant::now();
             if let Some(bytes) = process_rss_bytes() {
                 if rss_changed(self.last_rss_bytes, bytes) {
@@ -469,7 +460,9 @@ impl ArvineView {
             self.git_last = None;
         }
         dirty |= self.pane_diffs.take_changed();
-        if git_refresh_due(self.git_last, active, self.git_focus_gained, now) {
+        if git_refresh_due(self.git_last, active, self.git_focus_gained, now)
+            && may_refresh(self.shown, self.git_last, active)
+        {
             let target = active.and_then(|id| mgr.workspace(id).map(|w| (id, w.cwd.clone())));
             if let Some((id, cwd)) = target {
                 self.git_last = Some((id, now));
