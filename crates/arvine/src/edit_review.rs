@@ -310,6 +310,27 @@ impl EditReview {
         all.any(|noted| noted.comments.key(key, key_char, ctrl, alt))
     }
 
+    /// The file whose comment input is open and on screen: a pending file drawn whole.
+    pub fn draft_of(&self) -> Option<&str> {
+        let mut all = self.comments.iter();
+        let (id, _) = all.find(|(_, noted)| noted.comments.draft().is_some())?;
+        let drawn = self.tab == Tab::Pending
+            && self.compare.is_none()
+            && self.is_whole(id)
+            && self.shown().contains(id);
+        drawn.then_some(id.as_str())
+    }
+
+    /// Saves an input that is no longer on screen, so that it takes no keys. Call it before
+    /// [`EditReview::comment_key`].
+    pub fn close_hidden_input(&mut self) {
+        if self.draft_of().is_none() {
+            for noted in self.comments.values_mut() {
+                noted.comments.save();
+            }
+        }
+    }
+
     /// The messages decisions and vanished files have left since the last call.
     pub fn take_messages(&mut self) -> Vec<Message> {
         std::mem::take(&mut self.messages)
