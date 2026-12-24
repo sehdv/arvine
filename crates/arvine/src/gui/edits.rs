@@ -264,7 +264,7 @@ impl ArvineView {
     /// other than the one an accept takes.
     fn edits_changed(&mut self, cx: &mut Context<Self>) {
         let edits = &mut self.wiring.edits;
-        let plain = edits.diff.sync(&edits.review);
+        let plain = edits.diff.sync(&mut edits.review);
         self.colour(PeekView::Edits, plain, cx);
         cx.notify();
     }
@@ -481,7 +481,7 @@ mod tests {
 
     /// Syncs and says how many texts need colours.
     fn sync(edits: &mut Edits) -> usize {
-        edits.diff.sync(&edits.review).len()
+        edits.diff.sync(&mut edits.review).len()
     }
 
     #[test]
@@ -509,34 +509,14 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_file_opens_and_closes_with_one_action() {
-        let (dir, mut edits) = two_pending();
+    fn the_whole_file_toggle_leaves_the_folds() {
+        let (_dir, mut edits) = two_pending();
         let id = edits.review.selected.clone().unwrap();
-        // Two changes, so three folds.
-        let path = dir.path().join("repo/a");
-        drive(&mut edits, Action::Act(Act::Accept, id));
-        let lines = |marks: [usize; 2]| -> String {
-            let line = |i: usize| format!("{i}{}\n", if marks.contains(&i) { "!" } else { "" });
-            (0..60).map(line).collect()
-        };
-        fs::write(&path, lines([99, 99])).unwrap();
-        let context = EditContext {
-            agent: "agent".into(),
-            workspace: 1,
-            pane: 2,
-        };
-        edits.store.begin_edit(&context, &path).unwrap();
-        fs::write(&path, lines([20, 40])).unwrap();
-        edits.store.finish_edit(&context, &path).unwrap();
-        drive(&mut edits, Action::Reload);
-        let file = edits.review.pending.iter().find(|f| f.path == "a");
-        let id = file.unwrap().item.id.clone();
-        drive(&mut edits, Action::Select(id.clone()));
-        let open = |edits: &Edits| edits.review.open_folds.get(&id).map_or(0, |o| o.len());
         drive(&mut edits, Action::ToggleFold(id.clone(), 1));
-        for want in [3, 0, 3] {
+        for want in [true, false, true] {
             drive(&mut edits, Action::ToggleWhole(id.clone()));
-            assert_eq!(open(&edits), want);
+            assert_eq!(edits.review.is_whole(&id), want);
+            assert_eq!(edits.review.open_folds[&id].len(), 1);
         }
     }
 

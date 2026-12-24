@@ -28,6 +28,7 @@ mod settings_rows;
 mod sheen;
 mod terminal_element;
 mod tooltips;
+pub mod whole_file;
 mod wiring;
 mod worktrees_view;
 

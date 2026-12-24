@@ -13,15 +13,12 @@ use gpui::{
 };
 
 use super::code_peek_diff::visible;
-use super::code_peek_view::button;
-use super::edits::menu::open_label;
 use super::edits::{action_button, acts};
 use super::tooltips::tip;
 use super::{icons, ArvineView};
 use crate::edit_review::{Act, Action, EditReview, File, Tab};
 use crate::opener::shell_path;
 use crate::theme::{Radius, Space, Theme};
-use crate::window_controls::Os;
 
 pub(super) const ROW_H: f32 = 22.;
 /// Name of the group on an element that holds tree rows; their indent lines show while the
@@ -109,6 +106,22 @@ fn letter(status: &FileStatus) -> &'static str {
         FileStatus::Deleted => "D",
         FileStatus::Renamed { .. } => "R",
     }
+}
+
+/// What the open button of a file's row sends, its tooltip, and whether it shows as active:
+/// pressed on the file that is on screen whole, it goes back to the changes.
+fn open_button(state: &EditReview, id: &str) -> (Action, &'static str, bool) {
+    let on = state.shows_whole(id);
+    let tooltip = if on {
+        "Back to changes only"
+    } else {
+        "Show the whole file"
+    };
+    (Action::OpenWhole(id.into()), tooltip, on)
+}
+
+fn open_glyph(on: bool, t: Theme) -> Svg {
+    button_glyph(icons::LIST_OPEN, t).when(on, |glyph| glyph.text_color(t.list_text()))
 }
 
 /// Names a file's status at the end of its row.
@@ -255,19 +268,24 @@ fn folder_label(row: &TreeRow) -> String {
     visible(&row.name)
 }
 
-pub(super) fn folder_row(row: &TreeRow, t: Theme) -> Stateful<Div> {
-    let name = div()
+/// A folder's name, in the colour of the changes below it and never struck through.
+fn folder_name(row: &TreeRow, t: Theme) -> Div {
+    div()
         .min_w(px(0.))
         .truncate()
         .text_size(px(13.))
+        .text_color(name_look(&row.status, t).0)
         .when(row.kind == NodeKind::Repo, |el| {
             el.font_weight(FontWeight::SEMIBOLD)
         })
-        .child(folder_label(row));
+        .child(folder_label(row))
+}
+
+pub(super) fn folder_row(row: &TreeRow, t: Theme) -> Stateful<Div> {
     list_row(t, format!("edit-folder-{}", row.key), indent(row.depth))
         .children(guides(row.depth, t))
         .child(arrow(row.open, t))
-        .child(name)
+        .child(folder_name(row, t))
         .when(row.kind == NodeKind::Worktree, |el| {
             el.child(small(t, "worktree"))
         })
@@ -375,20 +393,16 @@ fn file_row(
             icon_button(button, t, act.label())
         });
         let buttons: Vec<_> = buttons.collect();
-        let (root, path) = (file.item.root.clone(), file.item.path.clone());
-        let open = button(
-            t,
-            SharedString::from(format!("edit-open-{id}")),
-            button_glyph(icons::LIST_OPEN, t),
-            move |view, _, cx| view.open_file(&root, &path, cx),
-            cx,
-        );
+        let (action, tooltip, on) = open_button(state, id);
+        let button = SharedString::from(format!("edit-open-{id}"));
+        let open = action_button(t, button, open_glyph(on, t), action, cx)
+            .when(on, |el| el.bg(t.list_selected()));
         el.child(
             div()
                 .flex()
                 .flex_shrink_0()
                 .children(buttons)
-                .child(icon_button(open, t, open_label(Os::current()))),
+                .child(icon_button(open, t, tooltip)),
         )
     };
     let el = el.child(status_letter(&file.status, t));
@@ -637,6 +651,78 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_name_has_the_colour_of_its_status_and_no_strike() {
+        for t in themes() {
+            let renamed = FileStatus::Renamed { from: "a".into() };
+            for (status, color) in [
+                (FileStatus::Added, t.file_added()),
+                (FileStatus::Modified, t.file_modified()),
+                (renamed, t.file_renamed()),
+                (FileStatus::Deleted, t.file_deleted()),
+            ] {
+                for kind in [NodeKind::Repo, NodeKind::Worktree, NodeKind::Folder] {
+                    let row = TreeRow {
+                        status: status.clone(),
+                        ..tree_row(kind, 1)
+                    };
+                    let mut name = folder_name(&row, t);
+                    let style = name.style();
+                    assert_eq!(style.text.color, Some(color.into()), "{kind:?} {status:?}");
+                    assert_eq!(style.text.strikethrough, None, "{kind:?} {status:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_open_button_shows_a_file_whole_and_is_active_while_it_is_on_screen() {
+        use crate::edit_review::run;
+
+        for compare in [false, true] {
+            let (dir, store, mut review) = made(&["a".into()]);
+            let id = review.files()[0].item.id.clone();
+            if compare {
+                // Changed on disk, so a reject asks first.
+                std::fs::write(dir.path().join("repo").join("a"), "mine\n").unwrap();
+                for job in review.handle(Action::Act(Act::Reject, id.clone())) {
+                    review.finish(run(job, &store));
+                }
+                review.handle(Action::Compare);
+                assert!(review.compare.is_some());
+            }
+            for selected in [None, Some(id.as_str()), Some("other")] {
+                for (whole, all) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let what = format!("{selected:?} whole={whole} all={all} compare={compare}");
+                    if review.is_whole(&id) != whole {
+                        review.handle(Action::ToggleWhole(id.clone()));
+                    }
+                    review.selected = selected.map(Into::into);
+                    review.review_all = all;
+                    let on = selected == Some(id.as_str()) && whole && !all && !compare;
+                    let (action, tooltip, active) = open_button(&review, &id);
+                    assert!(
+                        matches!(action, Action::OpenWhole(sent) if sent == id),
+                        "{what}"
+                    );
+                    assert_eq!(active, on, "{what}");
+                    let want = if on {
+                        "Back to changes only"
+                    } else {
+                        "Show the whole file"
+                    };
+                    assert_eq!(tooltip, want, "{what}");
+                }
+            }
+        }
+        for t in themes() {
+            for (on, color) in [(false, t.list_icon()), (true, t.list_text())] {
+                let mut glyph = open_glyph(on, t);
+                assert_eq!(glyph.style().text.color, Some(color.into()), "{on}");
+            }
+        }
+    }
+
+    #[test]
     fn each_status_has_its_letter_in_the_colour_of_its_name() {
         for t in themes() {
             let renamed = FileStatus::Renamed { from: "a".into() };
@@ -731,6 +817,7 @@ mod tests {
             kind,
             added: 0,
             removed: 0,
+            status: FileStatus::Modified,
             open: true,
         }
     }
@@ -863,8 +950,8 @@ mod tests {
         }
     }
 
-    /// The names the rail draws once an agent has made these files.
-    fn drawn_names(files: &[String]) -> Vec<String> {
+    /// A review of the files an agent has made, with the store and its folder.
+    fn made(files: &[String]) -> (tempfile::TempDir, arvine_mux::edits::EditStore, EditReview) {
         use crate::edit_review::run;
         use arvine_mux::edits::{EditContext, EditStore};
 
@@ -887,6 +974,12 @@ mod tests {
         for job in review.handle(Action::Reload) {
             review.finish(run(job, &store));
         }
+        (dir, store, review)
+    }
+
+    /// The names the rail draws once an agent has made these files.
+    fn drawn_names(files: &[String]) -> Vec<String> {
+        let (_dir, _store, review) = made(files);
         let rows = review.rows();
         let names = rows.iter().filter_map(|row| match row.kind {
             NodeKind::File(i) => Some(file_label(&row.name, &review.files()[i].status)),

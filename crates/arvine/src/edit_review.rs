@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use arvine_mux::edits::{Archive, Cleared, EditEntry, EditError, Fingerprint};
 use arvine_mux::file_tree::{tree_rows, FileStatus, NodeKind, TreeFile, TreeRow};
-use arvine_mux::text_diff::{FileDiff, RowAt};
+use arvine_mux::text_diff::FileDiff;
 
 pub(crate) use jobs::root_names;
 pub use jobs::{run, Done, Job, Loaded, Seen};
@@ -78,8 +78,11 @@ pub enum Action {
     ToggleFolder(String),
     /// Opens or closes a fold of an entry's diff, or of the comparison while one is shown.
     ToggleFold(String, usize),
-    /// Opens all folds of the same diff, or closes them if all are open.
+    /// Shows an entry's whole file, or its changes only; open folds stay.
     ToggleWhole(String),
+    /// Selects a file, leaves review-all and a comparison and shows it whole at its first
+    /// change; back to changes only if [`EditReview::shows_whole`] it already.
+    OpenWhole(String),
     ToggleReviewAll,
     Act(Act, String),
     /// Conflict warning: show the entry against the disk.
@@ -192,6 +195,10 @@ pub struct EditReview {
     pub closed: HashSet<String>,
     /// Open folds by entry id.
     pub open_folds: HashMap<String, HashSet<usize>>,
+    /// Ids shown as the whole file.
+    whole: HashSet<String>,
+    /// The file the view has yet to scroll to its first change.
+    scroll: Option<String>,
     pub ask: Option<Ask>,
     pub compare: Option<Compare>,
     pub auto_advance: bool,
@@ -247,6 +254,22 @@ impl EditReview {
         Some((slot.number, slot.diff.as_ref()?))
     }
 
+    pub fn is_whole(&self, id: &str) -> bool {
+        self.whole.contains(id)
+    }
+
+    /// The file is on screen as the whole file: selected, whole, and neither review-all nor a
+    /// comparison is shown.
+    pub fn shows_whole(&self, id: &str) -> bool {
+        let selected = self.selected.as_deref() == Some(id);
+        selected && self.is_whole(id) && !self.review_all && self.compare.is_none()
+    }
+
+    /// True once after `OpenWhole` showed this file whole: scroll to its first change.
+    pub fn take_scroll(&mut self, id: &str) -> bool {
+        self.scroll.take_if(|asked| asked == id).is_some()
+    }
+
     /// Some entries could not be read, so an empty list does not mean that nothing is left.
     pub fn incomplete(&self) -> bool {
         self.load_error.is_some() || self.skipped > 0
@@ -293,28 +316,26 @@ impl EditReview {
                 Vec::new()
             }
             Action::ToggleWhole(id) => {
-                let diff = match &self.compare {
-                    Some(compare) => compare.diff.as_deref(),
-                    None => self.diff(&id),
-                };
-                let Some(Ok(FileDiff::Text(text))) = diff else {
-                    return Vec::new();
-                };
-                let folds = text.layout(&HashSet::new());
-                let folds: HashSet<usize> = folds
-                    .into_iter()
-                    .filter_map(|row| match row {
-                        RowAt::Fold { id, .. } => Some(id),
-                        RowAt::Pair(_) => None,
-                    })
-                    .collect();
-                let open = self.open(id);
-                *open = if folds.is_subset(open) {
-                    HashSet::new()
-                } else {
-                    folds
-                };
+                self.scroll.take_if(|asked| *asked == id);
+                toggle(&mut self.whole, id);
                 Vec::new()
+            }
+            Action::OpenWhole(id) => {
+                if !self.files().iter().any(|f| f.item.id == id) {
+                    return Vec::new();
+                }
+                let back = self.shows_whole(&id);
+                self.compare = None;
+                self.review_all = false;
+                self.selected = Some(id.clone());
+                if back {
+                    self.whole.remove(&id);
+                    self.scroll = None;
+                } else {
+                    self.whole.insert(id.clone());
+                    self.scroll = Some(id);
+                }
+                self.load_diffs(false)
             }
             Action::ToggleReviewAll => {
                 if self.review_all {
@@ -537,6 +558,10 @@ impl EditReview {
     /// failed or that read the disk.
     fn load_diffs(&mut self, again: bool) -> Vec<Job> {
         let shown = self.shown();
+        // A scroll still waiting is dropped once another file is selected.
+        let (selected, all) = (&self.selected, self.review_all);
+        self.scroll
+            .take_if(|asked| all || selected.as_deref() != Some(asked.as_str()));
         self.diffs.retain(|id, _| shown.contains(id));
         let archive = self.archive.as_ref().map(|a| a.id.clone());
         let files = self.list(self.tab).iter();
@@ -593,6 +618,13 @@ impl EditReview {
         self.skipped = loaded.skipped;
         self.counts = loaded.counts;
         self.drop_missing();
+        // Only here, as a file that is acted on is on no list until the next load.
+        let archived = self.archive.as_ref().and_then(|a| a.files.as_deref());
+        let lists = [&self.pending, &self.accepted, &self.rejected];
+        let files = lists.into_iter().flatten();
+        let files = files.chain(archived.into_iter().flatten());
+        let listed: HashSet<&String> = files.map(|f| &f.item.id).collect();
+        self.whole.retain(|id| listed.contains(id));
         if let (Some((order, Some(was))), None) = (before, &self.selected) {
             let now = tree_order(&self.pending);
             let mut after = order.iter().skip_while(|id| **id != was);
