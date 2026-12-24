@@ -56,7 +56,7 @@ fn toggle(t: Theme, id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
         .rounded(Radius::pill())
         .border_1()
         .border_color(if on { t.border_focus() } else { t.border() })
-        .bg(if on { t.bg_card_active() } else { t.bg_card() })
+        .bg(if on { t.icon() } else { t.bg_card() })
         .flex()
         .items_center()
         .when(on, |el| el.justify_end())
@@ -66,7 +66,11 @@ fn toggle(t: Theme, id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
                 .w(px(14.))
                 .h(px(14.))
                 .rounded(Radius::pill())
-                .bg(if on { t.text_primary() } else { t.text_muted() }),
+                .bg(if on {
+                    gpui::white().into()
+                } else {
+                    t.text_muted()
+                }),
         )
 }
 
@@ -327,6 +331,11 @@ impl ArvineView {
             .iter()
             .enumerate()
             .map(|(i, row)| {
+                // Only the opacity control gives way in a small window, down to 160px.
+                let (text_min, control) = match row.control {
+                    Control::Opacity => (156., div().min_w(px(160.))),
+                    _ => (0., div().flex_shrink_0()),
+                };
                 div()
                     .flex_shrink_0()
                     .py(px(10.))
@@ -338,15 +347,20 @@ impl ArvineView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.))
+                            .min_w(px(text_min))
                             .flex()
                             .flex_col()
-                            .child(div().text_color(t.text_primary()).child(row.title))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(t.text_primary())
+                                    .child(row.title),
+                            )
                             .when(!row.detail.is_empty(), |el| {
                                 el.child(div().text_color(t.text_muted()).child(row.detail))
                             }),
                     )
-                    .child(div().flex_shrink_0().child(self.control(&row.control, cx)))
+                    .child(control.child(self.control(&row.control, cx)))
             })
             .collect()
     }
@@ -488,17 +502,14 @@ impl ArvineView {
                     div()
                         .w_full()
                         .h(px(4.))
-                        .bg(if filled {
-                            t.text_secondary()
-                        } else {
-                            t.border()
-                        })
+                        .bg(if filled { t.icon() } else { t.border() })
                         .into_any_element()
                 })
         });
 
         div()
             .w(px(240.))
+            .max_w_full()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -510,6 +521,7 @@ impl ArvineView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .px(Space::xs())
                             .py(px(2.))
                             .rounded(Radius::pill())
@@ -612,6 +624,7 @@ impl ArvineView {
                 .px(px(10.))
                 .py(px(5.))
                 .rounded(Radius::md())
+                .text_size(px(13.))
                 .when(open, |el| el.bg(t.bg_card_active()))
                 .text_color(if open {
                     t.text_primary()
@@ -967,6 +980,53 @@ mod tests {
             }
         }
         assert_eq!(cases, 21 * 8 * 11 * 2);
+    }
+
+    #[test]
+    fn switch_slider_and_text_sizes_look_as_specified() {
+        let src = include_str!("settings_overlay.rs").replace("\r\n", "\n");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let part = |from: &str, to: &str| {
+            let rest = &src[src.find(from).expect(from)..];
+            rest[..rest.find(to).expect(to)].to_string()
+        };
+        let table = [
+            ("fn toggle(", "enum WindowKey", "if on { t.icon() }"),
+            ("fn toggle(", "enum WindowKey", "gpui::white()"),
+            ("let filled =", "fn render_view_settings", "t.icon()"),
+            ("fn view_section(", "fn control(", ".text_size(px(13.))"),
+            ("let pages =", "let title =", ".text_size(px(13.))"),
+            ("fn view_section(", "fn control(", "div().min_w(px(160.))"),
+            (
+                "fn opacity_control(",
+                "fn render_view_settings",
+                ".max_w_full()",
+            ),
+        ];
+        for (from, to, needle) in table {
+            assert!(part(from, to).contains(needle), "{from}: {needle}");
+        }
+    }
+
+    /// The white knob of a switch that is on, against its orange track.
+    #[test]
+    fn the_knob_stands_out_on_the_orange_track() {
+        let luminance = |c: gpui::Rgba| {
+            let lin = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        };
+        for light in [false, true] {
+            let mut t = Theme::from_prefs(Default::default());
+            t.light = light;
+            let ratio = 1.05 / (luminance(t.icon()) + 0.05);
+            assert!(ratio >= 3.0, "light {light}: {ratio}");
+        }
     }
 
     #[test]
