@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use arvine_mux::workspace::{AgentKind, Workspace};
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 
+use super::diff_view::load_error;
 use super::feed_view::{self, parse_feed_entries};
 use super::icons;
 use super::pane_header::HEADER_PX;
@@ -471,13 +472,12 @@ impl ArvineView {
                         cx,
                     ))
                     .when(prs.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px(Space::xs())
-                                .py(px(3.))
-                                .text_color(t.text_muted())
-                                .child("No open pull requests"),
-                        )
+                        let none = div().px(Space::xs()).py(px(3.));
+                        let none = none.text_color(t.text_muted());
+                        el.child(match active_ws.and_then(|w| w.prs_error.as_deref()) {
+                            Some(why) => none.child(load_error(t, "ov-pr-error", why)),
+                            None => none.child("No open pull requests"),
+                        })
                     })
                     .children(self.render_pr_rows(active_ws, prs_open, cx))
                     .when(has_more(prs.len(), PR_PREVIEW), |el| {

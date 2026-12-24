@@ -1,25 +1,36 @@
-//! The Code Peek workspace: held reviews on the left, the selected file OLD | NEW on the
+//! The Code Peek workspace: held reviews on the left, the selected file's old and new side on the
 //! right. Paths and contents are untrusted and only ever drawn as text.
 
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use arvine_mux::file_tree::{tree_rows, FileStatus, NodeKind, TreeFile};
 use arvine_mux::review::{FileVerdict, PendingReview, ReviewKind};
-use gpui::{div, prelude::*, px, rgba, AnyElement, Context, MouseButton, SharedString};
+use gpui::{
+    div, prelude::*, px, rgba, AnyElement, App, Context, Div, Entity, FontWeight, MouseButton,
+    SharedString, Stateful, Window,
+};
 
 use super::code_peek::{Action, CodePeekState};
-use super::code_peek_diff::{Cell, Change, FileView, Row};
-use super::icons;
+use super::code_peek_diff::{command_dir, visible, Cell, Change, Loaded, Row};
+use super::diff_view::unquote;
+use super::edits::PeekView;
 use super::panels::{sidebar_card, sidebar_tile};
-use super::sheen::scroll_sheen;
+use super::sheen::sheen;
 use super::tooltips::tip;
 use super::ArvineView;
+use super::{edits_diff, edits_rail, icons, pr_list};
+use crate::edit_review::root_names;
 use crate::theme::{Radius, Space, Theme};
 
-const RAIL_W_PX: f32 = 280.0;
+const RAIL_W_PX: f32 = 384.0;
 
-fn button(
+pub(super) fn button(
     t: Theme,
     id: impl Into<gpui::ElementId>,
     label: impl IntoElement,
-    action: Action,
+    press: impl Fn(&mut ArvineView, &mut Window, &mut Context<ArvineView>) + 'static,
     cx: &mut Context<ArvineView>,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -32,10 +43,57 @@ fn button(
             MouseButton::Left,
             cx.listener(move |view, _, window, cx| {
                 cx.stop_propagation();
-                view.on_peek_action(action.clone(), window, cx);
+                press(view, window, cx);
             }),
         )
         .child(label)
+}
+
+/// What a button of the PR view does.
+fn act(action: Action) -> impl Fn(&mut ArvineView, &mut Window, &mut Context<ArvineView>) {
+    move |view, window, cx| view.on_peek_action(action.clone(), window, cx)
+}
+
+/// The rail's first line: title and the Edits | PR switch.
+fn view_switch(shown: PeekView, t: Theme, cx: &mut Context<ArvineView>) -> gpui::Div {
+    let edits = button(
+        t,
+        "peek-edits",
+        "Edits",
+        |view, _, cx| view.open_edits(cx),
+        cx,
+    );
+    let pr = button(t, "peek-pr", "PR", |view, _, cx| view.open_held(cx), cx);
+    let buttons = [(edits, PeekView::Edits), (pr, PeekView::Pr)];
+    let parts = buttons.map(|(el, view)| {
+        el.px(Space::md())
+            .py(px(2.))
+            .rounded(Radius::pill())
+            .text_color(t.text_muted())
+            .when(view == shown, |el| {
+                el.bg(t.bg_card_active()).text_color(t.text_primary())
+            })
+    });
+    let switch = div()
+        .flex()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(Radius::pill())
+        .border_1()
+        .border_color(t.border())
+        .bg(t.bg_card())
+        .children(parts);
+    let title = div().text_sm().font_weight(FontWeight::SEMIBOLD);
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .px(Space::md())
+        .pt(Space::md())
+        .pb(Space::sm())
+        .child(title.child("Code Peek"))
+        .child(switch)
 }
 
 fn side(t: Theme, cell: Option<&Cell>, tint: (gpui::Rgba, gpui::Rgba)) -> gpui::Div {
@@ -66,7 +124,7 @@ fn side(t: Theme, cell: Option<&Cell>, tint: (gpui::Rgba, gpui::Rgba)) -> gpui::
         )
 }
 
-fn row(t: Theme, (old, new): &Row) -> gpui::Div {
+pub(super) fn row(t: Theme, (old, new): &Row) -> gpui::Div {
     div()
         .flex()
         .gap(Space::sm())
@@ -74,23 +132,278 @@ fn row(t: Theme, (old, new): &Row) -> gpui::Div {
         .child(side(t, new.as_ref(), (t.diff_add_bg(), t.diff_add())))
 }
 
-fn status(file: Option<&FileView>) -> &'static str {
-    match file.map(|f| f.change) {
-        Some(Change::Added) => "added",
-        Some(Change::Modified) => "modified",
-        Some(Change::Deleted) => "deleted",
-        Some(Change::Renamed) => "renamed",
-        None => "",
+/// What the loaded diff says about a held file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Known {
+    /// False while the diff is not loaded or has nothing for the path: the status is a stand-in.
+    status: bool,
+    counts: Option<(usize, usize)>,
+}
+
+fn loaded(state: &CodePeekState) -> Option<&Loaded> {
+    state.diff.as_ref()?.as_ref().ok()
+}
+
+/// Whether the entry stands for a command whose files are unknown, not for a file of that name.
+fn stands_in(path: &str, loaded: Option<&Loaded>) -> bool {
+    let file = loaded.and_then(|l| l.files.get(path));
+    matches!(path, "(interactive)" | "(no file list)")
+        && file.is_none_or(|f| f.counts.is_none() && !f.binary)
+}
+
+/// Says which changes of the loaded diff the review does not list.
+fn unlisted(review: &PendingReview, loaded: &Loaded) -> Option<String> {
+    let raw = || review.files.iter().map(|f| f.path.as_str());
+    // Git separates by `/`, so among such paths a backslash is part of a name.
+    let backslashes = !raw().any(|path| path.contains('/'));
+    let listed = raw().map(|path| {
+        let name = unquote(path);
+        if loaded.files.contains_key(path) {
+            path.to_string()
+        } else if backslashes && name == path {
+            name.replace('\\', "/")
+        } else {
+            name
+        }
+    });
+    let listed: HashSet<String> = listed.collect();
+    let files = loaded.files.iter();
+    let missing = files.filter(|(path, file)| {
+        // The new end of a rename speaks for both.
+        file.moved_to.is_none() && !listed.contains(*path) && !stands_in(path, Some(loaded))
+    });
+    let names = missing.map(|(path, file)| match &file.from {
+        Some(from) if !listed.contains(from) => format!("{} → {}", visible(from), visible(path)),
+        _ => visible(path),
+    });
+    let names: Vec<String> = names.collect();
+    let what = match names.len() {
+        0 => return None,
+        1 => "1 changed file is".to_string(),
+        n => format!("{n} changed files are"),
+    };
+    let shown = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    let more = names.len().saturating_sub(5);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!("{what} not in this list: {shown}{more}"))
+}
+
+/// A review's path as a file of the tree. The tree path is only for showing.
+fn held_file(
+    path: &str,
+    loaded: Option<&Loaded>,
+    (repo, worktree): &(String, String),
+) -> TreeFile<Known> {
+    let view = loaded.and_then(|l| l.files.get(path));
+    let view = view.filter(|_| !stands_in(path, loaded));
+    let status = match view.map(|v| (v.change, &v.from)) {
+        Some((Change::Added, _)) => FileStatus::Added,
+        Some((Change::Deleted, _)) => FileStatus::Deleted,
+        Some((Change::Renamed, Some(from))) => FileStatus::Renamed {
+            from: visible(from),
+        },
+        _ => FileStatus::Modified,
+    };
+    let counts = view.and_then(|v| v.counts);
+    let (added, removed) = counts.unwrap_or_default();
+    TreeFile {
+        repo: repo.clone(),
+        worktree: worktree.clone(),
+        // `gh` lists odd names quoted and escaped.
+        path: visible(&unquote(path)),
+        status,
+        added,
+        removed,
+        item: Known {
+            status: view.is_some(),
+            counts,
+        },
     }
+}
+
+/// One per entry of the review, in its order, so an index is valid in both.
+fn held_files(
+    review: &PendingReview,
+    loaded: Option<&Loaded>,
+    names: &(String, String),
+) -> Vec<TreeFile<Known>> {
+    let files = review.files.iter();
+    files.map(|f| held_file(&f.path, loaded, names)).collect()
+}
+
+fn held_look(file: &TreeFile<Known>, t: Theme) -> (gpui::Rgba, bool) {
+    if file.item.status {
+        edits_rail::name_look(&file.status, t)
+    } else {
+        (t.list_text(), false)
+    }
+}
+
+/// None for a file whose status is unknown.
+fn held_letter(file: &TreeFile<Known>, t: Theme) -> Option<Div> {
+    file.item
+        .status
+        .then(|| edits_rail::status_letter(&file.status, t))
+}
+
+/// Repository and worktree name of a directory, without running git.
+fn lineage(dir: &Path) -> (String, String) {
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
+    let mut above = dir.ancestors();
+    root_names(above.find(|d| d.join(".git").exists()).unwrap_or(&dir))
+}
+
+/// View state of the shown review's tree.
+#[derive(Default)]
+struct Folders {
+    review: Option<u64>,
+    /// Repository and worktree.
+    names: (String, String),
+    closed: HashSet<String>,
+}
+
+impl Folders {
+    /// Another review starts with all folders open.
+    fn show(&mut self, review: &PendingReview) {
+        if self.review != Some(review.id) {
+            *self = Self {
+                review: Some(review.id),
+                names: lineage(&command_dir(&review.cwd, &review.argv)),
+                closed: HashSet::new(),
+            };
+        }
+    }
+
+    fn toggle(&mut self, key: &str) {
+        if !self.closed.remove(key) {
+            self.closed.insert(key.into());
+        }
+    }
+}
+
+/// The files of the shown review. An element of its own because its state needs the window.
+/// `active` is false while a pull request's file is selected instead of a held one.
+#[derive(IntoElement)]
+struct HeldTree {
+    view: Entity<ArvineView>,
+    review: PendingReview,
+    active: bool,
+}
+
+impl RenderOnce for HeldTree {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let folders = window.use_keyed_state("held-folders", cx, |_, _| Folders::default());
+        folders.update(cx, |folders, _| folders.show(&self.review));
+        self.view.clone().update(cx, |view, cx| {
+            let (t, state) = (view.theme, &view.wiring.code_peek);
+            let shown = folders.read(cx);
+            let files = held_files(&self.review, loaded(state), &shown.names);
+            let rows = tree_rows(&files, &shown.closed);
+            let selected = state.selected.as_ref().filter(|_| self.active);
+            let rows = rows.iter().map(|row| {
+                let file = match row.kind {
+                    NodeKind::File(i) => files.get(i).zip(self.review.files.get(i)).zip(Some(i)),
+                    _ => None,
+                };
+                if let Some(((file, entry), i)) = file {
+                    let verdict = self.review.verdicts.get(&entry.path);
+                    let selected = selected == Some(&entry.path);
+                    let cells = edits_rail::file_cells_as(
+                        row,
+                        file,
+                        &row.key,
+                        selected,
+                        entry.path.clone(),
+                        held_look(file, t),
+                        t,
+                    );
+                    let el = held_row(cells, i, &entry.path, verdict, t, cx);
+                    return el.children(held_letter(file, t));
+                }
+                let (folders, key) = (folders.clone(), row.key.clone());
+                edits_rail::folder_row(row, t).on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    folders.update(cx, |folders, cx| {
+                        folders.toggle(&key);
+                        cx.notify();
+                    });
+                })
+            });
+            let tree = div().group(edits_rail::TREE_GROUP).px(px(6.));
+            tree.children(rows.collect::<Vec<_>>())
+        })
+    }
+}
+
+/// Adds the verdict given and the buttons to a file's cells.
+fn held_row(
+    cells: Stateful<Div>,
+    i: usize,
+    path: &str,
+    verdict: Option<&FileVerdict>,
+    t: Theme,
+    cx: &mut Context<ArvineView>,
+) -> Stateful<Div> {
+    let mark = verdict.map(|verdict| match verdict {
+        FileVerdict::Approved => icons::icon(icons::LIST_CHECK, 12., t.file_added()),
+        FileVerdict::Denied { .. } => icons::icon(icons::LIST_CLOSE, 12., t.file_deleted()),
+    });
+    let approve = edits_rail::button_glyph(icons::LIST_CHECK, t);
+    let approve = button(
+        t,
+        ("peek-ok", i),
+        approve,
+        act(Action::Approve(path.into())),
+        cx,
+    );
+    let deny = edits_rail::button_glyph(icons::LIST_CLOSE, t);
+    let deny = button(t, ("peek-no", i), deny, act(Action::Deny(path.into())), cx);
+    let select = act(Action::Select(path.into()));
+    cells
+        .children(mark)
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .child(edits_rail::icon_button(approve, t, "Approve"))
+                .child(edits_rail::icon_button(deny, t, "Deny")),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, _, window, cx| select(view, window, cx)),
+        )
+}
+
+/// A labelled button for an action of a held review.
+fn pill(
+    t: Theme,
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    action: Action,
+    cx: &mut Context<ArvineView>,
+) -> Stateful<Div> {
+    let press = act(action);
+    edits_rail::pill_look(t, id, label, primary)
+        .flex_shrink_0()
+        .py(px(1.))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, _, window, cx| press(view, window, cx)),
+        )
 }
 
 /// One review's header and, for the shown one, its files.
 fn rail_review(
     state: &CodePeekState,
     review: &PendingReview,
+    active: bool,
     t: Theme,
     cx: &mut Context<ArvineView>,
-) -> AnyElement {
+) -> Div {
     let id = review.id;
     let shown = state.review_id == Some(id);
     let (decided, total) = review.progress();
@@ -101,14 +414,15 @@ fn rail_review(
     let header = div()
         .flex()
         .items_center()
-        .gap(Space::xs())
-        .px(Space::sm())
+        .gap(Space::sm())
+        .px(Space::md())
         .py(Space::xs())
         .child(
             div()
                 .id(("peek-review", id))
                 .flex_1()
                 .min_w(px(0.))
+                .truncate()
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -117,60 +431,81 @@ fn rail_review(
                 .child(format!("Review #{id} · {kind} · {decided}/{total}")),
         )
         .when(shown, |el| {
-            el.child(button(t, "peek-all", "Accept all", Action::AcceptAll, cx))
+            let all = Action::AcceptAll;
+            el.child(pill(t, "peek-all", "Accept all", false, all, cx))
         });
-    let mut out = div().flex().flex_col().child(header);
-    if !shown {
-        return out.into_any_element();
-    }
-    let loaded = state.diff.as_ref().and_then(|d| d.as_ref().ok());
-    for (i, file) in review.files.iter().enumerate() {
-        let path = file.path.clone();
-        let (mark, color) = match review.verdicts.get(&path) {
-            Some(FileVerdict::Approved) => (icons::CHECK, t.diff_add()),
-            Some(FileVerdict::Denied { .. }) => (icons::CLOSE, t.diff_del()),
-            None => (icons::DOT, t.icon()),
-        };
-        let selected = state.selected.as_ref() == Some(&path);
-        let name: SharedString = path.clone().into();
-        out = out.child(
+    div().flex().flex_col().child(header).when(shown, |el| {
+        el.child(HeldTree {
+            view: cx.entity(),
+            review: review.clone(),
+            active,
+        })
+    })
+}
+
+/// The selected file as the tool line names it, and whether it has lines to compare. None for an
+/// entry that is no file.
+fn compared(state: &CodePeekState) -> Option<(TreeFile<Known>, bool)> {
+    let (path, loaded) = (state.selected.as_deref()?, loaded(state));
+    let file = loaded.and_then(|l| l.files.get(path));
+    let lines = file.is_none_or(|f| !f.binary);
+    (!stands_in(path, loaded)).then(|| (held_file(path, loaded, &Default::default()), lines))
+}
+
+/// The tool line and the column headers above [`compare`].
+fn compare_head(state: &CodePeekState, t: Theme, cx: &mut Context<ArvineView>) -> Option<Div> {
+    let ((file, lines), path) = (compared(state)?, state.selected.clone()?);
+    let (color, _) = held_look(&file, t);
+    let name = match &file.status {
+        FileStatus::Renamed { from } => format!("{from} → {}", file.path),
+        _ => file.path.clone(),
+    };
+    let count = |color, text: String| div().flex_shrink_0().text_color(color).child(text);
+    let counts = file.item.counts.map(|(added, removed)| {
+        [
+            count(t.diff_add(), format!("+{added}")),
+            count(t.diff_del(), format!("-{removed}")),
+        ]
+    });
+    let title = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap(Space::sm())
+        .child(icons::file_icon(t, &file.path))
+        .child(
             div()
-                .flex()
-                .items_center()
-                .gap(Space::xs())
-                .px(Space::sm())
-                .when(selected, |el| el.bg(t.bg_header()))
-                .child(icons::icon(mark, 12., color))
-                .child(icons::file_icon(t, &path))
-                .child(
-                    button(t, ("peek-file", i), name, Action::Select(path.clone()), cx)
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap(),
-                )
-                .child(
-                    div()
-                        .text_color(t.text_muted())
-                        .child(status(loaded.and_then(|l| l.files.get(&path)))),
-                )
-                .child(button(
-                    t,
-                    ("peek-ok", i),
-                    icons::icon(icons::CHECK, 12., t.diff_add()),
-                    Action::Approve(path.clone()),
-                    cx,
-                ))
-                .child(button(
-                    t,
-                    ("peek-no", i),
-                    icons::icon(icons::CLOSE, 12., t.diff_del()),
-                    Action::Deny(path),
-                    cx,
-                )),
-        );
-    }
-    out.into_any_element()
+                .min_w(px(0.))
+                .truncate()
+                .font_family("Consolas")
+                .text_color(color)
+                .child(name),
+        )
+        .children(counts.into_iter().flatten());
+    let (deny, approve) = (Action::Deny(path.clone()), Action::Approve(path));
+    let line = div()
+        .flex()
+        .items_center()
+        .gap(Space::sm())
+        .px(Space::md())
+        .py(Space::sm())
+        .border_b_1()
+        .border_color(t.border())
+        .child(title)
+        .child(pill(t, "peek-deny", "Deny", false, deny, cx))
+        .child(pill(t, "peek-approve", "Approve", true, approve, cx));
+    let side = |name| div().flex_1().px(Space::md()).py(px(3.)).child(name);
+    let sides = div()
+        .flex()
+        .text_size(px(11.))
+        .text_color(t.text_muted())
+        .border_b_1()
+        .border_color(t.border())
+        .child(side("Original"))
+        .child(side("Proposed").border_l_1().border_color(t.border()));
+    let head = div().flex_shrink_0().child(line);
+    Some(head.when(lines, |el| el.child(sides)))
 }
 
 /// The selected file, or why there is nothing to compare.
@@ -212,7 +547,7 @@ fn compare(
     let loaded = match &state.diff {
         None => return body.child(note("Loading...".into())),
         Some(Err(e)) => {
-            let retry = button(t, "peek-retry", "Retry", Action::Retry, cx);
+            let retry = button(t, "peek-retry", "Retry", act(Action::Retry), cx);
             return body.child(note(e.clone())).child(div().flex().child(retry));
         }
         Some(Ok(loaded)) => loaded,
@@ -241,26 +576,72 @@ fn compare(
 }
 
 impl ArvineView {
-    pub(super) fn render_code_peek(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_code_peek(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.wiring.edits.view == PeekView::Pr {
+            self.sync_prs(cx);
+        }
         let t = self.theme;
         let state = &self.wiring.code_peek;
         let reviews: Vec<PendingReview> = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             mgr.reviews().cloned().collect()
         };
-        let shown = reviews.iter().any(|r| state.review_id == Some(r.id));
-        let mut rail = div()
-            .id("peek-rail")
+        let shown = reviews.iter().find(|r| state.review_id == Some(r.id));
+        let rail = div()
             .w(px(RAIL_W_PX))
             .flex_shrink_0()
             .h_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .bg(t.bg_sidebar())
             .border_r_1()
             .border_color(t.border())
-            .child(scroll_sheen(px(0.), t.light));
-        for review in &reviews {
-            rail = rail.child(rail_review(state, review, t, cx));
+            .child(sheen(px(0.), t.light))
+            .child(view_switch(self.wiring.edits.view, t, cx));
+        let page = |rail: gpui::Div, right: AnyElement| {
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .flex()
+                .bg(t.bg_pane())
+                .text_xs()
+                // GPUI text defaults to black; names, buttons and notes inherit this.
+                .text_color(t.text_primary())
+                .child(rail)
+                .child(right)
+                .into_any_element()
+        };
+        if self.wiring.edits.view == PeekView::Edits {
+            let edits = &self.wiring.edits;
+            let rail = rail
+                .child(edits_rail::render(&edits.review, &edits.scroll, t, cx))
+                .children(self.render_file_menu(cx));
+            return page(rail, edits_diff::render(&edits.review, t, cx));
         }
+        let prs = &self.wiring.pr_list;
+        let pr_file = prs.selected.is_some();
+        let held = reviews.iter();
+        let held = held.map(|r| rail_review(state, r, !pr_file, t, cx));
+        let held: Vec<_> = held.collect();
+        let none = div().px(Space::md()).text_color(t.text_muted());
+        let rail = rail
+            .child(pr_list::heading(t, "Pull requests"))
+            .child(pr_list::render(prs, !held.is_empty(), t, cx))
+            .child(pr_list::heading(t, "Held commits and merges"))
+            .when(held.is_empty(), |el| {
+                el.child(none.flex_shrink_0().child("No held reviews."))
+            })
+            .when(!held.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("peek-rail")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .children(held),
+                )
+            });
         let reason = state.reason.as_ref().map(|(path, text)| {
             div()
                 .flex()
@@ -269,10 +650,21 @@ impl ArvineView {
                 .border_b_1()
                 .border_color(t.border_focus())
                 .child(format!("Why deny {path}? {text}_"))
-                .child(button(t, "peek-send", "Deny", Action::SubmitReason, cx))
-                .child(button(t, "peek-cancel", "Cancel", Action::CancelReason, cx))
+                .child(button(
+                    t,
+                    "peek-send",
+                    "Deny",
+                    act(Action::SubmitReason),
+                    cx,
+                ))
+                .child(button(
+                    t,
+                    "peek-cancel",
+                    "Cancel",
+                    act(Action::CancelReason),
+                    cx,
+                ))
         });
-        let title = |text| div().flex_1().px(Space::sm()).child(text);
         let right = div()
             .flex_1()
             .min_w(px(0.))
@@ -285,34 +677,26 @@ impl ArvineView {
                     .clone()
                     .map(|s| div().px(Space::sm()).text_color(t.text_muted()).child(s)),
             )
+            // Whatever is below: it owns the keyboard.
+            .children(reason)
             .map(|el| {
-                if !shown {
-                    return el.child(div().p(Space::sm()).child("No pending review selected"));
+                if pr_file {
+                    return el.child(edits_diff::Pane(cx.entity()));
                 }
-                el.children(reason)
-                    .child(
-                        div()
-                            .flex()
-                            .border_b_1()
-                            .border_color(t.border())
-                            .text_color(t.text_muted())
-                            .child(title("OLD"))
-                            .child(title("NEW")),
-                    )
+                let Some(review) = shown else {
+                    let text = "Only the files a pull request changes are listed.";
+                    return el.child(edits_diff::nothing("Pick a file", text, t));
+                };
+                let unlisted = loaded(state).and_then(|l| unlisted(review, l));
+                el.children(compare_head(state, t, cx))
+                    // Outside of the comparison, so that it does not scroll away.
+                    .children(unlisted.map(|text| {
+                        let line = div().flex_shrink_0().px(Space::md()).py(Space::sm());
+                        line.text_color(t.diff_del()).child(text)
+                    }))
                     .child(compare(state, t, cx))
             });
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .flex()
-            .bg(t.bg_pane())
-            .text_xs()
-            // GPUI text defaults to black; names, buttons and notes inherit this.
-            .text_color(t.text_primary())
-            .child(rail)
-            .child(right)
-            .into_any_element()
+        page(rail, right.into_any_element())
     }
 
     /// The workspace's sidebar button. It never carries a status ring or dot.
@@ -328,9 +712,11 @@ impl ArvineView {
         }
         let shown = tab.shown();
         let open = cx.listener(|this, _, _, cx| this.open_peek(cx));
+        let pending = Some(self.pending_number()).filter(|n| *n > 0);
         let entry = if compact {
             div()
                 .id("peek-tab")
+                .relative()
                 .size(px(32.))
                 .flex_shrink_0()
                 .rounded(Radius::sm())
@@ -346,6 +732,15 @@ impl ArvineView {
                 .tooltip(tip(t, "Code Peek".to_string()))
                 .on_mouse_down(MouseButton::Left, open)
                 .child(icons::code_peek(20.))
+                .children(pending.map(|n| {
+                    div()
+                        .absolute()
+                        .bottom(px(0.))
+                        .right(px(2.))
+                        .text_size(px(9.))
+                        .text_color(t.text_primary())
+                        .child(n.to_string())
+                }))
         } else {
             sidebar_card(t, shown)
                 .id("peek-tab")
@@ -359,6 +754,11 @@ impl ArvineView {
                         .child(sidebar_tile(t).child(icons::code_peek(16.)))
                         .child("Code Peek"),
                 )
+                .children(pending.map(|n| {
+                    div()
+                        .text_color(t.text_muted())
+                        .child(format!("{n} pending"))
+                }))
                 .child(
                     div()
                         .id("peek-tab-close")
@@ -377,5 +777,282 @@ impl ArvineView {
                 )
         };
         Some(entry.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use arvine_mux::review::ReviewFile;
+
+    use super::super::code_peek_diff::FileView;
+    use super::*;
+
+    fn review(id: u64, paths: &[&str]) -> PendingReview {
+        let file = |path: &&str| ReviewFile {
+            path: (*path).into(),
+        };
+        PendingReview {
+            id,
+            ws_id: 1,
+            pane_id: 2,
+            cwd: "repo".into(),
+            kind: ReviewKind::GitCommit,
+            argv: vec!["git".into(), "commit".into()],
+            files: paths.iter().map(file).collect(),
+            snapshot: String::new(),
+            verdicts: BTreeMap::new(),
+        }
+    }
+
+    fn names() -> (String, String) {
+        ("repo".into(), "tree".into())
+    }
+
+    fn diff(files: Vec<(&str, FileView)>) -> Loaded {
+        let files = files.into_iter().map(|(path, view)| (path.into(), view));
+        Loaded {
+            files: files.collect(),
+            partial: false,
+        }
+    }
+
+    fn view(change: Change, counts: Option<(usize, usize)>) -> FileView {
+        FileView::stub(change, counts)
+    }
+
+    #[test]
+    fn every_entry_has_one_row_that_leads_back_to_its_exact_path() {
+        let paths = [
+            "src/a.rs",
+            r"src\b.rs",
+            r".\src\deep\c.rs",
+            "a.rs",
+            "a.rs",
+            "(interactive)",
+            "(no file list)",
+            "old name.rs",
+            "new name.rs",
+            r#""dir/\303\251\t.txt""#,
+            "",
+        ];
+        let review = review(1, &paths);
+        let mut renamed = view(Change::Renamed, Some((0, 0)));
+        renamed.from = Some("old name.rs".into());
+        let loaded = diff(vec![
+            ("new name.rs", renamed),
+            ("old name.rs", view(Change::Deleted, None)),
+        ]);
+        for loaded in [None, Some(&loaded)] {
+            let files = held_files(&review, loaded, &names());
+            let rows = tree_rows(&files, &HashSet::new());
+            let mut found: Vec<&str> = rows
+                .iter()
+                .filter_map(|row| match row.kind {
+                    NodeKind::File(i) => Some(review.files[i].path.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let mut want = paths.to_vec();
+            found.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(found, want);
+            // Element ids are made of the keys, and one path is listed twice.
+            let keys: HashSet<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+            assert_eq!(keys.len(), rows.len());
+            // Both separators end up in one folder, and an escaped name is readable.
+            assert_eq!(rows.iter().filter(|r| r.name == "src").count(), 1);
+            assert!(rows.iter().any(|r| r.name == "é→   .txt"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn status_and_counts_follow_the_loaded_diff() {
+        let t = Theme::from_frosted(false);
+        let mut renamed = view(Change::Renamed, Some((1, 2)));
+        renamed.from = Some("was".into());
+        let loaded = diff(vec![
+            ("add", view(Change::Added, Some((3, 0)))),
+            ("del", view(Change::Deleted, Some((0, 4)))),
+            ("new", renamed),
+            ("unsure", view(Change::Modified, None)),
+        ]);
+        let from = FileStatus::Renamed { from: "was".into() };
+        for (path, status, counts) in [
+            ("add", FileStatus::Added, Some((3, 0))),
+            ("del", FileStatus::Deleted, Some((0, 4))),
+            ("new", from, Some((1, 2))),
+            ("unsure", FileStatus::Modified, None),
+        ] {
+            let file = held_file(path, Some(&loaded), &names());
+            assert_eq!((&file.status, file.item.counts), (&status, counts));
+            assert_eq!((file.added, file.removed), counts.unwrap_or_default());
+            assert_eq!(held_look(&file, t), edits_rail::name_look(&status, t));
+            assert!(held_letter(&file, t).is_some(), "{path}");
+        }
+        // Not loaded yet, failed, or missing from the diff.
+        for (path, loaded) in [("del", None), ("gone", Some(&loaded))] {
+            let file = held_file(path, loaded, &names());
+            assert_eq!(held_look(&file, t), (t.list_text(), false), "{path}");
+            assert!(held_letter(&file, t).is_none(), "{path}");
+            assert_eq!(file.item.counts, None, "{path}");
+        }
+    }
+
+    #[test]
+    fn files_get_a_tool_line_and_only_those_with_lines_get_headers() {
+        let interactive = || view(Change::Modified, None);
+        let real = || view(Change::Modified, Some((1, 0)));
+        let binary = || {
+            let mut file = view(Change::Modified, None);
+            file.binary = true;
+            file
+        };
+        for (path, diff, want) in [
+            ("a", None, Some(true)),
+            ("a", Some(Err("failed".into())), Some(true)),
+            ("a", Some(Ok(diff(vec![]))), Some(true)),
+            ("a", Some(Ok(diff(vec![("a", real())]))), Some(true)),
+            ("a", Some(Ok(diff(vec![("a", binary())]))), Some(false)),
+            ("(interactive)", None, None),
+            ("(no file list)", Some(Err("failed".into())), None),
+            (
+                "(interactive)",
+                Some(Ok(diff(vec![("(interactive)", interactive())]))),
+                None,
+            ),
+            // Files that really have that name.
+            (
+                "(interactive)",
+                Some(Ok(diff(vec![("(interactive)", binary())]))),
+                Some(false),
+            ),
+            (
+                "(interactive)",
+                Some(Ok(diff(vec![("(interactive)", real())]))),
+                Some(true),
+            ),
+        ] {
+            let state = CodePeekState {
+                selected: Some(path.into()),
+                diff,
+                ..CodePeekState::default()
+            };
+            let lines = compared(&state).map(|(_, lines)| lines);
+            assert_eq!(lines, want, "{path} {:?}", state.diff);
+        }
+        assert!(compared(&CodePeekState::default()).is_none());
+    }
+
+    fn section(path: &str, lines: &str) -> String {
+        format!("diff --git a/{path} b/{path}\n{lines}")
+    }
+
+    #[test]
+    fn changes_the_review_does_not_list_are_named() {
+        let edit = "@@ -1 +1 @@\n-a\n+b\n";
+        let rename = "diff --git a/o b/r\nrename from o\nrename to r\n";
+        let quoted = "diff --git \"a/d/\\303\\251\" \"b/d/\\303\\251\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let slash = "diff --git \"a/d\\\\f\" \"b/d\\\\f\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let marks = "diff --git \"a/\\\"q\\\"\" \"b/\\\"q\\\"\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let bidi =
+            "diff --git \"a/\\342\\200\\256x\" \"b/\\342\\200\\256x\"\n@@ -1 +1 @@\n-a\n+b\n";
+        let kind = section("t", "deleted file mode 100644\n@@ -1 +0,0 @@\n-x\n")
+            + &section("t", "new file mode 120000\n@@ -0,0 +1 @@\n+y\n");
+        let gone = section("g", "deleted file mode 100644\n@@ -1 +0,0 @@\n-x\n");
+        let module = section(
+            "s",
+            "index 1..2 160000\n@@ -1 +1 @@\n-Subproject commit 1\n",
+        );
+        let deep = section("d/f", edit);
+        let many: String = (1..=7).map(|n| section(&format!("f{n}"), edit)).collect();
+        let one = |name: &str| format!("1 changed file is not in this list: {name}");
+        for (raw, listed, want) in [
+            // Nothing is missing.
+            (rename, &["r"][..], None),
+            (rename, &["o", "r"], None),
+            (gone.as_str(), &["g"], None),
+            (module.as_str(), &["s"], None),
+            (kind.as_str(), &["t"], None),
+            (quoted, &["d/é"], None),
+            (quoted, &[r#""d/\303\251""#], None),
+            (marks, &[r#""q""#], None),
+            (marks, &[r#""\"q\"""#], None),
+            (slash, &[r"d\f"], None),
+            (deep.as_str(), &[r"d\f"], None),
+            (deep.as_str(), &["d/f", "also/this"], None),
+            // Something is.
+            (rename, &["o"], Some(one("r"))),
+            (rename, &["x"], Some(one("o → r"))),
+            (gone.as_str(), &["x"], Some(one("g"))),
+            (module.as_str(), &["x"], Some(one("s"))),
+            (kind.as_str(), &["x"], Some(one("t"))),
+            (quoted, &["x"], Some(one("d/é"))),
+            (bidi, &["x"], Some(one("⟨U+202E⟩x"))),
+            // Here the backslash is part of a name.
+            (deep.as_str(), &[r"d\f", "x/y"], Some(one("d/f"))),
+            (deep.as_str(), &[r#""d\\f""#], Some(one("d/f"))),
+            (slash, &["d/f"], Some(one(r"d\f"))),
+            (deep.as_str(), &["(no file list)"], Some(one("d/f"))),
+            (
+                many.as_str(),
+                &["f1"],
+                Some("6 changed files are not in this list: f2, f3, f4, f5, f6 and 1 more".into()),
+            ),
+        ] {
+            for partial in [false, true] {
+                let loaded = Loaded::parsed(raw, partial);
+                let got = unlisted(&review(1, listed), &loaded);
+                assert_eq!(got, want, "{listed:?} {raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_interactive_commit_is_not_a_changed_file() {
+        let stand_in = || ("(interactive)", view(Change::Modified, None));
+        for listed in ["(interactive)", "(no file list)", "a"] {
+            let loaded = diff(vec![stand_in()]);
+            assert_eq!(unlisted(&review(1, &[listed]), &loaded), None, "{listed}");
+        }
+    }
+
+    #[test]
+    fn closed_folders_last_until_another_review_is_shown() {
+        let (first, second) = (review(1, &["src/a"]), review(2, &["src/a"]));
+        let mut folders = Folders::default();
+        folders.show(&first);
+        folders.toggle("src");
+        folders.show(&first);
+        assert!(folders.closed.contains("src"));
+        folders.toggle("src");
+        assert!(folders.closed.is_empty());
+        folders.toggle("src");
+        folders.show(&second);
+        assert!(folders.closed.is_empty());
+        folders.show(&first);
+        assert!(folders.closed.is_empty());
+    }
+
+    #[test]
+    fn a_directory_is_named_by_its_repository_and_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        for path in ["main/.git/worktrees/x", "main/sub", "linked/sub", "module"] {
+            fs::create_dir_all(at(path)).unwrap();
+        }
+        let link = at("main/.git/worktrees/x");
+        fs::write(at("linked/.git"), format!("gitdir: {}\n", link.display())).unwrap();
+        fs::write(at("module/.git"), "gitdir: ../main/.git/modules/m\n").unwrap();
+        for (path, repo, worktree) in [
+            ("main", "main", "main"),
+            ("main/sub", "main", "main"),
+            ("main/sub/..", "main", "main"),
+            ("linked/sub", "main", "linked"),
+            ("module", "module", "module"),
+        ] {
+            assert_eq!(lineage(&at(path)), (repo.into(), worktree.into()), "{path}");
+        }
     }
 }

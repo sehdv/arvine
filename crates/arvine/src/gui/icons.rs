@@ -1,8 +1,12 @@
-//! Vector icons embedded in the binary (assets/icons, ISC licence beside them).
+//! Icons embedded in the binary: vector icons (assets/icons, ISC licence beside them, the
+//! `list-*` ones excepted: LICENSE-list-icons) and the file type symbol font
+//! (assets/file-icons, MIT licence beside it).
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
 
-use gpui::{img, prelude::*, px, svg, AssetSource, Img, Rgba, SharedString, Svg};
+use gpui::{
+    div, img, prelude::*, px, rgb, svg, App, AssetSource, Div, Img, Rgba, SharedString, Svg,
+};
 
 use crate::theme::Theme;
 
@@ -30,6 +34,18 @@ pub const SHEEN_PNG_BYTES: &[u8] = include_bytes!("../../assets/icons/sheen.png"
 /// The same sprite in orange, for the light theme where white does not show.
 pub const SHEEN_LIGHT_PNG_BYTES: &[u8] = include_bytes!("../../assets/icons/sheen-light.png");
 
+/// Glyph, dark colour and light colour of a file type.
+type Mark = (char, u32, u32);
+
+/// The file types: `kind key glyph dark light`, tab separated; kind is `default`, `name` or `ext`.
+const TYPE_TABLE: &str = include_str!("../../assets/file-icons/file-icons.tsv");
+const TYPE_FONT_BYTES: &[u8] = include_bytes!("../../assets/file-icons/file-icons.ttf");
+/// The family name inside `TYPE_FONT_BYTES`.
+const TYPE_FAMILY: &str = "seti";
+
+static TYPES: LazyLock<HashMap<(&str, &str), Mark>> =
+    LazyLock::new(|| TYPE_TABLE.lines().filter_map(type_row).collect());
+
 icons! {
     ARROW_LEFT = "arrow-left",
     ARROW_RIGHT = "arrow-right",
@@ -43,20 +59,21 @@ icons! {
     DOT = "dot",
     ELLIPSIS = "ellipsis",
     EXTERNAL = "external-link",
-    FILE = "file",
-    FILE_CODE = "file-code",
-    FILE_CONFIG = "file-cog",
-    FILE_IMAGE = "file-image",
-    FILE_LOCK = "file-lock",
-    FILE_SCRIPT = "file-terminal",
     FILE_TEXT = "file-text",
     FOLDER = "folder",
     FOLDER_OPEN = "folder-open",
     FROST = "snowflake",
     GLASS = "gem",
+    LIST_ARROW = "list-arrow",
+    LIST_CHECK = "list-check",
+    LIST_CLOSE = "list-close",
+    LIST_OPEN = "list-open",
+    LIST_REDO = "list-redo",
+    LIST_UNDO = "list-undo",
     OVERVIEW = "panel-right",
     PLUS = "plus",
     PULL_REQUEST = "git-pull-request",
+    REDO = "redo",
     SEARCH = "search",
     SETTINGS = "settings",
     SIDEBAR = "panel-left",
@@ -64,6 +81,7 @@ icons! {
     SPLIT_DOWN = "rows-2",
     SPLIT_RIGHT = "columns-2",
     SYNC = "arrow-left-right",
+    UNDO = "undo",
     ZEN = "focus",
     ZOOM = "maximize-2",
 }
@@ -101,32 +119,56 @@ pub fn code_peek(size: f32) -> Img {
     img(CODE_PEEK_PNG).size(px(size)).flex_shrink_0()
 }
 
-/// Icon for a repo path, chosen by name; a trailing slash marks a folder.
-fn file_kind(path: &str) -> &'static str {
-    if path.ends_with('/') {
-        return FOLDER;
-    }
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    if name == "package-lock.json" || name == "pnpm-lock.yaml" {
-        return FILE_LOCK;
-    }
-    match ext {
-        "rs" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "go" | "c" | "h" | "cpp"
-        | "hpp" | "java" | "kt" | "rb" | "php" | "cs" | "swift" | "html" | "css" | "scss"
-        | "sql" => FILE_CODE,
-        "md" | "mdx" | "txt" | "rst" | "log" => FILE_TEXT,
-        "json" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "env" => FILE_CONFIG,
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "tiff" => FILE_IMAGE,
-        "lock" => FILE_LOCK,
-        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => FILE_SCRIPT,
-        _ => FILE,
+/// The type symbol of a file: by its name, else its longest listed extension, else the default.
+fn file_type(path: &str) -> Mark {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    let types: &HashMap<(&str, &str), Mark> = &TYPES;
+    let found = std::iter::once(("name", name.as_str()))
+        .chain(
+            name.match_indices('.')
+                .map(|(dot, _)| ("ext", &name[dot + 1..])),
+        )
+        .chain([("default", "*")])
+        .find_map(|key| types.get(&key).copied());
+    found.unwrap_or_default()
+}
+
+fn type_row(line: &str) -> Option<((&str, &str), Mark)> {
+    let mut cells = line.split('\t');
+    let key = (cells.next()?, cells.next()?);
+    let mut hex = || u32::from_str_radix(cells.next()?, 16).ok();
+    Some((key, (char::from_u32(hex()?)?, hex()?, hex()?)))
+}
+
+/// Registers the symbol font with gpui; without it the app runs on, minus the symbols.
+pub fn add_type_font(cx: &App) {
+    let font = Cow::Borrowed(TYPE_FONT_BYTES);
+    if let Err(e) = cx.text_system().add_fonts(vec![font]) {
+        eprintln!("arvine: file type font not loaded: {e}");
     }
 }
 
-/// The type icon shown before a file path.
-pub fn file_icon(t: Theme, path: &str) -> Svg {
-    icon(file_kind(path), 12.0, t.icon())
+/// The 16px mark before a file path: its type symbol, or a folder for a path ending in `/`.
+pub fn file_icon(t: Theme, path: &str) -> Div {
+    let mark = div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    if path.ends_with('/') {
+        return mark.child(icon(FOLDER, 14.0, t.icon()));
+    }
+    let (glyph, dark, light) = file_type(path);
+    mark.font_family(TYPE_FAMILY)
+        .text_size(px(19.5))
+        .line_height(px(16.))
+        .text_color(rgb(if t.light { light } else { dark }))
+        .child(glyph.to_string())
 }
 
 #[cfg(test)]
@@ -144,45 +186,173 @@ mod tests {
     }
 
     #[test]
+    fn list_icons_are_distinct_16px_filled_shapes() {
+        let mut shapes = std::collections::HashSet::new();
+        for path in [
+            LIST_ARROW, LIST_CHECK, LIST_CLOSE, LIST_OPEN, LIST_UNDO, LIST_REDO,
+        ] {
+            let bytes = Assets.load(path).expect("load").expect("embedded");
+            let text = std::str::from_utf8(&bytes).expect("utf8");
+            let root = &text[..text.find('>').expect("root tag")];
+            for attr in [
+                r#"width="16""#,
+                r#"height="16""#,
+                r#"viewBox="0 0 16 16""#,
+                r#"fill="currentColor""#,
+            ] {
+                assert!(root.contains(attr), "{path}: {attr}");
+            }
+            assert!(text.contains("<path"), "{path}");
+            assert!(!text.contains("stroke"), "{path}");
+            assert!(!text.contains(r#"fill="none""#), "{path}");
+            assert!(shapes.insert(bytes), "{path} repeats another icon");
+        }
+    }
+
+    #[test]
     fn code_peek_png_is_embedded_at_64px() {
         let bytes = Assets.load(CODE_PEEK_PNG).expect("load").expect("embedded");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(bytes[16..24], [0, 0, 0, 64, 0, 0, 0, 64]);
     }
 
+    fn word(at: usize) -> u16 {
+        u16::from_be_bytes([TYPE_FONT_BYTES[at], TYPE_FONT_BYTES[at + 1]])
+    }
+
+    fn long(at: usize) -> usize {
+        usize::from(word(at)) << 16 | usize::from(word(at + 2))
+    }
+
+    /// Where the font's `tag` table starts.
+    fn table(tag: &[u8; 4]) -> usize {
+        (0..usize::from(word(4)))
+            .map(|i| 12 + 16 * i)
+            .find(|&record| TYPE_FONT_BYTES[record..].starts_with(tag))
+            .map(|record| long(record + 8))
+            .expect("font table")
+    }
+
+    /// The glyph the font's format 4 `cmap` subtables give `c`, which must agree; 0 for none.
+    fn glyph_of(c: char) -> u16 {
+        let cmap = table(b"cmap");
+        let c = u16::try_from(c).expect("basic plane");
+        let mut glyphs = (0..usize::from(word(cmap + 2)))
+            .map(|i| cmap + long(cmap + 8 + 8 * i))
+            .filter(|&map| word(map) == 4)
+            .map(|map| {
+                // Four parallel arrays of `len` bytes each: end, start, delta, range offset.
+                let len = usize::from(word(map + 6));
+                let found = (0..len).step_by(2).find_map(|i| {
+                    let (end, start) = (word(map + 14 + i), word(map + 16 + len + i));
+                    let delta = word(map + 16 + 2 * len + i);
+                    let at = map + 16 + 3 * len + i;
+                    (start..=end)
+                        .contains(&c)
+                        .then(|| match usize::from(word(at)) {
+                            0 => c.wrapping_add(delta),
+                            offset => match word(at + offset + 2 * usize::from(c - start)) {
+                                0 => 0,
+                                glyph => glyph.wrapping_add(delta),
+                            },
+                        })
+                });
+                found.unwrap_or(0)
+            });
+        let glyph = glyphs.next().expect("format 4 subtable");
+        assert!(glyphs.all(|other| other == glyph), "U+{c:04X} differs");
+        glyph
+    }
+
+    /// A glyph's advance in `hmtx`; glyphs past the last record share its width.
+    fn advance(glyph: u16) -> u16 {
+        let last = word(table(b"hhea") + 34) - 1;
+        word(table(b"hmtx") + 4 * usize::from(glyph.min(last)))
+    }
+
     #[test]
-    fn file_icons_of_every_kind_share_the_icon_tint() {
-        for light in [false, true] {
-            let mut t = Theme::from_frosted(false);
-            t.light = light;
-            for path in [
-                "a.rs", "a.md", "a.toml", "a.png", "a.lock", "a.sh", "a", "dir/",
-            ] {
-                let mut mark = file_icon(t, path);
-                let color = mark.style().text.color;
-                assert_eq!(color, Some(t.icon().into()), "{path}");
-            }
+    fn the_space_has_a_glyph_with_a_width() {
+        // Windows takes the tab stop from the space of a run's first font; at 0 the layout
+        // fails and the symbol is blank.
+        let space = glyph_of(' ');
+        assert_ne!(space, 0, "the font does not map the space");
+        assert!(advance(space) > 0);
+    }
+
+    #[test]
+    fn every_type_row_names_a_glyph_of_the_font() {
+        for line in TYPE_TABLE.lines() {
+            let cells: Vec<&str> = line.split('\t').collect();
+            assert!(
+                matches!(cells[..], [_, _, _, dark, light] if dark.len() == 6 && light.len() == 6),
+                "{line}"
+            );
+            let ((kind, key), (glyph, ..)) = type_row(line).expect(line);
+            assert!(matches!(kind, "default" | "name" | "ext"), "{line}");
+            assert_eq!(key, key.to_ascii_lowercase(), "{line}");
+            assert_ne!(glyph_of(glyph), 0, "{line}");
+        }
+        assert_eq!(
+            TYPES.len(),
+            TYPE_TABLE.lines().count(),
+            "a key is listed twice"
+        );
+        assert_eq!(glyph_of('\u{e100}'), 0, "the cmap check accepts anything");
+        // gpui's macOS and Linux text systems do not load a font that has no `m`.
+        assert_ne!(glyph_of('m'), 0);
+        let family: Vec<u8> = TYPE_FAMILY
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert!(TYPE_FONT_BYTES.windows(family.len()).any(|at| at == family));
+    }
+
+    #[test]
+    fn file_type_is_the_name_else_the_longest_extension() {
+        // These rows must differ, or the cases below could not tell which one won.
+        assert_ne!(TYPES[&("name", "readme.md")], TYPES[&("ext", "md")]);
+        assert_ne!(TYPES[&("ext", "spec.ts")], TYPES[&("ext", "ts")]);
+        for (path, kind, key) in [
+            ("src/main.rs", "ext", "rs"),
+            ("docker/Dockerfile", "name", "dockerfile"),
+            ("README.md", "name", "readme.md"),
+            ("docs/notes.md", "ext", "md"),
+            ("a.spec.ts", "ext", "spec.ts"),
+            ("web/App.SPEC.TS", "ext", "spec.ts"),
+            ("a.d.ts", "ext", "ts"),
+            (".gitignore", "ext", "gitignore"),
+            ("dir.rs/noext", "default", "*"),
+            (r"C:\repo\src\main.rs", "ext", "rs"),
+            (r"build.d\Makefile", "name", "makefile"),
+            ("x.unheard-of", "default", "*"),
+            ("", "default", "*"),
+        ] {
+            assert_eq!(file_type(path), TYPES[&(kind, key)], "{path}");
         }
     }
 
     #[test]
-    fn file_kind_follows_the_name() {
-        for (path, kind) in [
-            ("src/main.rs", FILE_CODE),
-            ("web/App.TSX", FILE_CODE),
-            ("README.md", FILE_TEXT),
-            ("Cargo.toml", FILE_CONFIG),
-            ("a/b.json", FILE_CONFIG),
-            (".env", FILE_CONFIG),
-            ("logo.png", FILE_IMAGE),
-            ("Cargo.lock", FILE_LOCK),
-            ("package-lock.json", FILE_LOCK),
-            ("scripts/gate.ps1", FILE_SCRIPT),
-            ("LICENSE", FILE),
-            ("dir.rs/noext", FILE),
-            ("vendor/", FOLDER),
-        ] {
-            assert_eq!(file_kind(path), kind, "{path}");
+    fn file_icon_is_a_16px_box_in_the_type_colour_or_holds_the_folder() {
+        let (_, dark, light) = TYPES[&("ext", "rs")];
+        assert_ne!(dark, light);
+        let mut t = Theme::from_frosted(false);
+        for (is_light, colour) in [(false, dark), (true, light)] {
+            t.light = is_light;
+            for path in ["src/a.rs", "vendor/"] {
+                let mut mark = file_icon(t, path);
+                let style = mark.style();
+                assert_eq!(style.size.width, Some(px(16.).into()), "{path}");
+                assert_eq!(style.size.height, Some(px(16.).into()), "{path}");
+                assert_eq!(style.flex_shrink, Some(0.), "{path}");
+                // A folder keeps its vector icon, so it takes no symbol font or colour.
+                let symbol = !path.ends_with('/');
+                let color = symbol.then(|| rgb(colour).into());
+                let family = symbol.then(|| TYPE_FAMILY.into());
+                assert_eq!(style.text.color, color, "{path}");
+                assert_eq!(style.text.font_family, family, "{path}");
+                assert_eq!(style.text.font_size, symbol.then(|| px(19.5).into()));
+                assert_eq!(style.text.line_height, symbol.then(|| px(16.).into()));
+            }
         }
     }
 }

@@ -1,3 +1,4 @@
+use arvine_mux::git::{parse_pull_requests_json, parse_worktree_porcelain};
 use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
 use std::path::PathBuf;
 
@@ -86,4 +87,28 @@ fn ls_json_carries_live_and_start_cwd() {
     let pane = &v["panes"][p.to_string()];
     assert_eq!(pane["cwd"], serde_json::to_value(&b).expect("b"));
     assert_eq!(pane["start_cwd"], serde_json::to_value(&a).expect("a"));
+}
+
+#[test]
+fn a_directory_change_drops_the_lists_of_the_old_one() {
+    let (_t, a, b) = dirs();
+    let mut m = WorkspaceManager::new();
+    let (ws, p) = m.create_workspace("w", a.clone());
+    let prs = parse_pull_requests_json(
+        r#"[{"number":1,"title":"t","state":"OPEN","url":"u","headRefName":"h"}]"#,
+    );
+    m.set_workspace_prs(ws, &a, prs);
+    m.set_workspace_worktrees(ws, &a, parse_worktree_porcelain("worktree /a\n"));
+    let lens = |m: &WorkspaceManager| {
+        let w = m.workspace(ws).expect("ws");
+        (w.prs.len(), w.worktrees.len())
+    };
+    // Another pane in the same directory keeps them, also while another workspace is active.
+    m.split_pane(ws, p, SplitAxis::Horizontal).expect("split");
+    m.create_workspace("x", a);
+    m.focus_pane(ws, p).expect("focus");
+    assert_eq!(lens(&m), (1, 1));
+    m.create_workspace("y", b.clone());
+    assert!(m.set_pane_cwd(ws, p, b));
+    assert_eq!(lens(&m), (0, 0));
 }
