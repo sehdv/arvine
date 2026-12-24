@@ -184,16 +184,14 @@ impl ArvineView {
         }
     }
 
-    pub(super) fn workspaces_in_review(&self) -> Vec<WorkspaceId> {
+    pub(super) fn panes_in_review(&self) -> Vec<(WorkspaceId, PaneId)> {
         let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        mgr.reviews().map(|r| r.ws_id).collect()
+        mgr.reviews().map(|r| (r.ws_id, r.pane_id)).collect()
     }
 
-    pub(super) fn is_streaming(&self, ws: &Workspace) -> bool {
-        ws.panes.keys().any(|pid| {
-            let at = self.last_activity.get(pid);
-            at.is_some_and(|at| at.elapsed() < STREAMING)
-        })
+    pub(super) fn is_streaming(&self, pane: PaneId) -> bool {
+        let at = self.last_activity.get(&pane);
+        at.is_some_and(|at| at.elapsed() < STREAMING)
     }
 
     /// Dots over the bottom of the canvas when pane columns overflow it.

@@ -533,7 +533,7 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let in_review = self.workspaces_in_review();
+        let in_review = self.panes_in_review();
         div()
             .w(px(236.))
             .flex_shrink_0()
@@ -680,7 +680,7 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let in_review = self.workspaces_in_review();
+        let in_review = self.panes_in_review();
         div()
             .w(px(48.))
             .flex_shrink_0()
