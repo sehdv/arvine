@@ -30,17 +30,11 @@ const CORRIDOR_PX: f32 = 16.0;
 const MAX_FILES: usize = 100;
 const CHEVRON_PX: f32 = 10.0;
 const PR_ICON_PX: f32 = 12.0;
-/// Four monospace characters.
-const TAB: f32 = 28.0;
 
-/// Where a pull request's title starts in its header row.
+/// Where a pull request's title starts in its header row; its file rows and
+/// notes are padded to it.
 fn title_start() -> Pixels {
     Space::xs() + px(CHEVRON_PX) + Space::xs() + px(PR_ICON_PX) + Space::xs()
-}
-
-/// Left padding of a pull request's file rows and notes: one tab past its title.
-fn file_indent() -> Pixels {
-    title_start() + px(TAB)
 }
 const MAX_PEEK_LINES: usize = 500;
 const MAX_LINE_BYTES: usize = 4000;
@@ -416,7 +410,7 @@ impl ArvineView {
             }
             let note = |text: String| {
                 div()
-                    .pl(file_indent())
+                    .pl(title_start())
                     .py(px(3.))
                     .truncate()
                     .text_color(t.text_muted())
@@ -451,7 +445,7 @@ impl ArvineView {
         let path = one_line(&file.path);
         div()
             .id(SharedString::from(format!("ov-pr-file-{number}-{n}")))
-            .pl(file_indent())
+            .pl(title_start())
             .pr(Space::xs())
             .py(px(2.))
             .rounded(Radius::sm())
@@ -587,13 +581,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_are_indented_one_tab_past_the_pull_request_title() {
+    fn title_start_follows_the_header_icons_and_gaps() {
         assert_eq!(title_start(), px(34.));
-        assert_eq!(file_indent(), px(62.));
+        let gaps = Space::xs() + Space::xs() + Space::xs();
+        assert_eq!(title_start(), gaps + px(CHEVRON_PX + PR_ICON_PX));
+    }
+
+    #[test]
+    fn files_start_where_the_pull_request_title_starts() {
         // Both the file rows and the note lines are padded by it.
         let source = include_str!("pr_diffs.rs").split("mod tests").next();
         assert_eq!(
-            source.map(|s| s.matches(".pl(file_indent())").count()),
+            source.map(|s| s.matches(".pl(title_start())").count()),
             Some(2)
         );
     }
