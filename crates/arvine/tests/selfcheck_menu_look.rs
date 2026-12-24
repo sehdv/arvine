@@ -11,7 +11,8 @@ fn menu() -> String {
 fn rows_have_the_prototype_padding_and_corners() {
     let menu = menu();
     let row = menu
-        .split_once(".id(label)")
+        .split_once("fnrender_menu_dropdown(")
+        .and_then(|(_, rest)| rest.split_once(".id(label)"))
         .and_then(|(_, rest)| rest.split_once(".flex()"))
         .map(|(row, _)| row)
         .expect("the menu row");
