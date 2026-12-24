@@ -314,16 +314,6 @@ impl ArvineView {
                 self.split_pane_by_id(ws, pid, SplitAxis::Vertical, window, cx)
             }
             MenuAction::ClosePane => self.close_pane_or_workspace(ws, pid, window, cx),
-            MenuAction::DetachPane => {
-                let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                let target = arvine_mux::workspace::MoveTarget::New { name: None };
-                match mgr.move_pane(ws, pid, target) {
-                    Ok(_) => self.zoomed_pane = None,
-                    Err(e) => {
-                        let _ = mgr.notify_pane(ws, pid, Some("could not detach".into()), e);
-                    }
-                }
-            }
         }
         cx.notify();
     }
