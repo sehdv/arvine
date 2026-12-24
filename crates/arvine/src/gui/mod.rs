@@ -56,9 +56,7 @@ use gpui::{
 
 use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
-use crate::palette::{
-    build_palette_entries, filter_palette, PaletteAction, MAX_VISIBLE_PALETTE_ITEMS,
-};
+use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::refresh::{git_refresh_due, may_refresh};
 use crate::shortcuts::{is_leader, leader_action, leader_live};
 use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
@@ -110,6 +108,7 @@ pub(super) struct ArvineView {
     pub(super) cached_snapshots: BTreeMap<PaneId, (u64, Arc<ScreenSnapshot>)>,
     pub(super) palette_query: String,
     pub(super) palette_selected: usize,
+    pub(super) palette_scroll: gpui::ScrollHandle,
     pub(super) theme: Theme,
     mouse: mouse::MouseState,
     canvas_scroll: gpui::ScrollHandle,
@@ -290,6 +289,7 @@ impl ArvineView {
             rename_edit: None,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_scroll: gpui::ScrollHandle::new(),
             theme,
             focus_handle,
             last_mux_revision: 0,
@@ -553,8 +553,13 @@ impl ArvineView {
     pub(super) fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         self.show_palette = !self.show_palette;
         self.palette_query.clear();
-        self.palette_selected = 0;
+        self.select_palette(0);
         cx.notify();
+    }
+
+    fn select_palette(&mut self, row: usize) {
+        self.palette_selected = row;
+        self.palette_scroll.scroll_to_item(row);
     }
 
     pub(super) fn toggle_frosted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -844,7 +849,7 @@ impl ArvineView {
                 cx.notify();
             }
             "up" => {
-                self.palette_selected = self.palette_selected.saturating_sub(1);
+                self.select_palette(self.palette_row().saturating_sub(1));
                 cx.notify();
             }
             "down" => {
@@ -853,16 +858,14 @@ impl ArvineView {
                     mgr.workspaces().into_iter().cloned().collect()
                 };
                 let all = build_palette_entries(&workspaces);
-                let visible_len = filter_palette(&all, &self.palette_query)
-                    .len()
-                    .min(MAX_VISIBLE_PALETTE_ITEMS);
+                let visible_len = filter_palette(&all, &self.palette_query).len();
                 let max_idx = visible_len.saturating_sub(1);
-                self.palette_selected = self.palette_selected.saturating_add(1).min(max_idx);
+                self.select_palette(self.palette_selected.saturating_add(1).min(max_idx));
                 cx.notify();
             }
             "backspace" => {
                 self.palette_query.pop();
-                self.palette_selected = 0;
+                self.select_palette(0);
                 cx.notify();
             }
             "enter" => {
@@ -871,10 +874,7 @@ impl ArvineView {
                     mgr.workspaces().into_iter().cloned().collect()
                 };
                 let all = build_palette_entries(&workspaces);
-                let matches: Vec<_> = filter_palette(&all, &self.palette_query)
-                    .into_iter()
-                    .take(MAX_VISIBLE_PALETTE_ITEMS)
-                    .collect();
+                let matches = filter_palette(&all, &self.palette_query);
                 let idx = self.palette_selected.min(matches.len().saturating_sub(1));
                 if let Some(entry) = matches.get(idx) {
                     let act = entry.action.clone();
@@ -886,12 +886,12 @@ impl ArvineView {
                     if let Some(ch) = ks.key_char.as_deref() {
                         if !ch.is_empty() {
                             self.palette_query.push_str(ch);
-                            self.palette_selected = 0;
+                            self.select_palette(0);
                             cx.notify();
                         }
                     } else if lower == "space" {
                         self.palette_query.push(' ');
-                        self.palette_selected = 0;
+                        self.select_palette(0);
                         cx.notify();
                     }
                 }
