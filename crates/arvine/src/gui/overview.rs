@@ -377,7 +377,7 @@ impl ArvineView {
                         },
                         cx,
                     ))
-                    .when(!wt_open && worktrees.is_empty(), |el| {
+                    .when(worktrees.is_empty(), |el| {
                         el.child(
                             div()
                                 .px(Space::xs())
@@ -386,61 +386,14 @@ impl ArvineView {
                                 .child("No git worktrees"),
                         )
                     })
-                    .children(
-                        worktrees
-                            .iter()
-                            .take(if wt_open { 0 } else { 3 })
-                            .enumerate()
-                            .map(|(i, wt)| {
-                                let label =
-                                    wt.branch.clone().unwrap_or_else(|| "detached".to_string());
-                                let wt_click = wt.clone();
-                                div()
-                                    .id(("ov-wt-item", i))
-                                    .px(Space::xs())
-                                    .py(px(3.))
-                                    .rounded(Radius::sm())
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(Space::xs())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.bg_card_active()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_or_switch_worktree(
-                                                wt_click.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .child(icons::icon(icons::BRANCH, 12., t.icon()))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_color(t.text_primary())
-                                            .child(label),
-                                    )
-                                    .when(wt.is_main, |el| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(t.text_muted())
-                                                .child("main"),
-                                        )
-                                    })
-                            }),
+                    // Not drawn when it has nothing: an empty child would still take a gap.
+                    .when(
+                        !worktrees.is_empty() || self.worktree_status.is_some(),
+                        |el| {
+                            let limit = if wt_open { usize::MAX } else { 3 };
+                            el.child(self.render_worktrees_drawer(active_ws, limit, cx))
+                        },
                     )
-                    .when(wt_open, |el| {
-                        el.child(self.render_worktrees_drawer(active_ws, cx))
-                    })
                     .when(has_more(worktrees.len(), 3), |el| {
                         el.child(see_all_link(
                             t,
