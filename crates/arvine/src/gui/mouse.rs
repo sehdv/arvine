@@ -345,8 +345,8 @@ impl ArvineView {
             .absolute()
             .left(at.x)
             .top(at.y)
-            .w(px(180.))
-            .py(Space::xs())
+            .min_w(px(180.))
+            .p(Space::xs())
             .rounded(Radius::md())
             .bg(t.bg_dropdown())
             .shadow_lg()
@@ -361,8 +361,9 @@ impl ArvineView {
                 panel = panel.child(div().my(Space::xs()).h(px(1.)).bg(t.border()));
             }
             let mut row = div()
-                .px(Space::md())
-                .py(px(4.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(Radius::sm())
                 .text_xs()
                 .text_color(if e.enabled {
                     t.text_primary()

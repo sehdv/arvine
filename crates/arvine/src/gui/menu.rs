@@ -37,7 +37,7 @@ type Row = (MenuItem, &'static str, &'static str, Option<AppShortcut>);
 
 const SECTIONS: [(&str, &[Row]); 4] = [
     (
-        "WORKSPACE",
+        "Workspace",
         &[
             (
                 MenuItem::NewWorkspace,
@@ -54,7 +54,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
         ],
     ),
     (
-        "PANES",
+        "Panes",
         &[
             (
                 MenuItem::SplitRight,
@@ -83,7 +83,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
         ],
     ),
     (
-        "VIEW",
+        "View",
         &[
             (MenuItem::Overview, icons::OVERVIEW, "Overview", None),
             (
@@ -126,12 +126,12 @@ const SECTIONS: [(&str, &[Row]); 4] = [
         ],
     ),
     (
-        "APP",
+        "App",
         &[(MenuItem::Quit, icons::CLOSE, "Quit arvine", None)],
     ),
 ];
 
-const MENU_TOP: f32 = 40.;
+const MENU_TOP: f32 = 44.;
 
 /// Tallest the menu can be and still leave a small gap above the window's bottom edge.
 fn menu_max_height(viewport_h: f32) -> f32 {
@@ -623,8 +623,8 @@ impl ArvineView {
                         .id(label)
                         .relative()
                         .px(Space::sm())
-                        .py(px(5.))
-                        .rounded(Radius::sm())
+                        .py(px(6.))
+                        .rounded(Radius::md())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -804,7 +804,8 @@ mod tests {
 
     #[test]
     fn menu_height_stays_inside_the_window() {
-        assert_eq!(menu_max_height(600.), 552.);
+        assert_eq!(menu_max_height(600.), 548.);
+        assert_eq!(menu_max_height(440.), 388.);
         assert!(MENU_TOP + menu_max_height(600.) < 600.);
         assert_eq!(menu_max_height(20.), 0.);
     }
