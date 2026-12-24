@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arvine_mux::approval::Approvals;
-use arvine_mux::git::{inspect_git, list_pull_requests, list_worktrees};
+use arvine_mux::git::{inspect_git, list_pull_requests, list_worktrees, readable_git};
 use arvine_mux::ipc::IpcServer;
 use arvine_mux::osc::OscEvent;
 use arvine_mux::pane_io::PaneIo;
@@ -493,7 +493,7 @@ impl ArvineView {
                         if git_gen.load(Ordering::SeqCst) != gen {
                             return;
                         }
-                        if let Ok(git) = git {
+                        if let Some(git) = readable_git(&mut m, id, &cwd, git) {
                             m.set_workspace_git(id, &cwd, git);
                         }
                         m.set_workspace_worktrees(id, &cwd, wts.unwrap_or_default());

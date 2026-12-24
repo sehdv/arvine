@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::workspace::{WorkspaceId, WorkspaceManager};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDiffStat {
     pub path: String,
@@ -13,7 +15,7 @@ pub struct FileDiffStat {
     pub deletions: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitSummary {
     pub branch: Option<String>,
     pub insertions: usize,
@@ -31,6 +33,9 @@ pub struct WorktreeAllocation {
 
 /// Generous, because killing `worktree add` mid-checkout leaves a partial worktree behind.
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What a git call that ran out of time fails with.
+pub const GIT_TIMED_OUT: &str = "failed to run git: timed out";
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let mut git = Command::new("git");
@@ -645,16 +650,30 @@ fn diff_text(stdout: &[u8]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(stdout).into_owned())
 }
 
+/// An error when git cannot read a repository in `cwd`, never a clean-looking summary.
 pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
-    let branch = run_git(cwd, &["branch", "--show-current"])
-        .ok()
-        .filter(|b| !b.is_empty());
-    let has_head = run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok();
-    let diff = |format: &[&str]| run_diff(cwd, has_head, format).unwrap_or_default();
-    let files = parse_numstat(&diff(&["--numstat", "-z"]));
+    // Git's reason can run to several lines; the fatal one says what is wrong.
+    let short = |e: String| {
+        let fatal = e.lines().find(|l| l.starts_with("fatal:"));
+        fatal.or(e.lines().next()).unwrap_or_default().to_string()
+    };
+    let git = |args: &[&str]| run_git(cwd, args).map_err(short);
+    // Outside a repository `diff` answers with its whole usage text, so ask first.
+    git(&["rev-parse", "--show-toplevel"])?;
+    // `branch` also fails for a HEAD outside refs/heads, which has changes and no branch.
+    let branch = match git(&["branch", "--show-current"]) {
+        Err(e) if e == GIT_TIMED_OUT => return Err(e),
+        name => name.ok().filter(|b| !b.is_empty()),
+    };
+    let has_head = match git(&["rev-parse", "--verify", "HEAD"]) {
+        Err(e) if e == GIT_TIMED_OUT => return Err(e),
+        head => head.is_ok(),
+    };
+    let diff = |format: &[&str]| run_diff(cwd, has_head, format).map_err(short);
+    let files = parse_numstat(&diff(&["--numstat", "-z"])?);
     let insertions = files.iter().map(|f| f.insertions).sum();
     let deletions = files.iter().map(|f| f.deletions).sum();
-    let unified_diff = diff(&["--src-prefix=a/", "--dst-prefix=b/"]);
+    let unified_diff = diff(&["--src-prefix=a/", "--dst-prefix=b/"])?;
     Ok(GitSummary {
         branch,
         insertions,
@@ -662,6 +681,18 @@ pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
         files,
         unified_diff,
     })
+}
+
+/// The summary of a refresh of `cwd`, to be stored by the caller. A failure is recorded here,
+/// by [`WorkspaceManager::git_failed`].
+pub fn readable_git(
+    mgr: &mut WorkspaceManager,
+    ws_id: WorkspaceId,
+    cwd: &Path,
+    git: Result<GitSummary, String>,
+) -> Option<GitSummary> {
+    git.map_err(|e| mgr.git_failed(ws_id, cwd, e == GIT_TIMED_OUT))
+        .ok()
 }
 
 /// The line totals of [`inspect_git`] without building the unified diff.

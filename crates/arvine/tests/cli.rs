@@ -186,14 +186,22 @@ async fn cli_commands_drive_live_ipc_server_end_to_end() {
 async fn diff_does_not_require_ipc_server() {
     let home = tempdir().unwrap();
     let work = tempdir().unwrap();
-    let out = run_ipc_command(
-        home.path(),
-        &Command::Diff {
-            path: Some(work.path().to_path_buf()),
-        },
-    )
-    .await
-    .unwrap();
+    let diff = Command::Diff {
+        path: Some(work.path().to_path_buf()),
+    };
+
+    let err = run_ipc_command(home.path(), &diff).await.unwrap_err();
+    assert!(err.contains("not a git repository"), "{err}");
+    assert!(!err.contains("ipc.json"), "{err}");
+
+    let init = std::process::Command::new("git")
+        .arg("-C")
+        .arg(work.path())
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let out = run_ipc_command(home.path(), &diff).await.unwrap();
     assert!(out.contains("0 files"));
 
     let skill_out = run_ipc_command(home.path(), &Command::Skill).await.unwrap();
