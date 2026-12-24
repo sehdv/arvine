@@ -1,17 +1,21 @@
 //! Canvas chrome: image paste, agent breakdown, column pagination, focus scrolling.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
-use arvine_mux::workspace::{AgentKind, PaneId, SplitAxis, SplitNode, Workspace, WorkspaceId};
+use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId};
 use gpui::{
-    div, point, prelude::*, px, AnyElement, Context, Image, MouseButton, Pixels, Point,
-    ScrollHandle, Window,
+    canvas, div, point, prelude::*, px, AnyElement, Context, Div, Image, MouseButton, Pixels,
+    Point, ScrollHandle, Window,
 };
 
 use super::ArvineView;
 use crate::paste_image::{quote_path, save_png};
-use crate::resize::{min_extent, GAP_PX};
 use crate::theme::Radius;
+
+/// Painted frames a focused pane is waited for before giving up.
+const MAX_TRIES: u8 = 3;
 
 /// A pane counts as streaming for this long after its last output.
 pub(super) const STREAMING: Duration = Duration::from_millis(1500);
@@ -60,40 +64,24 @@ pub(super) struct CanvasScroll {
     /// The focused pane already brought into view, and whether it was zoomed.
     seen: Option<(WorkspaceId, PaneId, bool)>,
     pointer: Point<Pixels>,
+    pending: Option<Pending>,
+    /// The focused pane's `(id, left, width)` on the canvas, as the last frame painted it.
+    painted: Rc<Cell<Option<(PaneId, f32, f32)>>>,
 }
 
-/// `(left, width)` of `pane`'s column on a canvas `width` px wide, laid out as
-/// `render_divided` does; `width` is at least the layout's minimum.
-fn column(node: &SplitNode, pane: PaneId, width: f32) -> Option<(f32, f32)> {
-    match node {
-        SplitNode::Leaf(id) => (*id == pane).then_some((0.0, width)),
-        SplitNode::Split {
-            axis: SplitAxis::Vertical,
-            first,
-            second,
-            ..
-        } => column(first, pane, width).or_else(|| column(second, pane, width)),
-        SplitNode::Split {
-            ratio,
-            first,
-            second,
-            ..
-        } => {
-            let r = if ratio.is_finite() {
-                ratio.clamp(0.1, 0.9)
-            } else {
-                0.5
-            };
-            let avail = width - GAP_PX;
-            let min_first = min_extent(first, SplitAxis::Horizontal);
-            let min_second = min_extent(second, SplitAxis::Horizontal);
-            let a = (avail * r).max(min_first).min(avail - min_second);
-            column(first, pane, a).or_else(|| {
-                let (left, w) = column(second, pane, avail - a)?;
-                Some((a + GAP_PX + left, w))
-            })
-        }
-    }
+/// A focus move whose pane has not been scrolled to yet.
+#[derive(Clone, Copy)]
+struct Pending {
+    /// Where on the canvas the pointer was, if it had just moved there.
+    under: Option<f32>,
+    tries: u8,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Wait,
+    Scroll(f32),
+    Done,
 }
 
 /// The scroll distance that brings a column fully into a view `view` px wide with the least
@@ -109,42 +97,100 @@ fn reveal(left: f32, width: f32, view: f32, scrolled: f32) -> f32 {
     }
 }
 
+/// What to do about a focus move, given the pane's painted `(left, width)`.
+fn step(painted: Option<(f32, f32)>, view: f32, scrolled: f32, pending: Pending) -> Step {
+    let Some((left, width)) = painted.filter(|_| view > 0.0) else {
+        return if pending.tries < MAX_TRIES {
+            Step::Wait
+        } else {
+            Step::Done
+        };
+    };
+    // The pointer moved onto this pane, so the focus followed the mouse: scrolling would
+    // move the canvas under the pointer.
+    if pending.under.is_some_and(|x| x >= left && x < left + width) {
+        return Step::Done;
+    }
+    let x = reveal(left, width, view, scrolled);
+    if x == scrolled {
+        Step::Done
+    } else {
+        Step::Scroll(x)
+    }
+}
+
 impl ArvineView {
-    /// Scrolls the focused pane's column into view, once each time the focus moves.
+    /// Records where a frame paints the focused pane, header and border included.
+    pub(super) fn measured(&self, pid: PaneId, focused: bool, pane: Div) -> AnyElement {
+        if !focused {
+            return pane.into_any_element();
+        }
+        let handle = self.canvas_scroll.handle.clone();
+        let painted = Rc::clone(&self.canvas_scroll.painted);
+        let probe = canvas(
+            move |b, _, _| {
+                // The handle holds this frame's bounds and offset by now.
+                let left = b.origin.x - handle.bounds().origin.x - handle.offset().x;
+                painted.set(Some((pid, f32::from(left), f32::from(b.size.width))));
+            },
+            |_, _, _, _| {},
+        );
+        // One px out on every side: the pane's border is part of it.
+        let probe = probe
+            .absolute()
+            .top(px(-1.))
+            .left(px(-1.))
+            .right(px(-1.))
+            .bottom(px(-1.));
+        pane.relative().child(probe).into_any_element()
+    }
+
+    /// Scrolls the focused pane into view, once each time the focus moves, as soon as a frame
+    /// has painted it.
     pub(super) fn reveal_focus(&mut self, ws: Option<&Workspace>, window: &Window) {
         let pointer = window.mouse_position();
         let moved = std::mem::replace(&mut self.canvas_scroll.pointer, pointer) != pointer;
+        // Taken on every render, so a position is never older than one frame.
+        let painted = self.canvas_scroll.painted.take();
         // Code Peek replaces the canvas, which resets the offset: reveal again afterwards.
         let Some(ws) = ws.filter(|_| !self.wiring.tab.shown()) else {
             self.canvas_scroll.seen = None;
+            self.canvas_scroll.pending = None;
             return;
         };
         let bounds = self.canvas_scroll.handle.bounds();
-        let view = f32::from(bounds.size.width);
+        let offset = self.canvas_scroll.handle.offset();
         let seen = Some((ws.id, ws.active_pane, self.zoomed_pane.is_some()));
-        // No width before the first paint: try again on the next render.
-        if view <= 0.0 || self.canvas_scroll.seen == seen {
+        if self.canvas_scroll.seen != seen {
+            self.canvas_scroll.seen = seen;
+            let followed = moved && bounds.contains(&pointer);
+            let under = followed.then(|| f32::from(pointer.x - bounds.origin.x - offset.x));
+            self.canvas_scroll.pending = Some(Pending { under, tries: 0 });
+            // What is painted now predates the move: read the frame this render draws.
+            window.request_animation_frame();
             return;
         }
-        self.canvas_scroll.seen = seen;
-        let zoomed = self.zoomed_pane.map(SplitNode::Leaf);
-        let layout = zoomed.as_ref().unwrap_or(&ws.layout);
-        let width = view.max(min_extent(layout, SplitAxis::Horizontal));
-        let Some((left, width)) = column(layout, ws.active_pane, width) else {
+        let Some(pending) = self.canvas_scroll.pending.take() else {
             return;
         };
-        let offset = self.canvas_scroll.handle.offset();
-        let scrolled = -f32::from(offset.x);
-        // The pointer moved onto this column, so the focus followed the mouse: scrolling
-        // would move the canvas under the pointer.
-        let under = f32::from(pointer.x - bounds.left()) + scrolled;
-        if moved && bounds.contains(&pointer) && under >= left && under < left + width {
-            return;
+        let painted = painted
+            .filter(|&(id, ..)| id == ws.active_pane)
+            .map(|(_, left, width)| (left, width));
+        let view = f32::from(bounds.size.width);
+        match step(painted, view, -f32::from(offset.x), pending) {
+            Step::Wait => {
+                let tries = pending.tries + 1;
+                self.canvas_scroll.pending = Some(Pending { tries, ..pending });
+                window.request_animation_frame();
+            }
+            Step::Scroll(x) => {
+                self.canvas_scroll
+                    .handle
+                    .set_offset(point(px(-x), offset.y));
+                window.request_animation_frame();
+            }
+            Step::Done => {}
         }
-        let x = reveal(left, width, view, scrolled);
-        self.canvas_scroll
-            .handle
-            .set_offset(point(px(-x), offset.y));
     }
 
     pub(super) fn workspaces_in_review(&self) -> Vec<WorkspaceId> {
@@ -306,29 +352,59 @@ mod tests {
     }
 
     #[test]
-    fn columns_follow_the_split_tree() {
-        use SplitNode::Leaf;
-        let split = |axis, ratio, a, b| SplitNode::Split {
-            axis,
-            ratio,
-            first: Box::new(a),
-            second: Box::new(b),
-        };
-        let h = |ratio, a, b| split(SplitAxis::Horizontal, ratio, a, b);
-        // Three splits of the newest pane at 1180 px: the last column starts past the window.
-        let deep = h(0.5, Leaf(1), h(0.5, Leaf(2), h(0.5, Leaf(3), Leaf(4))));
-        let width = min_extent(&deep, SplitAxis::Horizontal);
-        assert_eq!(column(&deep, 1, width), Some((0.0, 380.0)));
-        assert_eq!(column(&deep, 4, width), Some((1149.0, 380.0)));
-        let even = h(0.5, Leaf(1), Leaf(2));
-        assert_eq!(column(&even, 2, 1003.0), Some((503.0, 500.0)));
-        let narrow_first = h(0.1, Leaf(1), Leaf(2));
-        assert_eq!(column(&narrow_first, 2, 1003.0), Some((383.0, 620.0)));
-        let narrow_second = h(f32::NAN, Leaf(1), h(0.9, Leaf(2), Leaf(3)));
-        assert_eq!(column(&narrow_second, 3, 1183.0), Some((803.0, 380.0)));
-        let stacked = split(SplitAxis::Vertical, 0.5, Leaf(1), h(0.5, Leaf(2), Leaf(3)));
-        assert_eq!(column(&stacked, 1, 1003.0), Some((0.0, 1003.0)));
-        assert_eq!(column(&stacked, 3, 1003.0), Some((503.0, 500.0)));
-        assert_eq!(column(&stacked, 9, 1003.0), None);
+    fn focus_move_waits_for_paint_then_scrolls_once() {
+        use Step::{Done, Scroll, Wait};
+        const LAST: u8 = MAX_TRIES;
+        // (painted, view, scrolled, under, tries, expected)
+        for (painted, view, scrolled, under, tries, want) in [
+            // Not painted yet, or no view yet: ask again, but not for ever.
+            (None, 1000.0, 0.0, None, 0, Wait),
+            (None, 1000.0, 0.0, None, LAST - 1, Wait),
+            (None, 1000.0, 0.0, None, LAST, Done),
+            (Some((1149.0, 380.0)), 0.0, 0.0, None, 0, Wait),
+            (Some((1149.0, 380.0)), 0.0, 0.0, None, LAST, Done),
+            // Painted on the last try still scrolls.
+            (
+                Some((1200.0, 400.0)),
+                1000.0,
+                0.0,
+                None,
+                LAST,
+                Scroll(600.0),
+            ),
+            // Three splits of the newest pane, then the first one again.
+            (Some((0.0, 380.0)), 1180.0, 349.0, None, 0, Scroll(0.0)),
+            (Some((1149.0, 380.0)), 1180.0, 0.0, None, 0, Scroll(349.0)),
+            // An even split, a narrow first child, a narrow second child.
+            (Some((503.0, 500.0)), 1003.0, 0.0, None, 0, Done),
+            (Some((383.0, 620.0)), 1003.0, 0.0, None, 0, Done),
+            (Some((803.0, 380.0)), 1003.0, 0.0, None, 0, Scroll(180.0)),
+            // Stacked panes span the whole column.
+            (Some((0.0, 1003.0)), 1003.0, 0.0, None, 0, Done),
+            // A full-width line makes the canvas wider than the pane minimums add up to.
+            (Some((1329.0, 380.0)), 1180.0, 0.0, None, 0, Scroll(529.0)),
+            // The focus followed the pointer onto the pane, or the pointer is elsewhere.
+            (Some((803.0, 380.0)), 1003.0, 0.0, Some(803.0), 0, Done),
+            (Some((803.0, 380.0)), 1003.0, 0.0, Some(1002.0), 0, Done),
+            (
+                Some((803.0, 380.0)),
+                1003.0,
+                0.0,
+                Some(802.0),
+                0,
+                Scroll(180.0),
+            ),
+            (
+                Some((803.0, 380.0)),
+                1003.0,
+                0.0,
+                Some(1183.0),
+                0,
+                Scroll(180.0),
+            ),
+        ] {
+            let got = step(painted, view, scrolled, Pending { under, tries });
+            assert_eq!(got, want, "{painted:?} {view} {scrolled} {under:?} {tries}");
+        }
     }
 }

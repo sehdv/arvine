@@ -1206,7 +1206,7 @@ impl ArvineView {
                             .text_color(t.text_primary())
                             .child(terminal),
                     )
-                    .into_any_element()
+                    .map(|pane| self.measured(pid, is_focused, pane))
             }
             SplitNode::Split {
                 axis,
