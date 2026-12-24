@@ -27,7 +27,7 @@ fn every_timed_job_asks_whether_the_window_is_shown() {
     let gates = [
         "if this.shown || this.launch_exited() { tick_wake.notify(); }",
         "if self.shown && self.last_rss_refresh.elapsed()",
-        "if git_refresh_due(self.git_last, active, self.git_focus_gained, now) && self.shown {",
+        "if git_refresh_due(self.git_last, active, self.git_focus_gained, now) && may_refresh(self.shown, self.git_last, active) {",
     ];
     for gate in gates {
         assert!(view.contains(gate), "missing: {gate}");
