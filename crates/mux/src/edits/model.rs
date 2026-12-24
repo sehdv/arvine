@@ -86,6 +86,13 @@ pub struct EditContext {
     pub pane: PaneId,
 }
 
+/// The last edit that changed the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wrote {
+    pub context: EditContext,
+    pub ms: u64,
+}
+
 /// Recorded content; `File` names a content file in the entry's folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Stored {
@@ -104,6 +111,9 @@ pub struct EditEntry {
     pub created_ms: u64,
     pub updated_ms: u64,
     pub state: EditState,
+    /// Absent in entries saved before it was recorded.
+    #[serde(default)]
+    pub wrote: Option<Wrote>,
     pub(super) baseline: Stored,
     /// Pending: the agent version, None while unknown. Accepted: the accepted content.
     /// Rejected: the proposal.

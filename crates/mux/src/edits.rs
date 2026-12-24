@@ -100,9 +100,23 @@ impl EditStore {
         if entry.editing.len() == under_way {
             store.mark_unrecorded(&mut entry, &disk.content)?;
         }
+        // An edit that failed or was denied leaves what was on record.
+        // shortcut: a user's change since the last edit, or another pane's still under way,
+        // counts as this pane's, until begin_edit keeps what each edit started from.
+        let known = entry.latest.as_ref().unwrap_or(&entry.baseline);
+        // Content that cannot be read counts as changed: naming the writer must not cost the record.
+        let changed = !store
+            .load_content(&entry, known)
+            .is_ok_and(|old| old == disk.content);
         let previous = entry.latest.clone();
         store.record(&mut entry, &disk)?;
         entry.updated_ms = store.stamp();
+        if changed {
+            entry.wrote = Some(Wrote {
+                context: context.clone(),
+                ms: entry.updated_ms,
+            });
+        }
         store.save(&entry)?;
         store.drop_content(&entry, previous);
         Ok(Some(entry.id))
@@ -388,6 +402,7 @@ impl Session {
             created_ms: now,
             updated_ms: now,
             state: EditState::Pending,
+            wrote: None,
             baseline: Stored::Absent,
             latest: None,
             saved: Vec::new(),

@@ -38,6 +38,9 @@ pub struct TreeRow {
     pub kind: NodeKind,
     pub added: usize,
     pub removed: usize,
+    /// A file's own status. A folder has the one all files below it share,
+    /// else Modified; a renamed file counts as Modified there.
+    pub status: FileStatus,
     pub open: bool,
 }
 
@@ -49,6 +52,7 @@ struct Node<'a> {
     kids: BTreeMap<Sibling<'a>, usize>,
     added: usize,
     removed: usize,
+    status: Option<FileStatus>,
 }
 
 pub fn tree_rows<T>(files: &[TreeFile<T>], closed: &HashSet<String>) -> Vec<TreeRow> {
@@ -66,8 +70,13 @@ pub fn tree_rows<T>(files: &[TreeFile<T>], closed: &HashSet<String>) -> Vec<Tree
             .chain(parts)
             .map(|folder| (false, folder.to_lowercase(), folder, 0));
         let leaf = (true, name.to_lowercase(), name, index);
+        let shared = match &file.status {
+            FileStatus::Renamed { .. } => FileStatus::Modified,
+            status => status.clone(),
+        };
         let mut at = 0;
         for sibling in folders.chain([leaf]) {
+            let is_file = sibling.0;
             let next = nodes.len();
             let Some(parent) = nodes.get_mut(at) else {
                 break;
@@ -79,6 +88,12 @@ pub fn tree_rows<T>(files: &[TreeFile<T>], closed: &HashSet<String>) -> Vec<Tree
             if let Some(node) = nodes.get_mut(at) {
                 node.added = node.added.saturating_add(file.added);
                 node.removed = node.removed.saturating_add(file.removed);
+                // A file's node is its own: the input index is part of its key.
+                node.status = Some(match node.status.take() {
+                    _ if is_file => file.status.clone(),
+                    Some(status) if status != shared => FileStatus::Modified,
+                    _ => shared.clone(),
+                });
             }
         }
     }
@@ -127,6 +142,7 @@ pub fn tree_rows<T>(files: &[TreeFile<T>], closed: &HashSet<String>) -> Vec<Tree
             kind,
             added: node.added,
             removed: node.removed,
+            status: node.status.clone().unwrap_or(FileStatus::Modified),
             open,
         });
         if open {
