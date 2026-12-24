@@ -717,18 +717,20 @@ impl ArvineView {
                 );
             }
         }
+        let close =
+            |this: &mut Self, _: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.show_menu = menu_after(this.show_menu, MenuEvent::OutsideClick);
+                cx.notify();
+            };
         div()
             .absolute()
             .top(px(0.))
             .left(px(0.))
             .size_full()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.show_menu = menu_after(this.show_menu, MenuEvent::OutsideClick);
-                    cx.notify();
-                }),
-            )
+            // Nothing below gets the press, the pointer or the wheel.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(close))
+            .on_mouse_down(MouseButton::Right, cx.listener(close))
             .child(panel)
             .into_any_element()
     }

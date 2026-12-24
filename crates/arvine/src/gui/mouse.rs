@@ -349,7 +349,7 @@ impl ArvineView {
             .bg(t.bg_dropdown())
             .shadow_lg()
             .border_1()
-            .border_color(t.border_focus())
+            .border_color(t.border())
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -359,10 +359,11 @@ impl ArvineView {
                 panel = panel.child(div().my(Space::xs()).h(px(1.)).bg(t.border()));
             }
             let mut row = div()
+                .id(e.label)
                 .px(px(10.))
                 .py(px(6.))
                 .rounded(Radius::sm())
-                .text_xs()
+                .text_size(px(13.))
                 .text_color(if e.enabled {
                     t.text_primary()
                 } else {
@@ -391,6 +392,8 @@ impl ArvineView {
             div()
                 .absolute()
                 .size_full()
+                // Nothing below gets the press, the pointer or the wheel.
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| close(this, cx)),
