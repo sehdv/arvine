@@ -12,7 +12,10 @@ use arvine_mux::git::{
     WorktreeInfo, WorktreeStatus,
 };
 use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId, WorkspaceManager};
-use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel, Window};
+use gpui::{
+    div, prelude::*, px, Context, KeyDownEvent, MouseButton, MouseDownEvent, PromptLevel, Rgba,
+    Window,
+};
 
 use super::icons;
 use super::tooltips::tip;
@@ -29,6 +32,11 @@ const BUSY: &str = "Another worktree is still being created";
 struct StatusCache(HashMap<PathBuf, (Instant, Option<Result<WorktreeStatus, String>>)>);
 
 impl gpui::Global for StatusCache {}
+
+/// A repeated click is dropped: the first click of a remove moves the rows under the pointer.
+fn is_first_click(click_count: usize) -> bool {
+    click_count <= 1
+}
 
 /// What the prompt text asks for. `:` cannot occur in a branch name, so it is a safe separator.
 #[derive(Debug, PartialEq, Eq)]
@@ -84,19 +92,26 @@ fn agent_name(agent: AgentKind) -> &'static str {
 }
 
 /// The non-zero counts; empty for a worktree with nothing to report.
-fn status_text(s: WorktreeStatus) -> String {
-    let group = |counts: [(&str, usize); 2]| {
-        let shown = counts.iter().filter(|(_, n)| *n > 0);
-        let parts: Vec<String> = shown.map(|(sign, n)| format!("{sign}{n}")).collect();
-        parts.join(" ")
-    };
-    let commits = group([("↑", s.ahead), ("↓", s.behind)]);
-    let lines = group([("+", s.insertions), ("-", s.deletions)]);
-    [commits, lines]
-        .into_iter()
-        .filter(|g| !g.is_empty())
-        .collect::<Vec<_>>()
-        .join("  ")
+fn status_parts(s: WorktreeStatus) -> Vec<(char, usize)> {
+    let mut parts = vec![
+        ('↑', s.ahead),
+        ('↓', s.behind),
+        ('+', s.insertions),
+        ('-', s.deletions),
+    ];
+    parts.retain(|(_, n)| *n > 0);
+    parts
+}
+
+/// The path, then the agents, then why the status is missing; one line each.
+fn row_tooltip(path: &str, agents: &[AgentKind], error: Option<&str>) -> String {
+    let mut lines = vec![path.to_string()];
+    if !agents.is_empty() {
+        let names: Vec<&str> = agents.iter().map(|a| agent_name(*a)).collect();
+        lines.push(names.join(", "));
+    }
+    lines.extend(error.map(str::to_string));
+    lines.join("\n")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -593,13 +608,23 @@ impl ArvineView {
         super::menu::beside_row(flyout)
     }
 
+    /// One row for each of the first `limit` worktrees, under the last worktree message.
     pub(super) fn render_worktrees_drawer(
         &self,
         active_ws: Option<&Workspace>,
+        limit: usize,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let worktrees = active_ws.map(|w| w.worktrees.clone()).unwrap_or_default();
+        let all = active_ws
+            .map(|w| w.worktrees.as_slice())
+            .unwrap_or_default();
+        let main_path = all
+            .iter()
+            .find(|w| w.is_main)
+            .map(|w| w.path.clone())
+            .unwrap_or_default();
+        let worktrees: Vec<WorktreeInfo> = all.iter().take(limit).cloned().collect();
         let mut statuses = self.worktree_statuses(&worktrees, cx);
         let (open_cwds, mut agents): (Vec<PathBuf>, Vec<Vec<AgentKind>>) = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -608,99 +633,101 @@ impl ArvineView {
                 worktrees.iter().map(|w| agents_in(&mgr, &w.path)).collect(),
             )
         };
-        let main_path = worktrees
-            .iter()
-            .find(|w| w.is_main)
-            .map(|w| w.path.clone())
-            .unwrap_or_default();
 
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(Space::sm())
-            .text_xs()
+            .gap(Space::xs())
             .when_some(self.worktree_status.as_ref(), |el, status| {
                 el.child(
                     div()
                         .px(Space::sm())
                         .py(px(4.))
-                        .rounded(Radius::sm())
-                        .bg(t.bg_card())
-                        .border_1()
-                        .border_color(t.warm_orange(0x88))
+                        .text_xs()
                         .text_color(t.warm_orange(0xff))
                         .child(status.clone()),
                 )
             })
-            .when(worktrees.is_empty(), |el| {
-                el.child(
-                    div()
-                        .p(Space::md())
-                        .rounded(Radius::md())
-                        .bg(t.bg_card())
-                        .border_1()
-                        .border_color(t.border())
-                        .text_color(t.text_muted())
-                        .child("No git worktrees found in this directory."),
-                )
-            })
             .children(worktrees.into_iter().enumerate().map(|(idx, wt)| {
-                let wt_canon = canon(&wt.path);
-                let is_open = open_cwds.contains(&wt_canon);
+                let is_open = open_cwds.contains(&canon(&wt.path));
                 let label = wt.branch.clone().unwrap_or_else(|| {
                     wt.head
                         .as_deref()
                         .map(|h| h.chars().take(7).collect())
                         .unwrap_or_else(|| "detached".to_string())
                 });
-                let path_str = wt.path.to_string_lossy().to_string();
                 let is_main = wt.is_main;
                 let wt_click = wt.clone();
                 let wt_rm_path = wt.path.clone();
                 let wt_main = main_path.clone();
                 let reveal = wt.path.clone();
-                let status = statuses.remove(&wt.path).map(|s| match s {
-                    Ok(s) => status_text(s),
-                    Err(err) => format!("status unavailable: {err}"),
-                });
-                let status = status.filter(|s| !s.is_empty());
-                let badges = agents.get_mut(idx).map(std::mem::take).unwrap_or_default();
+                let status = statuses.remove(&wt.path);
+                let path_str = wt.path.to_string_lossy().to_string();
+                let tooltip = row_tooltip(
+                    &wt.path.to_string_lossy(),
+                    agents
+                        .get_mut(idx)
+                        .map(std::mem::take)
+                        .unwrap_or_default()
+                        .as_slice(),
+                    status
+                        .as_ref()
+                        .and_then(|s| s.as_ref().err())
+                        .map(String::as_str),
+                );
+                let tag = |text: String, color: Rgba| {
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(color)
+                        .child(text)
+                };
+                let counts = match status {
+                    Some(Ok(s)) => status_parts(s)
+                        .into_iter()
+                        .map(|(sign, n)| {
+                            let color = match sign {
+                                '+' => t.diff_add(),
+                                '-' => t.diff_del(),
+                                _ => t.text_secondary(),
+                            };
+                            tag(format!("{sign}{n}"), color)
+                        })
+                        .collect(),
+                    Some(Err(_)) => vec![tag("status unavailable".into(), t.text_muted())],
+                    None => Vec::new(),
+                };
                 div()
                     .id(("wt-row", idx))
-                    .p(Space::sm())
-                    .rounded(Radius::md())
-                    .bg(if is_open {
-                        t.bg_card_active()
-                    } else {
-                        t.bg_card()
-                    })
-                    .border_1()
-                    .border_color(if is_open {
-                        t.border_focus()
-                    } else {
-                        t.border()
-                    })
+                    .group("wt-item")
+                    .px(Space::xs())
+                    .py(px(3.))
+                    .rounded(Radius::sm())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(Space::xs())
                     .cursor_pointer()
                     .hover(|s| s.bg(t.bg_card_active()))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.open_or_switch_worktree(wt_click.clone(), window, cx);
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                            if is_first_click(e.click_count) {
+                                this.open_or_switch_worktree(wt_click.clone(), window, cx);
+                            }
                         }),
                     )
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(Space::xs())
                     .child(
                         div()
+                            .id(("wt-text", idx))
                             .flex_1()
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
                             .gap(px(2.))
+                            .overflow_hidden()
+                            .tooltip(tip(t, tooltip))
                             .child(
                                 div()
                                     .flex()
@@ -708,7 +735,9 @@ impl ArvineView {
                                     .items_center()
                                     .gap(Space::xs())
                                     .overflow_hidden()
-                                    .child(icons::icon(icons::BRANCH, 12., t.icon()))
+                                    .child(
+                                        icons::icon(icons::BRANCH, 12., t.icon()).flex_shrink_0(),
+                                    )
                                     .child(
                                         div()
                                             .min_w(px(0.))
@@ -718,61 +747,14 @@ impl ArvineView {
                                             .child(label),
                                     )
                                     .when(is_main, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.))
-                                                .rounded(Radius::pill())
-                                                .bg(t.bg_base())
-                                                .text_size(px(10.))
-                                                .text_color(t.text_muted())
-                                                .child("main"),
-                                        )
+                                        el.child(tag("main".into(), t.text_muted()))
                                     })
-                                    .when(is_open, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.))
-                                                .rounded(Radius::pill())
-                                                .bg(t.bg_base())
-                                                .text_size(px(10.))
-                                                .text_color(t.diff_add())
-                                                .child("open"),
-                                        )
-                                    })
+                                    .when(is_open, |el| el.child(tag("open".into(), t.diff_add())))
                                     .when(wt.prunable, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.))
-                                                .rounded(Radius::pill())
-                                                .bg(t.bg_base())
-                                                .text_size(px(10.))
-                                                .text_color(t.warm_orange(0xff))
-                                                .child("prunable"),
-                                        )
+                                        el.child(tag("prunable".into(), t.warm_orange(0xff)))
                                     })
-                                    .children(badges.into_iter().map(|a| {
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(5.))
-                                            .rounded(Radius::pill())
-                                            .bg(t.bg_base())
-                                            .text_size(px(10.))
-                                            .text_color(t.text_secondary())
-                                            .child(agent_name(a))
-                                    })),
+                                    .children(counts),
                             )
-                            .when_some(status, |el, status| {
-                                el.child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(10.))
-                                        .text_color(t.text_secondary())
-                                        .child(status),
-                                )
-                            })
                             .child(
                                 div()
                                     .overflow_hidden()
@@ -784,56 +766,74 @@ impl ArvineView {
                             ),
                     )
                     .child(
+                        // Hidden, not absent: the row must not move when the buttons appear.
                         div()
-                            .id(("wt-reveal", idx))
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(Radius::sm())
-                            .group("wt-reveal")
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_base()))
-                            .tooltip(tip(t, "Open in file explorer".to_string()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |_, _, _, cx| {
-                                    cx.stop_propagation();
-                                    crate::opener::show_folder(cx, &reveal);
-                                }),
-                            )
+                            .flex()
+                            .flex_row()
+                            .flex_shrink_0()
+                            .gap(Space::xs())
+                            .invisible()
+                            .group_hover("wt-item", |s| s.visible())
                             .child(
-                                icons::icon(icons::FOLDER_OPEN, 12., t.icon())
-                                    .group_hover("wt-reveal", |s| s.text_color(t.text_primary())),
-                            ),
-                    )
-                    .when(!is_main, |el| {
-                        el.child(
-                            div()
-                                .id(("wt-rm", idx))
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(Radius::sm())
-                                .group("wt-rm")
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.bg_base()))
-                                .tooltip(tip(t, "Remove worktree".to_string()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.remove_worktree_entry(
-                                            wt_rm_path.clone(),
-                                            wt_main.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
+                                div()
+                                    .id(("wt-reveal", idx))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(Radius::sm())
+                                    .group("wt-reveal")
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_base()))
+                                    .tooltip(tip(t, "Open in file explorer".to_string()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            crate::opener::show_folder(cx, &reveal);
+                                        }),
+                                    )
+                                    .child(
+                                        icons::icon(icons::FOLDER_OPEN, 12., t.icon())
+                                            .group_hover("wt-reveal", |s| {
+                                                s.text_color(t.text_primary())
+                                            }),
+                                    ),
+                            )
+                            .when(!is_main, |el| {
+                                el.child(
+                                    div()
+                                        .id(("wt-rm", idx))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(Radius::sm())
+                                        .group("wt-rm")
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.bg_base()))
+                                        .tooltip(tip(t, "Remove worktree".to_string()))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, e: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    if is_first_click(e.click_count) {
+                                                        this.remove_worktree_entry(
+                                                            wt_rm_path.clone(),
+                                                            wt_main.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            icons::icon(icons::CLOSE, 12., t.icon())
+                                                .group_hover("wt-rm", |s| {
+                                                    s.text_color(t.diff_del())
+                                                }),
+                                        ),
                                 )
-                                .child(
-                                    icons::icon(icons::CLOSE, 12., t.icon())
-                                        .group_hover("wt-rm", |s| s.text_color(t.diff_del())),
-                                ),
-                        )
-                    })
+                            }),
+                    )
             }))
             .into_any_element()
     }
@@ -892,32 +892,110 @@ mod tests {
     }
 
     #[test]
-    fn status_line_shows_all_four_counts() {
-        let status = WorktreeStatus {
-            ahead: 2,
-            behind: 1,
-            insertions: 10,
-            deletions: 3,
-        };
-        assert_eq!(status_text(status), "↑2 ↓1  +10 -3");
-    }
-
-    #[test]
-    fn status_line_omits_zero_counts() {
-        for (ahead, behind, insertions, deletions, want) in [
-            (0, 0, 0, 0, ""),
-            (2, 0, 0, 0, "↑2"),
-            (0, 1, 0, 3, "↓1  -3"),
-            (0, 0, 10, 0, "+10"),
-        ] {
+    fn status_parts_keeps_the_non_zero_counts_in_order() {
+        type Want = &'static [(char, usize)];
+        let table: [(usize, usize, usize, usize, Want); 5] = [
+            (2, 1, 10, 3, &[('↑', 2), ('↓', 1), ('+', 10), ('-', 3)]),
+            (0, 0, 0, 0, &[]),
+            (2, 0, 0, 0, &[('↑', 2)]),
+            (0, 1, 0, 3, &[('↓', 1), ('-', 3)]),
+            (0, 0, 10, 0, &[('+', 10)]),
+        ];
+        for (ahead, behind, insertions, deletions, want) in table {
             let status = WorktreeStatus {
                 ahead,
                 behind,
                 insertions,
                 deletions,
             };
-            assert_eq!(status_text(status), want);
+            assert_eq!(status_parts(status), want);
         }
+    }
+
+    #[test]
+    fn row_tooltip_gives_each_present_part_its_own_line() {
+        use AgentKind::{Agy, Claude, Codex};
+        type Case = (&'static [AgentKind], Option<&'static str>, &'static str);
+        let table: [Case; 5] = [
+            (&[], None, "/r/wt"),
+            (&[Claude, Codex], None, "/r/wt\nclaude, codex"),
+            (&[], Some("git failed"), "/r/wt\ngit failed"),
+            (&[Agy], Some("git failed"), "/r/wt\nagy\ngit failed"),
+            (&[Claude, Claude], None, "/r/wt\nclaude, claude"),
+        ];
+        for (agents, error, want) in table {
+            assert_eq!(row_tooltip("/r/wt", agents, error), want);
+        }
+    }
+
+    /// Every mix of counts against the single line this replaced.
+    #[test]
+    fn status_parts_matches_the_old_line_for_every_mix_of_counts() {
+        let values = [0, 1, 7, usize::MAX];
+        let mut cases = 0;
+        for i in 0..256 {
+            let n = |shift: u32| values[(i >> shift) % 4];
+            let status = WorktreeStatus {
+                ahead: n(0),
+                behind: n(2),
+                insertions: n(4),
+                deletions: n(6),
+            };
+            let signed = [("↑", n(0)), ("↓", n(2)), ("+", n(4)), ("-", n(6))];
+            let want: Vec<String> = signed
+                .iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(sign, n)| format!("{sign}{n}"))
+                .collect();
+            let got: Vec<String> = status_parts(status)
+                .iter()
+                .map(|(sign, n)| format!("{sign}{n}"))
+                .collect();
+            assert_eq!(got, want, "{status:?}");
+            cases += 1;
+        }
+        assert_eq!(cases, 256);
+    }
+
+    #[test]
+    fn row_tooltip_keeps_every_path_agent_and_error() {
+        use AgentKind::{Agy, Claude, Codex};
+        let paths = [
+            "/r/wt",
+            r"C:\Users\a b\repo-wt\feat-x",
+            r"\\server\share\wt",
+            "/home/é/дерево, 木",
+        ];
+        let agents: [&[AgentKind]; 5] = [
+            &[],
+            &[Claude],
+            &[Agy, Codex],
+            &[Codex, Codex, Claude],
+            &[Claude; 40],
+        ];
+        let errors = [
+            None,
+            Some("fatal: not a git repository"),
+            Some("first\nsecond"),
+        ];
+        let mut cases = 0;
+        for path in paths {
+            for agents in agents {
+                for error in errors {
+                    let names: Vec<&str> = agents.iter().map(|a| agent_name(*a)).collect();
+                    let names = names.join(", ");
+                    let want: Vec<&str> = [Some(path), Some(names.as_str()), error]
+                        .into_iter()
+                        .flatten()
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    let got = row_tooltip(path, agents, error);
+                    assert_eq!(got, want.join("\n"), "{path} {agents:?} {error:?}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 60);
     }
 
     #[test]
@@ -953,6 +1031,14 @@ mod tests {
         };
         assert!(!untouched.finished_by(""));
         assert!(!typed.finished_by("a"));
+    }
+
+    #[test]
+    fn only_a_first_click_acts() {
+        assert!(is_first_click(1));
+        for clicks in (2..=1000).chain([usize::MAX]) {
+            assert!(!is_first_click(clicks), "click {clicks}");
+        }
     }
 
     #[test]
