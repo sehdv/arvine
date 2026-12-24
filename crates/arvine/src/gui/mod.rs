@@ -18,6 +18,7 @@ mod pane_diffs;
 mod pane_header;
 mod pane_io;
 mod panels;
+pub mod poll_dirty;
 mod pr_diffs;
 mod pr_list;
 mod rename;
@@ -39,12 +40,10 @@ use std::time::{Duration, Instant};
 use arvine_mux::approval::Approvals;
 use arvine_mux::git::{inspect_git, list_pull_requests, list_worktrees};
 use arvine_mux::ipc::IpcServer;
-use arvine_mux::osc::OscEvent;
 use arvine_mux::pane_io::PaneIo;
 use arvine_mux::wake::Wake;
 use arvine_mux::workspace::{
-    detect_agent_from_hint, pane_env, AgentKind, PaneId, SplitAxis, SplitNode, WorkspaceId,
-    WorkspaceManager,
+    pane_env, AgentKind, PaneId, SplitAxis, SplitNode, WorkspaceId, WorkspaceManager,
 };
 use arvine_pty::{PtyConfig, PtySession, ScreenSnapshot};
 use gpui::{
@@ -405,6 +404,7 @@ impl ArvineView {
         }
 
         let mut cwd_reports = Vec::new();
+        let drawn = poll_dirty::drawn_panes(&mgr, self.zoomed_pane, self.wiring.tab.shown());
         let ws_ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
         for ws_id in &ws_ids {
             let pane_ids: Vec<PaneId> = mgr
@@ -414,38 +414,27 @@ impl ArvineView {
             for pid in pane_ids {
                 if let Some(session) = ptys.get(&pid) {
                     let g = session.generation();
-                    if self.last_pty_gens.get(&pid) != Some(&g) {
+                    let output = self.last_pty_gens.get(&pid) != Some(&g);
+                    let mut changed = false;
+                    if output {
                         self.last_pty_gens.insert(pid, g);
-                        self.last_activity.insert(pid, Instant::now());
-                        dirty = true;
+                        let last = self.last_activity.insert(pid, Instant::now());
+                        // output after a pause lights the workspace's ring
+                        changed = last.is_none_or(|at| at.elapsed() >= canvas::STREAMING);
                     }
                     let alive = session.is_alive();
                     let events = session.drain_events();
-                    if !events.is_empty() {
-                        dirty = true;
-                    }
                     if let Some(ws) = mgr.workspace_mut(*ws_id) {
                         if let Some(pane) = ws.panes.get_mut(&pid) {
                             if pane.alive != alive {
                                 pane.alive = alive;
-                                dirty = true;
+                                changed = true;
                             }
-                            for ev in events {
-                                match ev {
-                                    OscEvent::Title(title) => {
-                                        if let Some(agent) = detect_agent_from_hint(&title) {
-                                            pane.agent = Some(agent);
-                                        }
-                                        pane.title = title;
-                                    }
-                                    OscEvent::Cwd(path) => cwd_reports.push((*ws_id, pid, path)),
-                                    OscEvent::Notification { title, body } => {
-                                        pane.notify(title, body, None);
-                                    }
-                                }
-                            }
+                            changed |=
+                                poll_dirty::apply_events(*ws_id, pane, events, &mut cwd_reports);
                         }
                     }
+                    dirty |= poll_dirty::redraws(drawn.contains(&pid), output, changed);
                 }
             }
         }
