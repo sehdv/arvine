@@ -94,13 +94,36 @@ impl Emulator {
     /// Feeds output and returns the replies to send to the program.
     #[must_use]
     pub fn advance(&mut self, bytes: &[u8]) -> String {
-        self.feed(|e| e.processor.advance(&mut e.term, bytes))
+        // A pressed start is checked byte by byte: one chunk can scroll it out and back.
+        // shortcut: a synchronized update is applied at once: a scroll out and back within
+        // one is not seen, and erasing the row above the start drops it.
+        let step = match self.pressed() {
+            Some(_) => 1,
+            None => bytes.len().max(1),
+        };
+        bytes
+            .chunks(step)
+            .map(|part| {
+                // The last bytes of the sequences that scroll down, and of an update's end.
+                let down = part.last().is_some_and(|byte| b"LMTl".contains(byte));
+                self.feed(down, |e| e.processor.advance(&mut e.term, part))
+            })
+            .collect()
     }
 
     /// Runs `output`, keeps a scrolled-back view on its lines and returns the replies.
-    fn feed(&mut self, output: impl FnOnce(&mut Self)) -> String {
+    fn feed(&mut self, down: bool, output: impl FnOnce(&mut Self)) -> String {
         let before = self.term.grid().history_size();
         let selected = self.held_text();
+        let pressed = self.pressed();
+        if let Some((point, _)) = pressed.as_ref().filter(|_| down) {
+            // The library moves a point pushed off the bottom onto the last row, without a
+            // trace. A second point one row up moves along and meets it there.
+            let above = Point::new(point.line - 1i32, Column(0));
+            let mut pair = Selection::new(SelectionType::Simple, above, Side::Left);
+            pair.update(*point, Side::Right);
+            self.term.selection = Some(pair);
+        }
         if self.offset > 0 {
             // Room to see how many lines enter a full history. More than fit here would scroll
             // the view's lines out anyway.
@@ -118,6 +141,9 @@ impl Emulator {
         self.offset = self.offset.min(self.term.grid().history_size());
         // The emulator keeps a selection on cells that were overwritten, and a reverse scroll
         // moves it on history rows, which stay: a selection never changes its text.
+        if let Some(pressed) = pressed {
+            self.keep_pressed(pressed, down);
+        }
         if selected.is_some() && self.held_text() != selected {
             self.clear_selection();
         }
@@ -132,7 +158,7 @@ impl Emulator {
     /// Shows the output held by a synchronized update; returns replies like `advance`.
     #[must_use]
     pub fn flush_sync(&mut self) -> String {
-        self.feed(|e| e.processor.stop_sync(&mut e.term))
+        self.feed(true, |e| e.processor.stop_sync(&mut e.term))
     }
 
     /// A changed size re-wraps the primary screen and returns the view to the bottom.
@@ -236,19 +262,58 @@ impl Emulator {
         Some(text)
     }
 
-    /// What the selection holds, to notice output that changes it. A start that is not extended
-    /// yet is watched in the history only: a screen row may be redrawn while the pointer is down.
+    /// What an extended selection holds, to notice output that changes it.
     // shortcut: reads the whole selection around each output chunk; compare rows lazily if a
     // large selection ever slows output down.
     fn held_text(&self) -> Option<String> {
-        let selection = self.term.selection.as_ref()?;
-        if !selection.is_empty() {
-            return self.selection_text();
-        }
-        let mut cell = selection.clone();
+        self.term.selection.as_ref().filter(|s| !s.is_empty())?;
+        self.selection_text()
+    }
+
+    /// The start that is not extended yet and the text of its row.
+    fn pressed(&self) -> Option<(Point, String)> {
+        let mut cell = self.term.selection.clone().filter(Selection::is_empty)?;
         cell.include_all();
-        let line = cell.to_range(&self.term)?.start.line;
-        (line.0 < 0).then(|| row_text(&self.term.grid()[line]))
+        let point = cell.to_range(&self.term)?.start;
+        Some((point, row_text(&self.term.grid()[point.line])))
+    }
+
+    /// Leaves the start on the pressed line, wherever output moved it, or drops it. A screen row
+    /// may be redrawn while the pointer is down, so its text only settles the doubtful moves.
+    fn keep_pressed(&mut self, (was, text): (Point, String), down: bool) {
+        // Gone: the library dropped it, or its line left the grid.
+        let Some(mut moved) = self.term.selection.take() else {
+            return;
+        };
+        // The pair keeps its sides: if its points changed order, that shows in the column.
+        if !down {
+            moved.include_all();
+        }
+        let Some(range) = moved.to_range(&self.term) else {
+            return;
+        };
+        let (now, gap) = (range.end, range.end.line.0 - range.start.line.0);
+        let grid = self.term.grid();
+        // A history row is never redrawn. With the second point: a region moved the column or
+        // the order, the two met, or only one of them reached the last row.
+        let doubtful = was.line.0 < 0
+            || down
+                && (now.column != was.column
+                    || gap < 0
+                    || (now.line == grid.bottommost_line() && gap != 1)
+                    || (now.line != was.line && gap == 0));
+        // In doubt, the pressed text says which row it is, moved or left where it was.
+        let line = if doubtful {
+            [now.line, was.line]
+                .into_iter()
+                .find(|&line| row_text(&grid[line]) == text)
+        } else {
+            Some(now.line)
+        };
+        self.term.selection = line.map(|line| {
+            let start = Point::new(line, was.column);
+            Selection::new(SelectionType::Simple, start, Side::Left)
+        });
     }
 
     /// The grid point of a viewport cell, clamped to the grid.
