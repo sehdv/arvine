@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId};
 use gpui::{
-    canvas, div, point, prelude::*, px, AnyElement, Context, Div, Image, MouseButton, ScrollHandle,
+    canvas, div, point, prelude::*, px, AnyElement, Context, DispatchPhase, Div, Hitbox,
+    HitboxBehavior, Image, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
     Window,
 };
 
@@ -16,6 +17,9 @@ use crate::theme::Radius;
 
 /// Painted frames a focused pane is waited for before giving up.
 const MAX_TRIES: u8 = 3;
+
+/// A pointer that moved further than this between press and release dragged.
+const CLICK_SLOP: f32 = 4.0;
 
 /// A pane counts as streaming for this long after its last output.
 pub(super) const STREAMING: Duration = Duration::from_millis(1500);
@@ -67,8 +71,112 @@ pub(super) struct CanvasScroll {
     pub(super) hovered: Option<PaneId>,
     /// Frames waited for the pane of a focus move that has not been scrolled to yet.
     pending: Option<u8>,
-    /// The focused pane's `(id, left, width)` on the canvas, as the last frame painted it.
-    painted: Rc<Cell<Option<(PaneId, f32, f32)>>>,
+    /// The focused pane as the last frame painted it.
+    painted: Rc<Cell<Option<(PaneId, Frame)>>>,
+    /// The painted frame that later sizes are compared with, with the scroll asked for since.
+    last: Rc<Cell<Option<Frame>>>,
+    clicks: Rc<Clicks>,
+}
+
+/// The left button on the panes.
+#[derive(Default)]
+struct Clicks {
+    /// The pane holding the press, and where it started.
+    press: Cell<Option<(PaneId, Point<Pixels>)>>,
+    /// The pane last clicked, until a render has read it.
+    clicked: Cell<Option<PaneId>>,
+}
+
+/// The focused pane's place on the canvas, and what of the canvas was in view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Frame {
+    left: f32,
+    width: f32,
+    view: f32,
+    scrolled: f32,
+}
+
+impl Frame {
+    /// Whether anything but the scroll position differs. Less than a pixel is layout rounding:
+    /// `left` is worked out from the offset, so a scroll alone can move it by a hair.
+    fn resized(self, from: Frame) -> bool {
+        let apart = |a: f32, b: f32| (a - b).abs() >= 1.0;
+        apart(self.left, from.left) || apart(self.width, from.width) || apart(self.view, from.view)
+    }
+
+    /// Completely in view; a pane wider than the view only has to show its left edge.
+    fn in_view(self) -> bool {
+        if self.width > self.view {
+            self.left >= self.scrolled - 1.0 && self.left < self.scrolled + self.view
+        } else {
+            let x = reveal(self.left, self.width, self.view, self.scrolled);
+            (x - self.scrolled).abs() <= 1.0
+        }
+    }
+}
+
+/// The frame to compare the next one with. Its scroll position differs from `now`'s when sizes
+/// changed under a pane that was in view in `last`, and that is where to scroll.
+fn follow(last: Option<Frame>, now: Frame) -> Frame {
+    let Some(last) = last else {
+        return now;
+    };
+    if !now.resized(last) {
+        // The old sizes stay, so that steps under a pixel add up.
+        return Frame {
+            scrolled: now.scrolled,
+            ..last
+        };
+    }
+    if !last.in_view() {
+        return now;
+    }
+    let scrolled = reveal(now.left, now.width, now.view, now.scrolled);
+    Frame { scrolled, ..now }
+}
+
+/// A press and release this close together is a click, not a drag.
+fn is_click(down: Point<Pixels>, up: Point<Pixels>) -> bool {
+    f32::from(up.x - down.x).abs() <= CLICK_SLOP && f32::from(up.y - down.y).abs() <= CLICK_SLOP
+}
+
+/// Notes left clicks on a pane, header included, and asks for a render when a divider drag
+/// is released.
+fn watch_clicks(
+    pid: PaneId,
+    hitbox: Hitbox,
+    clicks: Rc<Clicks>,
+    dragging: bool,
+    window: &mut Window,
+) {
+    let (over, press) = (hitbox.clone(), Rc::clone(&clicks));
+    // Bubble: an overlay above the pane that stops the press keeps it from counting.
+    window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, _| {
+        if phase == DispatchPhase::Bubble
+            && ev.button == MouseButton::Left
+            && over.is_hovered(window)
+        {
+            press.press.set(Some((pid, ev.position)));
+        }
+    });
+    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, _| {
+        if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+            return;
+        }
+        // The render after the drag follows the sizes it held back.
+        if dragging {
+            window.refresh();
+        }
+        let Some((_, down)) = clicks.press.get().filter(|&(id, _)| id == pid) else {
+            return;
+        };
+        clicks.press.set(None);
+        if hitbox.is_hovered(window) && is_click(down, ev.position) {
+            clicks.clicked.set(Some(pid));
+            // Nothing else may ask for the render that reads it.
+            window.refresh();
+        }
+    });
 }
 
 #[derive(Debug, PartialEq)]
@@ -115,20 +223,36 @@ fn step(painted: Option<(f32, f32)>, view: f32, scrolled: f32, tries: u8) -> Ste
 }
 
 impl ArvineView {
-    /// Records where a frame paints the focused pane, header and border included.
+    /// Watches a pane for clicks, and records where a frame paints the focused one, header and
+    /// border included.
     pub(super) fn measured(&self, pid: PaneId, focused: bool, pane: Div) -> AnyElement {
-        if !focused {
-            return pane.into_any_element();
-        }
         let handle = self.canvas_scroll.handle.clone();
         let painted = Rc::clone(&self.canvas_scroll.painted);
+        let last = Rc::clone(&self.canvas_scroll.last);
+        let clicks = Rc::clone(&self.canvas_scroll.clicks);
+        let dragging = self.is_dragging();
         let probe = canvas(
-            move |b, _, _| {
-                // The handle holds this frame's bounds and offset by now.
-                let left = b.origin.x - handle.bounds().origin.x - handle.offset().x;
-                painted.set(Some((pid, f32::from(left), f32::from(b.size.width))));
+            move |b, window, _| {
+                if focused {
+                    // The handle holds this frame's bounds and offset by now.
+                    let left = b.origin.x - handle.bounds().origin.x - handle.offset().x;
+                    let now = Frame {
+                        left: f32::from(left),
+                        width: f32::from(b.size.width),
+                        view: f32::from(handle.bounds().size.width),
+                        scrolled: -f32::from(handle.offset().x),
+                    };
+                    painted.set(Some((pid, now)));
+                    // Only a render can follow new sizes. A view of no width is never read,
+                    // so asking then would not stop.
+                    let changed = !dragging && last.get().is_some_and(|f| now.resized(f));
+                    if changed && now.view > 0.0 {
+                        window.request_animation_frame();
+                    }
+                }
+                window.insert_hitbox(b, HitboxBehavior::Normal)
             },
-            |_, _, _, _| {},
+            move |_, hitbox, window, _| watch_clicks(pid, hitbox, clicks, dragging, window),
         );
         // One px out on every side: the pane's border is part of it.
         let probe = probe
@@ -140,16 +264,26 @@ impl ArvineView {
         pane.relative().child(probe).into_any_element()
     }
 
-    /// Scrolls the focused pane into view, once each time the focus moves, as soon as a frame
-    /// has painted it.
+    /// Brings the focused pane into view again at the next render.
+    pub(super) fn reveal_again(&mut self) {
+        self.canvas_scroll.pending = Some(0);
+    }
+
+    /// Scrolls the focused pane into view when the focus moves or the pane is clicked, as soon
+    /// as a frame has painted it, and keeps it there while sizes change.
     pub(super) fn reveal_focus(&mut self, ws: Option<&Workspace>, window: &Window) {
         // Both taken on every render, so neither is ever older than one frame.
         let hovered = self.canvas_scroll.hovered.take();
         let painted = self.canvas_scroll.painted.take();
+        // A press that moved the focus does not scroll, like a hover: its release does.
+        let pressed = self.canvas_scroll.clicks.press.get();
+        let hovered = hovered.or(pressed.map(|(id, _)| id));
         // Code Peek replaces the canvas, which resets the offset: reveal again afterwards.
         let Some(ws) = ws.filter(|_| !self.wiring.tab.shown()) else {
             self.canvas_scroll.seen = None;
             self.canvas_scroll.pending = None;
+            self.canvas_scroll.last.set(None);
+            self.canvas_scroll.clicks.clicked.set(None);
             return;
         };
         let bounds = self.canvas_scroll.handle.bounds();
@@ -158,29 +292,51 @@ impl ArvineView {
         if self.canvas_scroll.seen != seen {
             self.canvas_scroll.seen = seen;
             self.canvas_scroll.pending = awaited(hovered, ws.active_pane);
+            self.canvas_scroll.last.set(None);
             // What is painted now predates the move: read the frame this render draws.
             window.request_animation_frame();
             return;
         }
+        if self.canvas_scroll.clicks.clicked.take() == Some(ws.active_pane) {
+            self.reveal_again();
+        }
+        let painted = painted
+            .filter(|&(id, f)| id == ws.active_pane && f.view > 0.0)
+            .map(|(_, f)| f);
         let Some(tries) = self.canvas_scroll.pending.take() else {
+            // A divider drag holds `last`: a scroll would move the divider from under the pointer.
+            if let Some(now) = painted.filter(|_| !self.is_dragging()) {
+                let next = follow(self.canvas_scroll.last.get(), now);
+                self.canvas_scroll.last.set(Some(next));
+                if next.scrolled != now.scrolled {
+                    self.canvas_scroll
+                        .handle
+                        .set_offset(point(px(-next.scrolled), offset.y));
+                    window.request_animation_frame();
+                }
+            }
             return;
         };
-        let painted = painted
-            .filter(|&(id, ..)| id == ws.active_pane)
-            .map(|(_, left, width)| (left, width));
         let view = f32::from(bounds.size.width);
-        match step(painted, view, -f32::from(offset.x), tries) {
+        let scrolled = -f32::from(offset.x);
+        match step(painted.map(|f| (f.left, f.width)), view, scrolled, tries) {
             Step::Wait => {
                 self.canvas_scroll.pending = Some(tries + 1);
                 window.request_animation_frame();
             }
             Step::Scroll(x) => {
+                // Sizes that change during the scroll are followed from where it goes.
+                let asked = painted.map(|f| Frame { scrolled: x, ..f });
+                self.canvas_scroll.last.set(asked);
                 self.canvas_scroll
                     .handle
                     .set_offset(point(px(-x), offset.y));
                 window.request_animation_frame();
             }
-            Step::Done => {}
+            Step::Done => {
+                let seen = painted.map(|f| Frame { scrolled, ..f });
+                self.canvas_scroll.last.set(seen);
+            }
         }
     }
 
@@ -370,6 +526,146 @@ mod tests {
         ] {
             let got = step(painted, view, scrolled, tries);
             assert_eq!(got, want, "{painted:?} {view} {scrolled} {tries}");
+        }
+    }
+
+    #[test]
+    fn a_pane_that_was_in_view_is_followed_through_size_changes() {
+        // Frames in paint order: (view, left, width, scrolled by the canvas or by hand,
+        // scroll position afterwards).
+        type Painted = (f32, f32, f32, f32, f32);
+        let table: [(&str, &[Painted]); 13] = [
+            (
+                "window narrowed, then widened",
+                &[
+                    (1200.0, 800.0, 400.0, 0.0, 0.0),
+                    (1000.0, 800.0, 400.0, 0.0, 200.0),
+                    (1000.0, 800.0, 400.0, 200.0, 200.0),
+                    (1400.0, 800.0, 400.0, 0.0, 0.0),
+                ],
+            ),
+            (
+                "widths changing over several frames",
+                &[
+                    (1000.0, 600.0, 400.0, 0.0, 0.0),
+                    (1000.0, 650.0, 400.0, 0.0, 50.0),
+                    (1000.0, 700.0, 420.0, 50.0, 120.0),
+                    (1000.0, 500.0, 400.0, 120.0, 120.0),
+                    (1000.0, 100.0, 400.0, 120.0, 100.0),
+                ],
+            ),
+            (
+                "the canvas clamped the offset while the columns moved",
+                &[
+                    (1000.0, 1200.0, 400.0, 600.0, 600.0),
+                    (1000.0, 1000.0, 400.0, 300.0, 400.0),
+                ],
+            ),
+            (
+                "a hand scroll that moves the painted left by a hair",
+                &[
+                    (1000.0, 600.0, 400.0, 0.0, 0.0),
+                    (1000.0, 599.9999, 400.0, 300.0, 300.0),
+                    (1000.0, 600.0001, 400.0, 300.0, 300.0),
+                ],
+            ),
+            (
+                "scrolled away by hand",
+                &[
+                    (1000.0, 800.0, 400.0, 200.0, 200.0),
+                    (1000.0, 800.0, 400.0, 0.0, 0.0),
+                    (900.0, 800.0, 400.0, 0.0, 0.0),
+                    (700.0, 850.0, 400.0, 0.0, 0.0),
+                ],
+            ),
+            (
+                "half in view after a hover",
+                &[
+                    (1000.0, 800.0, 400.0, 0.0, 0.0),
+                    (900.0, 800.0, 400.0, 0.0, 0.0),
+                ],
+            ),
+            (
+                "a hand scroll alone, sizes unchanged",
+                &[
+                    (1000.0, 0.0, 400.0, 0.0, 0.0),
+                    (1000.0, 0.0, 400.0, 300.0, 300.0),
+                    (1000.0, 0.0, 400.0, 300.0, 300.0),
+                ],
+            ),
+            (
+                "rounding under a pixel",
+                &[
+                    (1000.0, 600.0, 400.0, 0.0, 0.0),
+                    (1000.0, 600.4, 400.0, 0.0, 0.0),
+                    (999.7, 600.4, 400.2, 0.0, 0.0),
+                ],
+            ),
+            (
+                "a slow resize in steps under a pixel",
+                &[
+                    (1000.0, 600.0, 400.0, 0.0, 0.0),
+                    (999.2, 600.0, 400.0, 0.0, 0.0),
+                    (998.4, 600.0, 400.0, 0.0, 1.6),
+                ],
+            ),
+            (
+                "wider than the view, at its left edge",
+                &[
+                    (1000.0, 500.0, 1200.0, 500.0, 500.0),
+                    (900.0, 560.0, 1200.0, 500.0, 560.0),
+                    (900.0, 400.0, 1200.0, 560.0, 400.0),
+                ],
+            ),
+            (
+                "wider than the view, left edge further in",
+                &[
+                    (1000.0, 500.0, 1200.0, 0.0, 0.0),
+                    (900.0, 500.0, 1200.0, 0.0, 500.0),
+                ],
+            ),
+            (
+                "wider than the view, scrolled past its left edge",
+                &[
+                    (1000.0, 500.0, 1200.0, 700.0, 700.0),
+                    (900.0, 500.0, 1200.0, 700.0, 700.0),
+                ],
+            ),
+            (
+                "the view shrinks below the pane",
+                &[
+                    (1000.0, 600.0, 400.0, 0.0, 0.0),
+                    (300.0, 600.0, 400.0, 0.0, 600.0),
+                ],
+            ),
+        ];
+        for (name, frames) in table {
+            let mut last = None;
+            for (i, &(view, left, width, scrolled, want)) in frames.iter().enumerate() {
+                let now = Frame {
+                    left,
+                    width,
+                    view,
+                    scrolled,
+                };
+                let next = follow(last, now);
+                assert!((next.scrolled - want).abs() < 0.01, "{name} {i}: {next:?}");
+                last = Some(next);
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_is_a_press_and_release_in_one_place() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        for (up, want) in [
+            (at(10.0, 10.0), true),
+            (at(14.0, 6.0), true),
+            (at(15.0, 10.0), false),
+            (at(10.0, 5.0), false),
+            (at(200.0, 10.0), false),
+        ] {
+            assert_eq!(is_click(at(10.0, 10.0), up), want, "{up:?}");
         }
     }
 
