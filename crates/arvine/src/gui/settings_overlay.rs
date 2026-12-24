@@ -74,6 +74,11 @@ fn toggle(t: Theme, id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
         )
 }
 
+/// The least widths of the opacity row's text and control. With the row's 24px gap they
+/// fit the 322px row of a 620px window.
+const OPACITY_TEXT_MIN_PX: f32 = 130.;
+const OPACITY_MIN_PX: f32 = 160.;
+
 /// What a key pressed while the settings window is open does.
 #[derive(Debug, PartialEq, Eq)]
 enum WindowKey {
@@ -331,9 +336,17 @@ impl ArvineView {
             .iter()
             .enumerate()
             .map(|(i, row)| {
-                // Only the opacity control gives way in a small window, down to 160px.
+                // Only the opacity control gives way in a small window.
                 let (text_min, control) = match row.control {
-                    Control::Opacity => (156., div().min_w(px(160.))),
+                    Control::Opacity => (
+                        OPACITY_TEXT_MIN_PX,
+                        // A column, so the control stretches to whatever width is left.
+                        div()
+                            .w(px(240.))
+                            .min_w(px(OPACITY_MIN_PX))
+                            .flex()
+                            .flex_col(),
+                    ),
                     _ => (0., div().flex_shrink_0()),
                 };
                 div()
@@ -464,10 +477,11 @@ impl ArvineView {
         let slider_steps = (0u8..=50).map(|step| {
             let pct = step * 2;
             let filled = pct <= current_pct;
-            let is_thumb = pct == thumb_pct;
             div()
                 .id(("opacity-step", usize::from(step)))
+                // Equal widths, so that where a value sits never depends on the current one.
                 .flex_1()
+                .min_w(px(0.))
                 .h(px(20.))
                 .flex()
                 .items_center()
@@ -491,25 +505,24 @@ impl ArvineView {
                         }
                     }
                 }))
-                .child(if is_thumb {
-                    div()
-                        .w(px(12.))
-                        .h(px(12.))
-                        .rounded(Radius::pill())
-                        .bg(t.text_primary())
-                        .into_any_element()
-                } else {
+                .child(
                     div()
                         .w_full()
                         .h(px(4.))
-                        .bg(if filled { t.icon() } else { t.border() })
-                        .into_any_element()
-                })
+                        .bg(if filled { t.icon() } else { t.border() }),
+                )
         });
+        // Drawn over the steps and centred on its own, taking no width from them.
+        let knob = div()
+            .absolute()
+            .top(px(4.))
+            .left(gpui::relative((f32::from(thumb_pct / 2) + 0.5) / 51.))
+            .ml(px(-6.))
+            .size(px(12.))
+            .rounded(Radius::pill())
+            .bg(t.text_primary());
 
         div()
-            .w(px(240.))
-            .max_w_full()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -528,10 +541,14 @@ impl ArvineView {
                             .bg(t.bg_card())
                             .border_1()
                             .border_color(t.border())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .children(slider_steps),
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .flex_row()
+                                    .children(slider_steps)
+                                    .child(knob),
+                            ),
                     )
                     .child(
                         div()
@@ -550,6 +567,7 @@ impl ArvineView {
                     div()
                         .id(("vs-opacity-preset", usize::from(preset)))
                         .flex_1()
+                        .min_w(px(0.))
                         .py(px(3.))
                         .rounded(Radius::pill())
                         .bg(if active {
@@ -996,12 +1014,12 @@ mod tests {
             ("let filled =", "fn render_view_settings", "t.icon()"),
             ("fn view_section(", "fn control(", ".text_size(px(13.))"),
             ("let pages =", "let title =", ".text_size(px(13.))"),
-            ("fn view_section(", "fn control(", "div().min_w(px(160.))"),
             (
-                "fn opacity_control(",
-                "fn render_view_settings",
-                ".max_w_full()",
+                "fn view_section(",
+                "fn control(",
+                ".min_w(px(OPACITY_MIN_PX))",
             ),
+            ("fn view_section(", "fn control(", ".flex_col(),"),
         ];
         for (from, to, needle) in table {
             assert!(part(from, to).contains(needle), "{from}: {needle}");
@@ -1027,6 +1045,34 @@ mod tests {
             let ratio = 1.05 / (luminance(t.icon()) + 0.05);
             assert!(ratio >= 3.0, "light {light}: {ratio}");
         }
+    }
+
+    /// No layout can run here, so the widths are added up and the source is read.
+    #[test]
+    fn the_opacity_row_fits_a_small_window_and_its_steps_are_equal() {
+        let spare = 322. - (OPACITY_TEXT_MIN_PX + 24. + OPACITY_MIN_PX);
+        assert!((4. ..=16.).contains(&spare), "{spare}");
+
+        let src = include_str!("settings_overlay.rs").replace("\r\n", "\n");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let from = src.find("fn opacity_control(").unwrap();
+        let body = &src[from..src.find("fn render_view_settings_popover").unwrap()];
+        // Each on one line of its own; indentation is dropped.
+        let lines: Vec<&str> = body.lines().map(str::trim).collect();
+        let flat = lines.concat();
+        let steps = &flat[flat.find(".id((\"opacity-step\"").unwrap()..];
+        let steps = &steps[..steps.find("let knob").unwrap()];
+        assert!(steps.contains(".flex_1().min_w(px(0.))"), "steps");
+        assert!(!steps.contains("px(12.)"), "a step holds the knob");
+        let knob = &flat[flat.find("let knob").unwrap()..];
+        assert!(knob.starts_with("let knob = div().absolute()"), "knob");
+        assert!(
+            flat.contains(".children(slider_steps).child(knob)"),
+            "knob on top"
+        );
+        let presets = &flat[flat.find("\"vs-opacity-preset\"").unwrap()..];
+        assert!(presets.contains(".flex_1().min_w(px(0.))"), "presets");
+        assert!(!flat.contains(".w(px(240.))"), "a fixed width");
     }
 
     #[test]
