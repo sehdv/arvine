@@ -20,6 +20,8 @@ fn xterm256_to_rgb(idx: u8) -> (u8, u8, u8) {
 }
 
 type Cells = ((usize, usize), (usize, usize));
+/// Press and release cell, the selected text and its cells.
+type Selected = ((usize, usize), (usize, usize), &'static str, Cells);
 
 fn emu(cols: u16, rows: u16, history: usize, output: &str) -> Emulator {
     let mut e = Emulator::new(cols, rows, history);
@@ -71,7 +73,7 @@ fn spelled(e: &Emulator) -> Option<String> {
 fn selected_cells_and_their_text() {
     // 10 columns: rows "hello  ", "", "中ab文", "0123456789"+"abc" (soft wrapped), "end".
     let screen = "hello  \r\n\r\n中ab文\r\n0123456789abc\r\nend";
-    let cases: [((usize, usize), (usize, usize), &str, Cells); 12] = [
+    let cases: [Selected; 12] = [
         ((0, 1), (0, 3), "ell", ((0, 1), (0, 3))),
         ((0, 3), (0, 1), "ell", ((0, 1), (0, 3))),
         ((0, 2), (0, 2), "l", ((0, 2), (0, 2))),

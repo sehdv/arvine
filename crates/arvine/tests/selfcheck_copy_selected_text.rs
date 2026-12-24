@@ -3,6 +3,8 @@
 use arvine::selection::{cell_width, char_at_col, col_of_char, row_chars};
 
 type Cells = ((usize, usize), (usize, usize));
+/// Row text, row number, selected cells and the highlighted chars.
+type Highlighted = (&'static str, usize, Cells, Option<(usize, usize)>);
 
 #[test]
 fn the_first_cell_of_every_char() {
@@ -24,7 +26,7 @@ fn the_first_cell_of_every_char() {
 
 #[test]
 fn highlighted_chars_of_a_row() {
-    let cases: [(&str, usize, Cells, Option<(usize, usize)>); 16] = [
+    let cases: [Highlighted; 16] = [
         ("hello", 0, ((0, 1), (0, 3)), Some((1, 4))),
         ("hello", 0, ((0, 2), (0, 2)), Some((2, 3))),
         ("hello", 0, ((0, 0), (0, 79)), Some((0, 5))),
