@@ -59,7 +59,7 @@ use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
 use crate::palette::{
     build_palette_entries, filter_palette, PaletteAction, MAX_VISIBLE_PALETTE_ITEMS,
 };
-use crate::refresh::git_refresh_due;
+use crate::refresh::{git_refresh_due, may_refresh};
 use crate::shortcuts::{is_leader, leader_action, leader_live};
 use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
 use crate::theme::{load_ui_prefs, save_ui_prefs, Radius, Space, Theme, UiPrefs};
@@ -460,7 +460,9 @@ impl ArvineView {
             self.git_last = None;
         }
         dirty |= self.pane_diffs.take_changed();
-        if git_refresh_due(self.git_last, active, self.git_focus_gained, now) && self.shown {
+        if git_refresh_due(self.git_last, active, self.git_focus_gained, now)
+            && may_refresh(self.shown, self.git_last, active)
+        {
             let target = active.and_then(|id| mgr.workspace(id).map(|w| (id, w.cwd.clone())));
             if let Some((id, cwd)) = target {
                 self.git_last = Some((id, now));
