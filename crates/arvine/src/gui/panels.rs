@@ -81,6 +81,9 @@ pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement
     .into_any_element()
 }
 
+/// The most characters of a pane's name in a tooltip, before the "…".
+const TIP_NAME_CHARS: usize = 48;
+
 /// What one pane's row or tile in the sidebar shows.
 struct PaneRow {
     ws: WorkspaceId,
@@ -104,8 +107,24 @@ impl PaneRow {
         }
     }
 
+    /// The name as the tooltips show it: a program's title can be kilobytes long, and the
+    /// rest of the tooltip has to stay readable.
+    fn short_name(&self) -> String {
+        match self.name.char_indices().nth(TIP_NAME_CHARS) {
+            Some((end, _)) => format!("{}…", &self.name[..end]),
+            None => self.name.clone(),
+        }
+    }
+
+    fn logo_tip(&self) -> String {
+        match self.status.label() {
+            Some(state) => format!("{} · {state}", self.short_name()),
+            None => self.short_name(),
+        }
+    }
+
     fn tooltip(&self) -> String {
-        let mut text = format!("{} · {}", self.name, self.place());
+        let mut text = format!("{} · {}", self.short_name(), self.place());
         if let Some((added, removed)) = self.changed {
             text.push_str(&format!(" · +{added} -{removed}"));
         }
@@ -699,10 +718,7 @@ impl ArvineView {
                     .gap(Space::xs())
                     .children(rows.iter().map(|row| {
                         let (ws_id, pane_id) = (row.ws, row.pane);
-                        let logo_tip = match row.status.label() {
-                            Some(state) => format!("{} · {state}", row.name),
-                            None => row.name.clone(),
-                        };
+                        let logo_tip = row.logo_tip();
                         let label = self.sidebar_label(pane_id, &row.name);
                         let name = row.name.clone();
                         let editing = self
@@ -1135,6 +1151,50 @@ mod tests {
         assert_eq!(got[0].tooltip(), want);
         let agents = [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy];
         assert_eq!(agents.map(agent_letters), ["Cl", "Cx", "Ag"]);
+    }
+
+    #[test]
+    fn tooltips_shorten_a_long_name_and_keep_the_rest_whole() {
+        let folder = "f".repeat(100);
+        let branch = "b".repeat(100);
+        let at_limit = "é".repeat(48);
+        // (name, the name as a tooltip shows it)
+        let table = [
+            ("pane".to_string(), "pane".to_string()),
+            ("n".repeat(48), "n".repeat(48)),
+            ("n".repeat(49), format!("{}…", "n".repeat(48))),
+            ("n".repeat(1000), format!("{}…", "n".repeat(48))),
+            (at_limit.clone(), at_limit.clone()),
+            (format!("{at_limit}é"), format!("{at_limit}…")),
+            ("🚀".repeat(1000), format!("{}…", "🚀".repeat(48))),
+        ];
+        for (name, shown) in table {
+            let mut mgr = WorkspaceManager::new();
+            mgr.create_workspace("w", PathBuf::from(&folder));
+            let mut open = open(&mgr);
+            for pane in open[0].panes.values_mut() {
+                pane.name = Some(name.clone());
+            }
+            let git = |_: &Path| {
+                Some(FolderGit {
+                    branch: Some(branch.clone()),
+                    insertions: 4,
+                    deletions: 5,
+                })
+            };
+            for (status, state) in [
+                (WsStatus::Idle, ""),
+                (WsStatus::NeedsInput, " · needs input"),
+            ] {
+                let got = pane_rows(&open, None, |_| status, git);
+                assert_eq!(got[0].name, name, "the row keeps the whole name");
+                assert_eq!(got[0].logo_tip(), format!("{shown}{state}"));
+                assert_eq!(
+                    got[0].tooltip(),
+                    format!("{shown} · {folder} · {branch} · +4 -5{state}")
+                );
+            }
+        }
     }
 
     #[test]
