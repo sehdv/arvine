@@ -337,7 +337,7 @@ impl ArvineView {
                         (
                             w.id,
                             p.id,
-                            p.title.clone(),
+                            p.label().to_string(),
                             agent,
                             p.id == w.active_pane,
                             p.notification.is_some(),

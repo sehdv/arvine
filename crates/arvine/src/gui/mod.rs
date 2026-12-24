@@ -1071,7 +1071,7 @@ impl ArvineView {
                                 None => "shell",
                             };
                             (
-                                p.title.clone(),
+                                p.label().to_string(),
                                 agent.to_string(),
                                 p.notification.is_some(),
                                 p.alive,
