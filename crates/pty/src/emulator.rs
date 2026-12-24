@@ -1,11 +1,13 @@
 //! The terminal emulator behind a pane: output bytes in; screen, scrollback and replies out.
 
+use std::ops::Range;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Grid, Row};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode, MIN_COLUMNS, MIN_SCREEN_LINES};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
@@ -98,6 +100,7 @@ impl Emulator {
     /// Runs `output`, keeps a scrolled-back view on its lines and returns the replies.
     fn feed(&mut self, output: impl FnOnce(&mut Self)) -> String {
         let before = self.term.grid().history_size();
+        let selected = self.held_text();
         if self.offset > 0 {
             // Room to see how many lines enter a full history. More than fit here would scroll
             // the view's lines out anyway.
@@ -113,6 +116,11 @@ impl Emulator {
             self.term.grid_mut().update_history(self.scrollback_lines);
         }
         self.offset = self.offset.min(self.term.grid().history_size());
+        // The emulator keeps a selection on cells that were overwritten, and a reverse scroll
+        // moves it on history rows, which stay: a selection never changes its text.
+        if selected.is_some() && self.held_text() != selected {
+            self.clear_selection();
+        }
         self.replies.try_iter().collect()
     }
 
@@ -134,6 +142,7 @@ impl Emulator {
         }
         self.scroll_to_bottom();
         (self.cols, self.rows) = (cols, rows);
+        self.clear_selection();
         let size = Size::new(cols, rows);
         let grid = self.term.grid();
         if (grid.columns(), grid.screen_lines()) == (size.cols, size.rows) {
@@ -182,6 +191,119 @@ impl Emulator {
         self.offset
     }
 
+    /// Remembers where a selection starts; nothing is selected until it is extended.
+    pub fn start_selection(&mut self, row: usize, col: usize) {
+        let point = self.point(row, col);
+        self.term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
+    }
+
+    /// Selects from the start to this cell, both included.
+    pub fn extend_selection(&mut self, row: usize, col: usize) {
+        let point = self.point(row, col);
+        if let Some(selection) = &mut self.term.selection {
+            selection.update(point, Side::Left);
+            selection.include_all();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    /// Read from the rows the way `row_text` does, so it is what the pane prints. The library's
+    /// text takes a wrong char after a wide char wrapped and panics on half of one in column 0.
+    pub fn selection_text(&self) -> Option<String> {
+        let (start, end) = self.selected_cells()?;
+        let mut text = String::new();
+        for line in start.line.0..=end.line.0 {
+            let row = &self.term.grid()[Line(line)];
+            let from = if line == start.line.0 {
+                start.column.0
+            } else {
+                0
+            };
+            let mut to = row_end(row, has_text);
+            if line == end.line.0 {
+                to = to.min(end.column.0 + 1);
+            }
+            for (cell, ch) in glyphs(row, from..to) {
+                push_glyph(&mut text, cell, ch);
+            }
+            if line < end.line.0 && !is_wrapped(row) {
+                text.push('\n');
+            }
+        }
+        Some(text)
+    }
+
+    /// What the selection holds, to notice output that changes it. A start that is not extended
+    /// yet is watched in the history only: a screen row may be redrawn while the pointer is down.
+    // shortcut: reads the whole selection around each output chunk; compare rows lazily if a
+    // large selection ever slows output down.
+    fn held_text(&self) -> Option<String> {
+        let selection = self.term.selection.as_ref()?;
+        if !selection.is_empty() {
+            return self.selection_text();
+        }
+        let mut cell = selection.clone();
+        cell.include_all();
+        let line = cell.to_range(&self.term)?.start.line;
+        (line.0 < 0).then(|| row_text(&self.term.grid()[line]))
+    }
+
+    /// The grid point of a viewport cell, clamped to the grid.
+    fn point(&self, row: usize, col: usize) -> Point {
+        let grid = self.term.grid();
+        let row = row.min(grid.screen_lines() - 1);
+        Point::new(
+            Line(row as i32 - self.offset as i32),
+            Column(col.min(grid.columns() - 1)),
+        )
+    }
+
+    /// The first and last selected cell that are in view, as (row, col).
+    fn visible_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (start, end) = self.selected_cells()?;
+        let grid = self.term.grid();
+        let (rows, last) = (grid.screen_lines() as i32, grid.columns() - 1);
+        let (first_row, last_row) = (
+            start.line.0 + self.offset as i32,
+            end.line.0 + self.offset as i32,
+        );
+        if last_row < 0 || first_row >= rows {
+            return None;
+        }
+        Some((
+            if first_row < 0 {
+                (0, 0)
+            } else {
+                (first_row as usize, start.column.0)
+            },
+            if last_row >= rows {
+                (rows as usize - 1, last)
+            } else {
+                (last_row as usize, end.column.0)
+            },
+        ))
+    }
+
+    /// The first and last selected cell in the grid, history included.
+    fn selected_cells(&self) -> Option<(Point, Point)> {
+        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let grid = self.term.grid();
+        let last = grid.columns() - 1;
+        let has = |at: Point, flag| grid[at.line][at.column].flags.contains(flag);
+        // Either half of a wide char selects all of it.
+        let (mut start, mut end) = (range.start, range.end);
+        if start.column.0 > 0 && has(start, Flags::WIDE_CHAR_SPACER) {
+            start.column -= 1;
+        }
+        if end.column.0 < last && has(end, Flags::WIDE_CHAR) {
+            end.column += 1;
+        }
+        Some((start, end))
+    }
+
     pub fn alternate_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
@@ -203,6 +325,7 @@ impl Emulator {
             cursor_col: cursor.point.column.0 as u16 + u16::from(cursor.input_needs_wrap),
             cursor_visible: self.term.mode().contains(TermMode::SHOW_CURSOR),
             scrollback_offset: self.scrollback_offset(),
+            selection: self.visible_selection(),
             alive,
         }
     }
@@ -253,11 +376,10 @@ fn has_text(cell: &Cell) -> bool {
 
 /// Cells and their base char, without the second half of wide chars. Half of a wide char whose
 /// other half was erased reads as a space, so columns stay aligned.
-fn glyphs(row: &Row<Cell>, end: usize) -> impl Iterator<Item = (&Cell, char)> {
+fn glyphs(row: &Row<Cell>, cols: Range<usize>) -> impl Iterator<Item = (&Cell, char)> {
     let has = move |col: usize, flag| col < row.len() && row[Column(col)].flags.contains(flag);
     let is_pair = move |col| has(col, Flags::WIDE_CHAR) && has(col + 1, Flags::WIDE_CHAR_SPACER);
-    (0..end)
-        .filter(move |&col| col == 0 || !is_pair(col - 1))
+    cols.filter(move |&col| col == 0 || !is_pair(col - 1))
         .map(move |col| {
             let cell = &row[Column(col)];
             // The emulator stores a tab in the cell it starts from; the rest are spaces.
@@ -273,7 +395,7 @@ fn push_glyph(text: &mut String, cell: &Cell, ch: char) {
 
 fn row_text(row: &Row<Cell>) -> String {
     let mut text = String::new();
-    for (cell, ch) in glyphs(row, row_end(row, has_text)) {
+    for (cell, ch) in glyphs(row, 0..row_end(row, has_text)) {
         push_glyph(&mut text, cell, ch);
     }
     text
@@ -289,7 +411,7 @@ fn row_spans(row: &Row<Cell>) -> Vec<StyledSpan> {
     });
     let mut spans: Vec<StyledSpan> = Vec::new();
     let mut style = None;
-    for (cell, ch) in glyphs(row, end) {
+    for (cell, ch) in glyphs(row, 0..end) {
         let shown =
             Flags::BOLD | Flags::ITALIC | Flags::ALL_UNDERLINES | Flags::DIM | Flags::INVERSE;
         let cell_style = (cell.fg, cell.bg, cell.flags & shown);
