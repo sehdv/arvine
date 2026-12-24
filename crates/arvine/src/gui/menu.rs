@@ -192,7 +192,7 @@ impl ArvineView {
                 cx.notify();
                 return;
             }
-            MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
+            MenuItem::ViewSettings => self.toggle_view_settings(cx),
             MenuItem::Zen => self.toggle_zen_mode(),
             MenuItem::CodePeek => self.open_peek(cx),
             MenuItem::Barn => self.open_overview_section(Section::Barn, cx),

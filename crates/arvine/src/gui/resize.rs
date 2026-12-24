@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use arvine_mux::workspace::{SplitAxis, SplitNode, WorkspaceId};
 use gpui::{
-    canvas, div, prelude::*, px, AnyElement, Bounds, Context, MouseButton, MouseDownEvent,
+    canvas, div, prelude::*, px, AnyElement, Bounds, Context, Div, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels,
 };
 
@@ -31,13 +31,22 @@ pub(super) struct ResizeState {
     bounds: Rc<RefCell<BTreeMap<SplitPath, Bounds<Pixels>>>>,
 }
 
+/// The box of a pane, split or split side. Its size comes from its minimum and flex share only:
+/// taffy reads `flex_1`'s percentage basis as unset while it measures, so text would count.
+pub(super) fn node_box(node: &SplitNode) -> Div {
+    div()
+        .flex_basis(px(0.))
+        .min_w(px(min_extent(node, SplitAxis::Horizontal)))
+        .min_h(px(min_extent(node, SplitAxis::Vertical)))
+}
+
 impl ArvineView {
     /// Two children with a draggable divider between them.
     pub(super) fn render_divided(
         &self,
         ws: WorkspaceId,
         path: SplitPath,
-        (axis, ratio): (SplitAxis, f32),
+        (node, axis, ratio): (&SplitNode, SplitAxis, f32),
         (first, second): (&SplitNode, &SplitNode),
         children: (AnyElement, AnyElement),
         cx: &mut Context<Self>,
@@ -56,7 +65,6 @@ impl ArvineView {
         };
         let store = Rc::clone(&self.resize.bounds);
         let horizontal = axis == SplitAxis::Horizontal;
-        let (min_a, min_b) = (drag.min_first, drag.min_second);
         let handle = div()
             .flex_shrink_0()
             .hover(|s| s.bg(self.theme.border_focus()))
@@ -77,16 +85,20 @@ impl ArvineView {
         } else {
             handle.h(px(GAP_PX)).w_full().cursor_row_resize()
         };
-        let part = |el: AnyElement, ratio: f32, min: f32| {
-            let d = div().flex();
-            if horizontal {
-                d.w(gpui::relative(ratio)).min_w(px(min)).h_full()
-            } else {
-                d.h(gpui::relative(ratio)).min_h(px(min)).w_full()
-            }
-            .child(el)
+        // Times 10: grow factors adding up to less than 1, as when one side is held at its
+        // minimum, would leave a gap.
+        let part = |el: AnyElement, share: f32, side: &SplitNode| {
+            node_box(side)
+                .flex()
+                .flex_grow(share * 10.0)
+                .overflow_hidden()
+                .child(el)
         };
-        let container = div().relative().flex_1().flex();
+        let container = node_box(node)
+            .relative()
+            .flex()
+            .flex_grow(1.0)
+            .overflow_hidden();
         let container = if horizontal {
             container.flex_row()
         } else {
@@ -103,9 +115,9 @@ impl ArvineView {
                 .absolute()
                 .size_full(),
             )
-            .child(part(children.0, r, min_a))
+            .child(part(children.0, r, first))
             .child(handle)
-            .child(part(children.1, 1.0 - r, min_b))
+            .child(part(children.1, 1.0 - r, second))
             .into_any_element()
     }
 

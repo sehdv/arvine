@@ -86,7 +86,5 @@ fn a_reveal_can_be_asked_for_again() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/gui/canvas.rs");
     let src = std::fs::read_to_string(path).expect("canvas.rs");
     let src: String = src.split_whitespace().collect();
-    assert!(src.contains(
-        "fnreveal_again(&mutself){self.canvas_scroll.seen=None;self.canvas_scroll.hovered=None;}"
-    ));
+    assert!(src.contains("fnreveal_again(&mutself){self.canvas_scroll.pending=Some(0);}"));
 }
