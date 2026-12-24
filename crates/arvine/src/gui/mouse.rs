@@ -1,6 +1,7 @@
 //! Mouse input glue for terminal panes. Pure logic lives in the sibling modules.
 
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
+use arvine_pty::PtySession;
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful, Window,
@@ -10,16 +11,20 @@ use super::terminal_element::{highlight_segments, Grids, Segment};
 use super::ArvineView;
 use crate::context_menu::{menu_entries, MenuAction};
 use crate::links::link_at;
-use crate::selection::{char_at_col, select_all, word_range, Pos, Selection};
+use crate::selection::{char_at_col, col_of_char, row_chars, word_range, Pos};
 use crate::theme::{Radius, Space, Theme};
 use crate::wheel::{wheel_to_lines, WheelDelta};
 
 #[derive(Default)]
 pub(super) struct MouseState {
-    pub selection: Option<(PaneId, Selection)>,
+    /// Pane whose terminal holds the selection.
+    selected: Option<PaneId>,
     /// Open right-click menu: workspace, pane and window position.
     context_menu: Option<(WorkspaceId, PaneId, Point<Pixels>)>,
-    dragging: bool,
+    /// While the button is down: the pane and the last (row, cell column) reached.
+    drag: Option<(PaneId, (usize, usize))>,
+    /// Pressed once and not dragged: nothing is selected yet.
+    caret: bool,
     /// Painted cell grid per pane, written by the terminal element.
     pub bounds: Grids,
     /// Link under the pointer: pane, row and char index.
@@ -27,19 +32,16 @@ pub(super) struct MouseState {
 }
 
 impl MouseState {
-    /// Highlighted row when it holds the selection or the hovered link.
+    /// Highlighted row when it holds selected cells or the hovered link.
     pub fn row_highlight(
         &self,
         pid: PaneId,
+        selection: Option<((usize, usize), (usize, usize))>,
         row: usize,
         line: &str,
         t: &Theme,
     ) -> Option<Vec<Segment>> {
-        let sel = self
-            .selection
-            .as_ref()
-            .filter(|(p, _)| *p == pid)
-            .and_then(|(_, s)| s.row_span(row, line.chars().count()));
+        let sel = selection.and_then(|cells| row_chars(line, row, cells));
         let link = self
             .hover
             .filter(|(p, r, _)| *p == pid && *r == row)
@@ -107,8 +109,6 @@ impl ArvineView {
             return;
         }
         drop(ptys);
-        // Selection is in viewport rows, so it no longer points at the same text.
-        self.mouse.selection = None;
         cx.notify();
     }
 
@@ -145,40 +145,59 @@ impl ArvineView {
             .get(&pid)
             .and_then(|(_, s)| s.lines.get(pos.row).cloned())
             .unwrap_or_default();
-        let sel = match ev.click_count {
-            0 | 1 => Selection::caret(pos),
+        let end = col_of_char(&line, line.chars().count());
+        // First and last cell column that a double or triple click selects.
+        let span = match ev.click_count {
+            0 | 1 => None,
             2 => {
                 let (a, b) = word_range(&line, pos.col);
-                Selection::span(
-                    Pos {
-                        row: pos.row,
-                        col: a,
-                    },
-                    Pos {
-                        row: pos.row,
-                        col: b,
-                    },
-                )
+                let first = col_of_char(&line, a);
+                let last = col_of_char(&line, b + 1).saturating_sub(1);
+                Some((first, last.max(first)))
             }
-            _ => Selection::span(
-                Pos {
-                    row: pos.row,
-                    col: 0,
-                },
-                Pos {
-                    row: pos.row,
-                    col: line.chars().count().saturating_sub(1),
-                },
-            ),
+            _ => Some((0, end.saturating_sub(1))),
         };
-        self.mouse.selection = Some((pid, sel));
-        self.mouse.dragging = true;
+        let cell = (pos.row, col_of_char(&line, pos.col));
+        if self.mouse.selected != Some(pid) {
+            self.clear_selection();
+        }
+        let from = span.map_or(cell.1, |(a, _)| a);
+        self.edit_selection(pid, |s| s.start_selection(cell.0, from));
+        // shortcut: two engine calls, so output between them can move the end down a row;
+        // give the engine one call for a span if that ever shows.
+        if let Some((_, to)) = span {
+            self.edit_selection(pid, |s| s.extend_selection(cell.0, to));
+        }
+        self.mouse.selected = Some(pid);
+        self.mouse.drag = Some((pid, cell));
+        self.mouse.caret = span.is_none();
         cx.notify();
+    }
+
+    /// Changes a pane's selection. That is not output, so the poll loop must not count it
+    /// as pane activity.
+    fn edit_selection(&mut self, pid: PaneId, edit: impl FnOnce(&PtySession)) {
+        let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = ptys.get(&pid) else {
+            return;
+        };
+        let before = session.generation();
+        edit(session);
+        // Output that arrived meanwhile makes a larger step, which the poll loop still sees.
+        if self.last_pty_gens.get(&pid) == Some(&before) && session.generation() == before + 1 {
+            self.last_pty_gens.insert(pid, before + 1);
+        }
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        if let Some(pid) = self.mouse.selected.take() {
+            self.edit_selection(pid, PtySession::clear_selection);
+        }
     }
 
     /// Focus follows the mouse; never during a divider drag or a selection.
     pub(super) fn mouse_move(&mut self, pid: PaneId, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let selecting = self.mouse.dragging || ev.pressed_button.is_some();
+        let selecting = self.mouse.drag.is_some() || ev.pressed_button.is_some();
         let active = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             mgr.active_workspace_id()
@@ -194,26 +213,34 @@ impl ArvineView {
         let Some(pos) = self.pos_at(pid, ev.position) else {
             return;
         };
-        if !self.mouse.dragging || ev.pressed_button != Some(MouseButton::Left) {
+        let drag = self
+            .mouse
+            .drag
+            .filter(|_| ev.pressed_button == Some(MouseButton::Left));
+        let Some((dpid, last)) = drag else {
             let over = self.link_at_pos(pid, pos).map(|_| (pid, pos.row, pos.col));
             if over != self.mouse.hover {
                 self.mouse.hover = over;
                 cx.notify();
             }
             return;
-        }
-        if let Some((spid, sel)) = self.mouse.selection.as_mut() {
-            if *spid == pid && sel.head != pos {
-                sel.drag_to(pos);
-                cx.notify();
-            }
+        };
+        let Some((_, snap)) = self.cached_snapshots.get(&pid) else {
+            return;
+        };
+        let line = snap.lines.get(pos.row).map_or("", String::as_str);
+        let cell = (pos.row, col_of_char(line, pos.col));
+        if dpid == pid && cell != last {
+            self.edit_selection(pid, |s| s.extend_selection(cell.0, cell.1));
+            self.mouse.drag = Some((pid, cell));
+            self.mouse.caret = false;
+            cx.notify();
         }
     }
 
     pub(super) fn mouse_up_left(&mut self, cx: &mut Context<Self>) {
-        self.mouse.dragging = false;
-        if self.mouse.selection.is_some_and(|(_, s)| s.caret) {
-            self.mouse.selection = None;
+        if self.mouse.drag.take().is_some() && self.mouse.caret {
+            self.clear_selection();
             cx.notify();
         }
     }
@@ -233,7 +260,7 @@ impl ArvineView {
     pub(super) fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         let item = cx.read_from_clipboard();
         if let Some(text) = item.as_ref().and_then(|i| i.text()) {
-            self.mouse.selection = None;
+            self.clear_selection();
             self.write_active_pty_each(|s| crate::paste::paste_bytes(&text, s.bracketed_paste()));
         } else if let Some(image) = item.and_then(|i| {
             i.into_entries().find_map(|e| match e {
@@ -241,24 +268,27 @@ impl ArvineView {
                 _ => None,
             })
         }) {
-            self.mouse.selection = None;
+            self.clear_selection();
             self.paste_image(image, cx);
         }
         cx.notify();
     }
 
+    /// The selected text of a pane in view.
+    fn selected_text(&self) -> Option<String> {
+        let pid = self.mouse.selected?;
+        if !self.cached_snapshots.contains_key(&pid) {
+            return None;
+        }
+        let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
+        ptys.get(&pid)?.selection_text().filter(|t| !t.is_empty())
+    }
+
     /// Copy the selection to the clipboard; false when nothing is selected.
     fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
-        let Some((pid, sel)) = self.mouse.selection else {
+        let Some(text) = self.selected_text() else {
             return false;
         };
-        let Some((_, snap)) = self.cached_snapshots.get(&pid) else {
-            return false;
-        };
-        let text = sel.extract(&snap.lines, &snap.wrapped);
-        if text.is_empty() {
-            return false;
-        }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
     }
@@ -305,7 +335,7 @@ impl ArvineView {
             }
             MenuAction::Paste => self.paste_clipboard(cx),
             MenuAction::SelectAll => self.select_all_in(pid, cx),
-            MenuAction::ClearSelection => self.mouse.selection = None,
+            MenuAction::ClearSelection => self.clear_selection(),
             MenuAction::SplitRight => {
                 self.split_pane_by_id(ws, pid, SplitAxis::Horizontal, window, cx)
             }
@@ -328,11 +358,17 @@ impl ArvineView {
     }
 
     fn select_all_in(&mut self, pid: PaneId, cx: &mut Context<Self>) {
-        let all = self
-            .cached_snapshots
-            .get(&pid)
-            .and_then(|(_, s)| select_all(&s.lines));
-        self.mouse.selection = all.map(|s| (pid, s));
+        let Some((_, snap)) = self.cached_snapshots.get(&pid) else {
+            return;
+        };
+        let last_row = snap.lines.len().saturating_sub(1);
+        let last_col = usize::from(snap.cols).saturating_sub(1);
+        if self.mouse.selected != Some(pid) {
+            self.clear_selection();
+        }
+        self.edit_selection(pid, |s| s.start_selection(0, 0));
+        self.edit_selection(pid, |s| s.extend_selection(last_row, last_col));
+        self.mouse.selected = Some(pid);
         cx.notify();
     }
 
@@ -340,7 +376,7 @@ impl ArvineView {
     pub(super) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (ws, pid, at) = self.mouse.context_menu?;
         let t = self.theme;
-        let has_sel = self.mouse.selection.is_some_and(|(_, s)| !s.caret);
+        let has_sel = self.selected_text().is_some();
         let mut panel = div()
             .absolute()
             .left(at.x)

@@ -976,7 +976,7 @@ impl ArvineView {
         if armed {
             self.leader_armed = None;
             if leader {
-                self.mouse.selection = None;
+                self.clear_selection();
                 self.write_active_pty(&[0x00]);
             } else if let (false, Some(a)) = (m.control || m.alt || m.shift, leader_action(&ks.key))
             {
@@ -1000,7 +1000,7 @@ impl ArvineView {
 
         match action {
             InputAction::WritePty(bytes) => {
-                self.mouse.selection = None;
+                self.clear_selection();
                 self.write_active_pty(&bytes);
                 cx.notify();
             }

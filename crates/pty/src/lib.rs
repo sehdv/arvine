@@ -75,6 +75,8 @@ pub struct ScreenSnapshot {
     /// False while the program has the cursor hidden.
     pub cursor_visible: bool,
     pub scrollback_offset: usize,
+    /// First and last selected cell in view as (row, col), both included.
+    pub selection: Option<((usize, usize), (usize, usize))>,
     pub alive: bool,
 }
 
@@ -230,6 +232,29 @@ impl PtySession {
             emu.scroll_to_bottom();
             self.generation.fetch_add(1, Ordering::Release);
         }
+    }
+
+    pub fn start_selection(&self, row: usize, col: usize) {
+        let mut emu = self.emulator();
+        emu.start_selection(row, col);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn extend_selection(&self, row: usize, col: usize) {
+        let mut emu = self.emulator();
+        emu.extend_selection(row, col);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn clear_selection(&self) {
+        let mut emu = self.emulator();
+        emu.clear_selection();
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// The selected text, also where it has scrolled out of view; None when nothing is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        self.emulator().selection_text()
     }
 
     /// True while a full-screen app (alternate screen) is running.

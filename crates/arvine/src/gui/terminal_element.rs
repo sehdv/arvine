@@ -261,7 +261,7 @@ impl ArvineView {
         let t = self.theme;
         let rows = snap.map_or_else(Vec::new, |s| {
             screen_rows(s, &t, |row, line| {
-                self.mouse.row_highlight(pid, row, line, &t)
+                self.mouse.row_highlight(pid, s.selection, row, line, &t)
             })
         });
         TerminalElement {
@@ -489,6 +489,7 @@ mod tests {
             cursor_col: 1,
             cursor_visible: true,
             scrollback_offset: 0,
+            selection: None,
             alive: true,
         };
         let none = |_: usize, _: &str| None;
@@ -761,6 +762,7 @@ mod cell_filling_glyphs {
             cursor_col: 0,
             cursor_visible: true,
             scrollback_offset: 0,
+            selection: None,
             alive: true,
         };
         let rows = screen_rows(&snap, &light(), |_, _| None);
