@@ -1,7 +1,7 @@
 //! Re-wraps the primary screen and its history for a new size.
 //!
 //! The line at the top of the screen stays there and history never returns to the screen: the
-//! Windows console layer keeps its own screen that way and does not repaint it after a resize.
+//! Windows console layer keeps its own screen that way, and repaints it after some resizes.
 
 use alacritty_terminal::grid::{Cursor, Dimensions, Grid, GridCell, Row};
 use alacritty_terminal::index::{Column, Line};

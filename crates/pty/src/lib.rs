@@ -196,15 +196,16 @@ impl PtySession {
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         check_size(cols, rows)?;
         let master = self.master.lock().unwrap_or_else(|e| e.into_inner());
-        master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| format!("resize pty: {e}"))?;
-        self.emulator().resize(cols, rows);
+        resize_both(&self.emulator, cols, rows, || {
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| format!("resize pty: {e}"))
+        })?;
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -297,6 +298,23 @@ fn check_size(cols: u16, rows: u16) -> Result<(), String> {
         (0, _) => Err("pty cols must be >= 1".to_string()),
         _ => Ok(()),
     }
+}
+
+/// Resizes the console, then the emulator, under one emulator lock: the console can repaint for
+/// the new size at once, and the reader must not apply that to the old grid, which loses or
+/// doubles history lines.
+// shortcut: hundreds of unread resizes could block the console call while the reader waits for
+// this lock, hanging both; revisit if a reader can stall that long.
+fn resize_both(
+    emulator: &Mutex<Emulator>,
+    cols: u16,
+    rows: u16,
+    console: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut emulator = emulator.lock().unwrap_or_else(|e| e.into_inner());
+    console()?;
+    emulator.resize(cols, rows);
+    Ok(())
 }
 
 /// Reads output until EOF, calling `changed` after each change. A second thread shows a
@@ -842,6 +860,31 @@ mod reader_tests {
         let left = f.emulator;
         assert_eq!(left.lock().unwrap().snapshot(true).lines[0], "bye");
         assert!(wait(5000, || Arc::strong_count(&left) == 1));
+    }
+
+    #[test]
+    fn emulator_stays_locked_from_the_console_resize_to_its_own() {
+        let gone = Err("resize pty: gone".to_string());
+        for (cols, rows, console) in [
+            (20, 6, Ok(())),
+            (20, 1, Ok(())),
+            (40, 2, Ok(())),
+            (10, 2, Ok(())),
+            (20, 2, Ok(())),
+            (10, 6, gone),
+        ] {
+            let emulator = Mutex::new(Emulator::new(20, 2, 10));
+            let mut locked = false;
+            let got = resize_both(&emulator, cols, rows, || {
+                locked = emulator.try_lock().is_err();
+                console.clone()
+            });
+            assert!(locked, "{cols}x{rows}: the reader could run in between");
+            assert_eq!(got, console);
+            let snap = emulator.lock().unwrap().snapshot(true);
+            let want = if got.is_ok() { (cols, rows) } else { (20, 2) };
+            assert_eq!((snap.cols, snap.rows), want, "{cols}x{rows}");
+        }
     }
 
     #[test]
