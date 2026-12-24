@@ -1,6 +1,6 @@
 //! Pane header bar: status dot, title, badges and the pane action buttons.
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
-use gpui::{div, prelude::*, px, Context, MouseButton, Rgba};
+use gpui::{div, prelude::*, px, Context, MouseButton, MouseDownEvent, Rgba};
 
 use super::icons;
 use super::overview::OverviewPage;
@@ -239,7 +239,11 @@ impl ArvineView {
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    // Another pane's close button can move under the pointer.
+                                    if ev.click_count > 1 {
+                                        return cx.stop_propagation();
+                                    }
                                     cx.stop_propagation();
                                     this.close_pane_or_workspace(ws_id, pid, window, cx);
                                 }),
@@ -248,5 +252,41 @@ impl ArvineView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A close reflows the panes and can put another close button under the pointer.
+    #[test]
+    fn only_the_headers_close_button_ignores_a_repeated_click() {
+        let source: String = include_str!("pane_header.rs")
+            .split("mod tests")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or_default())
+            .flat_map(str::split_whitespace)
+            .collect();
+        let button = |id: &str| {
+            source
+                .split_once(&format!("(\"{id}\",pid)"))
+                .and_then(|(_, rest)| rest.split_once("icons::icon("))
+                .map(|(button, _)| button)
+                .unwrap_or_default()
+        };
+        let close = button("pane-close");
+        // A repeated click is still swallowed, or it would reach the pane under the header.
+        let guarded = "cx.listener(move|this,ev:&MouseDownEvent,window,cx|{\
+            ifev.click_count>1{returncx.stop_propagation();}\
+            cx.stop_propagation();\
+            this.close_pane_or_workspace(ws_id,pid,window,cx);}";
+        assert!(close.contains(guarded), "{close}");
+        assert_eq!(source.matches("close_pane_or_workspace(").count(), 1);
+        for id in ["pane-zoom", "pane-splitr", "pane-splitd"] {
+            let other = button(id);
+            assert!(other.contains("cx.stop_propagation();"), "{id}: {other}");
+            assert!(!other.contains("click_count"), "{id}: {other}");
+        }
     }
 }
