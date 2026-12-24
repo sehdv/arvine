@@ -265,26 +265,20 @@ impl ArvineView {
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
+                let res = res.and_then(|(alloc, git, wts)| {
+                    let mut mgr = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ws_id, _) = mgr.open_folder(&alloc.path)?;
+                    if let Some(g) = git {
+                        mgr.set_workspace_git(ws_id, &alloc.path, g);
+                    }
+                    if let Some(w) = wts {
+                        mgr.set_workspace_worktrees(ws_id, &alloc.path, w);
+                    }
+                    Ok(())
+                });
                 this.worktree_creating = false;
                 match res {
-                    Ok((alloc, git, wts)) => {
-                        let name = alloc
-                            .branch
-                            .as_deref()
-                            .map(|b| b.strip_prefix("arvine/").unwrap_or(b).to_string())
-                            .unwrap_or_else(|| sanitize_slug(&slug));
-                        let mut mgr = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
-                        let (ws_id, _) = mgr.create_workspace(name, alloc.path.clone());
-                        if let Some(ws) = mgr.workspace_mut(ws_id) {
-                            ws.worktree_branch = alloc.branch;
-                        }
-                        if let Some(g) = git {
-                            mgr.set_workspace_git(ws_id, &alloc.path, g);
-                        }
-                        if let Some(w) = wts {
-                            mgr.set_workspace_worktrees(ws_id, &alloc.path, w);
-                        }
-                        drop(mgr);
+                    Ok(()) => {
                         this.worktree_status = None;
                         // Only the prompt that asked for this one closes.
                         if this
@@ -314,45 +308,20 @@ impl ArvineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target_canon = std::fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
-        let existing_id = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.workspaces()
-                .iter()
-                .find(|w| {
-                    std::fs::canonicalize(&w.cwd).unwrap_or_else(|_| w.cwd.clone()) == target_canon
-                })
-                .map(|w| w.id)
-        };
-        self.wiring.tab.leave();
-        if let Some(ws_id) = existing_id {
-            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = mgr.select_workspace(ws_id);
-            drop(mgr);
-        } else {
-            let name = wt
-                .branch
-                .as_deref()
-                .map(|b| b.strip_prefix("arvine/").unwrap_or(b).to_string())
-                .or_else(|| {
-                    wt.path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| "worktree".to_string());
-            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let (ws_id, _) = mgr.create_workspace(name, wt.path.clone());
-            if let Some(ws) = mgr.workspace_mut(ws_id) {
-                ws.worktree_branch = wt.branch.clone();
+        let opened = self
+            .manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_folder(&wt.path);
+        match opened {
+            Ok(_) => {
+                self.worktree_status = None;
+                self.wiring.tab.leave();
+                self.poll_dirty_events();
+                window.focus(&self.focus_handle, cx);
             }
-            if let Ok(git) = inspect_git(&wt.path) {
-                mgr.set_workspace_git(ws_id, &wt.path, git);
-            }
-            drop(mgr);
-            self.poll_dirty_events();
+            Err(err) => self.worktree_status = Some(err),
         }
-        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
