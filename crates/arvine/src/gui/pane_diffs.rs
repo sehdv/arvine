@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use arvine_mux::git::diff_counts;
+use arvine_mux::git::folder_git;
 use arvine_mux::workspace::{PaneId, Workspace, WorkspaceId};
 
 use super::ArvineView;
@@ -66,6 +66,12 @@ impl PaneDiffs {
     }
 }
 
+/// The changed lines of `dir`; a clean tree shows no number.
+fn changed_lines(dir: &Path) -> Option<(usize, usize)> {
+    let git = folder_git(dir)?;
+    Some((git.insertions, git.deletions)).filter(|&c| c != (0, 0))
+}
+
 fn distinct_cwds(ws: &Workspace) -> BTreeSet<PathBuf> {
     ws.panes.values().map(|p| p.cwd.clone()).collect()
 }
@@ -77,7 +83,7 @@ impl ArvineView {
         if self.pane_diffs.request(distinct_cwds(ws)) {
             let (diffs, wake) = (self.pane_diffs.clone(), self.wake.clone());
             self._runtime
-                .spawn_blocking(move || diffs.run(diff_counts, || wake.notify()));
+                .spawn_blocking(move || diffs.run(changed_lines, || wake.notify()));
         }
     }
 
@@ -123,6 +129,27 @@ mod tests {
         assert!(pass(&["a", "b"], 2), "new numbers");
         assert!(pass(&["a"], 2), "b is gone");
         assert_eq!(diffs.get(Path::new("b")), None);
+    }
+
+    #[test]
+    fn selfcheck_a_clean_folder_shows_no_number() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "{args:?}");
+        };
+        assert_eq!(changed_lines(root), None, "not a repository");
+        git(&["init", "-q"]);
+        assert_eq!(changed_lines(root), None, "clean tree");
+        std::fs::write(root.join("f"), "a\n").expect("write");
+        git(&["add", "f"]);
+        assert_eq!(changed_lines(root), Some((1, 0)));
     }
 
     #[test]
