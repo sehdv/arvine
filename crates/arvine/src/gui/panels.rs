@@ -602,14 +602,20 @@ impl ArvineView {
             .into_any_element()
     }
 
-    fn sidebar_rows(&self, workspaces: &[Workspace], lit: Option<WorkspaceId>) -> Vec<PaneRow> {
+    /// The rows, and whether any review waits, also one whose pane is closed.
+    fn sidebar_rows(
+        &self,
+        workspaces: &[Workspace],
+        lit: Option<WorkspaceId>,
+    ) -> (Vec<PaneRow>, bool) {
         let in_review = self.panes_in_review();
-        pane_rows(
+        let rows = pane_rows(
             workspaces,
             lit,
             |pane| self.pane_status_of(pane, &in_review),
             |dir| self.folder_git(dir),
-        )
+        );
+        (rows, !in_review.is_empty())
     }
 
     /// A click on a row or tile: its workspace and pane become the focused ones, in view.
@@ -637,7 +643,7 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let rows = self.sidebar_rows(workspaces, active_ws_id);
+        let (rows, waiting) = self.sidebar_rows(workspaces, active_ws_id);
         div()
             .w(px(236.))
             .flex_shrink_0()
@@ -780,7 +786,7 @@ impl ArvineView {
                                     .child(close),
                             )
                     }))
-                    .children(self.render_peek_entry(false, cx)),
+                    .children(self.render_sidebar_entry(false, waiting, cx)),
             )
             .into_any_element()
     }
@@ -792,7 +798,7 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let rows = self.sidebar_rows(workspaces, active_ws_id);
+        let (rows, waiting) = self.sidebar_rows(workspaces, active_ws_id);
         div()
             .w(px(48.))
             .flex_shrink_0()
@@ -842,9 +848,58 @@ impl ArvineView {
                             .child(pane_mark(t, row.agent));
                         self.ring(row.status, tile)
                     }))
-                    .children(self.render_peek_entry(true, cx)),
+                    .children(self.render_sidebar_entry(true, waiting, cx)),
             )
             .into_any_element()
+    }
+
+    /// The Code Peek entry. While a review waits it is there also if Code Peek was never opened,
+    /// in the review colour, and leads to that review: its pane may be closed, so no row does.
+    fn render_sidebar_entry(
+        &self,
+        compact: bool,
+        waiting: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !waiting {
+            return self.render_peek_entry(compact, cx);
+        }
+        let t = self.theme;
+        let shown = self.wiring.tab.shown();
+        let entry = if compact {
+            div()
+                .id("peek-tab")
+                .size(px(32.))
+                .flex_shrink_0()
+                .rounded(Radius::sm())
+                .bg(if shown {
+                    t.bg_card_active()
+                } else {
+                    t.bg_card()
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(tip(t, "Code Peek: a review waits".to_string()))
+                .child(icons::code_peek(20.))
+        } else {
+            sidebar_card(t, shown)
+                .id("peek-tab")
+                .gap(px(10.))
+                .child(sidebar_tile(t).child(icons::code_peek(16.)))
+                .child("Code Peek")
+        };
+        let entry = entry.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.rename_edit = None;
+                // Else a pull request's file picked earlier would show instead of the review.
+                this.wiring.pr_list.deselect();
+                this.open_held(cx);
+            }),
+        );
+        Some(self.ring(WsStatus::Review, entry).into_any_element())
     }
 }
 

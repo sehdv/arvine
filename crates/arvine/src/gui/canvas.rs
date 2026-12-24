@@ -1,10 +1,10 @@
-//! Canvas chrome: image paste, agent breakdown, column pagination, focus scrolling.
+//! Canvas chrome: image paste, column pagination, focus scrolling.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId};
+use arvine_mux::workspace::{PaneId, Workspace, WorkspaceId};
 use gpui::{
     canvas, div, point, prelude::*, px, AnyElement, Context, Div, Image, MouseButton, ScrollHandle,
     Window,
@@ -19,27 +19,6 @@ const MAX_TRIES: u8 = 3;
 
 /// A pane counts as streaming for this long after its last output.
 pub(super) const STREAMING: Duration = Duration::from_millis(1500);
-
-/// "3 claude · 1 codex"; None when no live pane runs an agent.
-pub(super) fn agent_breakdown(ws: &Workspace) -> Option<String> {
-    let live = ws.panes.values().filter(|p| p.alive);
-    breakdown(&live.filter_map(|p| p.agent).collect::<Vec<_>>())
-}
-
-fn breakdown(agents: &[AgentKind]) -> Option<String> {
-    let parts: Vec<String> = [
-        (AgentKind::Claude, "claude"),
-        (AgentKind::Codex, "codex"),
-        (AgentKind::Agy, "agy"),
-    ]
-    .into_iter()
-    .filter_map(|(kind, name)| {
-        let n = agents.iter().filter(|&&a| a == kind).count();
-        (n > 0).then(|| format!("{n} {name}"))
-    })
-    .collect();
-    (!parts.is_empty()).then(|| parts.join(" · "))
-}
 
 /// `(pages, current page)` for a viewport `view` px wide scrolled `scrolled` of `max` px;
 /// None when everything fits.
@@ -281,17 +260,6 @@ impl ArvineView {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn breakdown_counts_each_agent_in_fixed_order() {
-        use AgentKind::{Agy, Claude, Codex};
-        assert_eq!(breakdown(&[]), None);
-        assert_eq!(
-            breakdown(&[Codex, Claude, Claude, Claude]).as_deref(),
-            Some("3 claude · 1 codex")
-        );
-        assert_eq!(breakdown(&[Agy]).as_deref(), Some("1 agy"));
-    }
 
     #[test]
     fn pagination_appears_only_on_overflow_and_tracks_scroll() {

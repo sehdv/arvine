@@ -1,6 +1,6 @@
 //! Pane and workspace status, drawn as a border on the logo tile.
 
-use arvine_mux::workspace::{NoticeKind, PaneId, PaneState, Workspace, WorkspaceId};
+use arvine_mux::workspace::{NoticeKind, PaneId, PaneState, WorkspaceId};
 use gpui::{Rgba, Styled};
 
 use super::ArvineView;
@@ -33,8 +33,9 @@ pub(super) fn pane_status(pane: &PaneState, review: bool, working: bool) -> WsSt
 
 /// The most urgent status of the workspace's panes. A review outlives a closed pane, so one
 /// naming a pane the workspace no longer has still counts.
+#[cfg(test)] // Only the locked tests call it; it goes with the workspace type.
 fn ws_status(
-    ws: &Workspace,
+    ws: &arvine_mux::workspace::Workspace,
     in_review: &[(WorkspaceId, PaneId)],
     status: impl Fn(&PaneState) -> WsStatus,
 ) -> WsStatus {
@@ -84,14 +85,6 @@ impl ArvineView {
     ) -> WsStatus {
         let review = in_review.iter().any(|&(_, p)| p == pane.id);
         pane_status(pane, review, self.is_streaming(pane.id))
-    }
-
-    pub(super) fn status_of(
-        &self,
-        ws: &Workspace,
-        in_review: &[(WorkspaceId, PaneId)],
-    ) -> WsStatus {
-        ws_status(ws, in_review, |pane| self.pane_status_of(pane, in_review))
     }
 
     /// `tile` with its status colour as a 2px inner edge; idle leaves it alone.

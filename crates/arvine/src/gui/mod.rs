@@ -679,20 +679,6 @@ impl ArvineView {
         }
     }
 
-    pub(super) fn close_workspace_by_id(
-        &mut self,
-        ws_id: WorkspaceId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = mgr.close_workspace(ws_id);
-        drop(mgr);
-        self.poll_dirty_events();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
     pub(super) fn close_pane_or_workspace(
         &mut self,
         ws_id: WorkspaceId,
