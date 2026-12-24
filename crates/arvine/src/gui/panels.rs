@@ -199,6 +199,7 @@ impl ArvineView {
             format!("{}█", self.palette_query)
         };
         let mut previous = None;
+        let last = matches.len().saturating_sub(1);
 
         div()
             .id("palette-backdrop")
@@ -213,6 +214,7 @@ impl ArvineView {
             .items_center()
             .px(px(12.))
             .pt(px(64.))
+            .pb(px(12.))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
@@ -317,12 +319,12 @@ impl ArvineView {
                             .track_scroll(&self.palette_scroll)
                             .flex()
                             .flex_col()
-                            .p(px(8.))
+                            .px(px(8.))
                             .gap(px(2.))
                             .when(matches.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .py(Space::md())
+                                        .py(Space::md() + px(8.))
                                         .flex()
                                         .justify_center()
                                         .text_xs()
@@ -376,7 +378,7 @@ impl ArvineView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .text_size(px(11.))
+                                            .text_size(px(12.))
                                             .text_color(t.text_muted())
                                             .child(flatten_line(&entry.subtitle)),
                                     )
@@ -400,13 +402,15 @@ impl ArvineView {
                                     .flex_shrink_0()
                                     .flex()
                                     .flex_col()
+                                    .when(idx == 0, |el| el.pt(px(8.)))
+                                    .when(idx == last, |el| el.pb(px(8.)))
                                     .when_some(heading, |el, heading| {
                                         el.child(
                                             div()
                                                 .px(px(12.))
                                                 .pt(px(8.))
                                                 .pb(px(4.))
-                                                .text_size(px(10.))
+                                                .text_size(px(11.))
                                                 .text_color(t.text_muted())
                                                 .child(heading),
                                         )
@@ -800,6 +804,26 @@ mod tests {
             }
             manager.create_workspace(format!("ws{workspaces}"), std::env::temp_dir());
         }
+    }
+
+    /// Padding on the list itself would be scrolled past by `scroll_to_item(0)`.
+    #[test]
+    fn the_lists_top_and_bottom_space_is_on_its_end_children() {
+        let source: String = include_str!("panels.rs")
+            .split("mod tests")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        for need in [
+            ".px(px(8.)).gap(px(2.))",
+            ".when(idx==0,|el|el.pt(px(8.)))",
+            ".when(idx==last,|el|el.pb(px(8.)))",
+            ".pt(px(64.)).pb(px(12.))",
+        ] {
+            assert!(source.contains(need), "missing {need}");
+        }
+        assert!(!source.contains(".p(px(8.)).gap(px(2.))"));
     }
 
     #[test]
