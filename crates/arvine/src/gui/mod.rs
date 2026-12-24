@@ -111,7 +111,7 @@ pub(super) struct ArvineView {
     pub(super) palette_selected: usize,
     pub(super) theme: Theme,
     mouse: mouse::MouseState,
-    canvas_scroll: gpui::ScrollHandle,
+    canvas_scroll: canvas::CanvasScroll,
     pub(super) overview_scroll: gpui::ScrollHandle,
     resize: resize::ResizeState,
     rename_edit: Option<crate::rename::NameEdit>,
@@ -283,7 +283,7 @@ impl ArvineView {
             last_rss_bytes: process_rss_bytes().unwrap_or(0),
             last_activity: BTreeMap::new(),
             pane_diffs: Default::default(),
-            canvas_scroll: gpui::ScrollHandle::new(),
+            canvas_scroll: Default::default(),
             overview_scroll: gpui::ScrollHandle::new(),
             cached_snapshots: BTreeMap::new(),
             mouse: mouse::MouseState::default(),
@@ -1260,8 +1260,8 @@ impl Render for ArvineView {
         }
 
         self.sync_pages();
+        self.reveal_focus(active_ws.as_ref(), window);
         self.sync_pr_diffs(active_ws.as_ref(), cx);
-
         let peek = self.wiring.tab.shown();
         let lit = active_ws_id.filter(|_| !peek);
         let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
@@ -1344,7 +1344,7 @@ impl Render for ArvineView {
                 .child(
                     div()
                         .id("canvas-scroll")
-                        .track_scroll(&self.canvas_scroll)
+                        .track_scroll(&self.canvas_scroll.handle)
                         .flex_1()
                         .min_h(px(0.))
                         .scrollbar_width(px(0.))
