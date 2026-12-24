@@ -188,6 +188,7 @@ impl ArvineView {
         if active.is_some_and(|a| {
             crate::hover::should_hover_focus(a, pid, self.is_dragging(), selecting)
         }) {
+            self.canvas_scroll.hovered = Some(pid);
             self.focus_pane_by_id(pid);
             cx.notify();
         }

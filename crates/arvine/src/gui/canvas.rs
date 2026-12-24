@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId};
 use gpui::{
-    canvas, div, point, prelude::*, px, AnyElement, Context, Div, Image, MouseButton, Pixels,
-    Point, ScrollHandle, Window,
+    canvas, div, point, prelude::*, px, AnyElement, Context, Div, Image, MouseButton, ScrollHandle,
+    Window,
 };
 
 use super::ArvineView;
@@ -63,18 +63,12 @@ pub(super) struct CanvasScroll {
     pub(super) handle: ScrollHandle,
     /// The focused pane already brought into view, and whether it was zoomed.
     seen: Option<(WorkspaceId, PaneId, bool)>,
-    pointer: Point<Pixels>,
-    pending: Option<Pending>,
+    /// The pane the mouse moved the focus to since the last render.
+    pub(super) hovered: Option<PaneId>,
+    /// Frames waited for the pane of a focus move that has not been scrolled to yet.
+    pending: Option<u8>,
     /// The focused pane's `(id, left, width)` on the canvas, as the last frame painted it.
     painted: Rc<Cell<Option<(PaneId, f32, f32)>>>,
-}
-
-/// A focus move whose pane has not been scrolled to yet.
-#[derive(Clone, Copy)]
-struct Pending {
-    /// Where on the canvas the pointer was, if it had just moved there.
-    under: Option<f32>,
-    tries: u8,
 }
 
 #[derive(Debug, PartialEq)]
@@ -97,20 +91,21 @@ fn reveal(left: f32, width: f32, view: f32, scrolled: f32) -> f32 {
     }
 }
 
+/// What a focus move to `active` waits for: nothing when the focus followed the mouse there,
+/// as scrolling would move the canvas under the pointer.
+fn awaited(hovered: Option<PaneId>, active: PaneId) -> Option<u8> {
+    (hovered != Some(active)).then_some(0)
+}
+
 /// What to do about a focus move, given the pane's painted `(left, width)`.
-fn step(painted: Option<(f32, f32)>, view: f32, scrolled: f32, pending: Pending) -> Step {
+fn step(painted: Option<(f32, f32)>, view: f32, scrolled: f32, tries: u8) -> Step {
     let Some((left, width)) = painted.filter(|_| view > 0.0) else {
-        return if pending.tries < MAX_TRIES {
+        return if tries < MAX_TRIES {
             Step::Wait
         } else {
             Step::Done
         };
     };
-    // The pointer moved onto this pane, so the focus followed the mouse: scrolling would
-    // move the canvas under the pointer.
-    if pending.under.is_some_and(|x| x >= left && x < left + width) {
-        return Step::Done;
-    }
     let x = reveal(left, width, view, scrolled);
     if x == scrolled {
         Step::Done
@@ -148,9 +143,8 @@ impl ArvineView {
     /// Scrolls the focused pane into view, once each time the focus moves, as soon as a frame
     /// has painted it.
     pub(super) fn reveal_focus(&mut self, ws: Option<&Workspace>, window: &Window) {
-        let pointer = window.mouse_position();
-        let moved = std::mem::replace(&mut self.canvas_scroll.pointer, pointer) != pointer;
-        // Taken on every render, so a position is never older than one frame.
+        // Both taken on every render, so neither is ever older than one frame.
+        let hovered = self.canvas_scroll.hovered.take();
         let painted = self.canvas_scroll.painted.take();
         // Code Peek replaces the canvas, which resets the offset: reveal again afterwards.
         let Some(ws) = ws.filter(|_| !self.wiring.tab.shown()) else {
@@ -163,24 +157,21 @@ impl ArvineView {
         let seen = Some((ws.id, ws.active_pane, self.zoomed_pane.is_some()));
         if self.canvas_scroll.seen != seen {
             self.canvas_scroll.seen = seen;
-            let followed = moved && bounds.contains(&pointer);
-            let under = followed.then(|| f32::from(pointer.x - bounds.origin.x - offset.x));
-            self.canvas_scroll.pending = Some(Pending { under, tries: 0 });
+            self.canvas_scroll.pending = awaited(hovered, ws.active_pane);
             // What is painted now predates the move: read the frame this render draws.
             window.request_animation_frame();
             return;
         }
-        let Some(pending) = self.canvas_scroll.pending.take() else {
+        let Some(tries) = self.canvas_scroll.pending.take() else {
             return;
         };
         let painted = painted
             .filter(|&(id, ..)| id == ws.active_pane)
             .map(|(_, left, width)| (left, width));
         let view = f32::from(bounds.size.width);
-        match step(painted, view, -f32::from(offset.x), pending) {
+        match step(painted, view, -f32::from(offset.x), tries) {
             Step::Wait => {
-                let tries = pending.tries + 1;
-                self.canvas_scroll.pending = Some(Pending { tries, ..pending });
+                self.canvas_scroll.pending = Some(tries + 1);
                 window.request_animation_frame();
             }
             Step::Scroll(x) => {
@@ -355,56 +346,48 @@ mod tests {
     fn focus_move_waits_for_paint_then_scrolls_once() {
         use Step::{Done, Scroll, Wait};
         const LAST: u8 = MAX_TRIES;
-        // (painted, view, scrolled, under, tries, expected)
-        for (painted, view, scrolled, under, tries, want) in [
+        // (painted, view, scrolled, tries, expected)
+        for (painted, view, scrolled, tries, want) in [
             // Not painted yet, or no view yet: ask again, but not for ever.
-            (None, 1000.0, 0.0, None, 0, Wait),
-            (None, 1000.0, 0.0, None, LAST - 1, Wait),
-            (None, 1000.0, 0.0, None, LAST, Done),
-            (Some((1149.0, 380.0)), 0.0, 0.0, None, 0, Wait),
-            (Some((1149.0, 380.0)), 0.0, 0.0, None, LAST, Done),
+            (None, 1000.0, 0.0, 0, Wait),
+            (None, 1000.0, 0.0, LAST - 1, Wait),
+            (None, 1000.0, 0.0, LAST, Done),
+            (Some((1149.0, 380.0)), 0.0, 0.0, 0, Wait),
+            (Some((1149.0, 380.0)), 0.0, 0.0, LAST, Done),
             // Painted on the last try still scrolls.
-            (
-                Some((1200.0, 400.0)),
-                1000.0,
-                0.0,
-                None,
-                LAST,
-                Scroll(600.0),
-            ),
+            (Some((1200.0, 400.0)), 1000.0, 0.0, LAST, Scroll(600.0)),
             // Three splits of the newest pane, then the first one again.
-            (Some((0.0, 380.0)), 1180.0, 349.0, None, 0, Scroll(0.0)),
-            (Some((1149.0, 380.0)), 1180.0, 0.0, None, 0, Scroll(349.0)),
+            (Some((0.0, 380.0)), 1180.0, 349.0, 0, Scroll(0.0)),
+            (Some((1149.0, 380.0)), 1180.0, 0.0, 0, Scroll(349.0)),
             // An even split, a narrow first child, a narrow second child.
-            (Some((503.0, 500.0)), 1003.0, 0.0, None, 0, Done),
-            (Some((383.0, 620.0)), 1003.0, 0.0, None, 0, Done),
-            (Some((803.0, 380.0)), 1003.0, 0.0, None, 0, Scroll(180.0)),
+            (Some((503.0, 500.0)), 1003.0, 0.0, 0, Done),
+            (Some((383.0, 620.0)), 1003.0, 0.0, 0, Done),
+            (Some((803.0, 380.0)), 1003.0, 0.0, 0, Scroll(180.0)),
             // Stacked panes span the whole column.
-            (Some((0.0, 1003.0)), 1003.0, 0.0, None, 0, Done),
+            (Some((0.0, 1003.0)), 1003.0, 0.0, 0, Done),
             // A full-width line makes the canvas wider than the pane minimums add up to.
-            (Some((1329.0, 380.0)), 1180.0, 0.0, None, 0, Scroll(529.0)),
-            // The focus followed the pointer onto the pane, or the pointer is elsewhere.
-            (Some((803.0, 380.0)), 1003.0, 0.0, Some(803.0), 0, Done),
-            (Some((803.0, 380.0)), 1003.0, 0.0, Some(1002.0), 0, Done),
-            (
-                Some((803.0, 380.0)),
-                1003.0,
-                0.0,
-                Some(802.0),
-                0,
-                Scroll(180.0),
-            ),
-            (
-                Some((803.0, 380.0)),
-                1003.0,
-                0.0,
-                Some(1183.0),
-                0,
-                Scroll(180.0),
-            ),
+            (Some((1329.0, 380.0)), 1180.0, 0.0, 0, Scroll(529.0)),
         ] {
-            let got = step(painted, view, scrolled, Pending { under, tries });
-            assert_eq!(got, want, "{painted:?} {view} {scrolled} {under:?} {tries}");
+            let got = step(painted, view, scrolled, tries);
+            assert_eq!(got, want, "{painted:?} {view} {scrolled} {tries}");
+        }
+    }
+
+    #[test]
+    fn only_a_hover_onto_the_new_active_pane_waits_for_nothing() {
+        // (hovered, active, waited for)
+        for (hovered, active, want) in [
+            // Click, keyboard, `arvine focus`, menu and list never hover.
+            (None, 1, Some(0)),
+            (None, 7, Some(0)),
+            // The focus followed the mouse.
+            (Some(1), 1, None),
+            (Some(7), 7, None),
+            // A hover onto one pane, then a split or a key before the next render.
+            (Some(1), 2, Some(0)),
+            (Some(7), 1, Some(0)),
+        ] {
+            assert_eq!(awaited(hovered, active), want, "{hovered:?} {active}");
         }
     }
 }
