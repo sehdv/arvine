@@ -7,7 +7,7 @@ use super::sheen::sheen;
 use crate::gui::canvas::agent_breakdown;
 use crate::gui::tooltips::tip;
 use crate::gui::{feed_view, icons, ArvineView};
-use crate::palette::{build_palette_entries, filter_palette, MAX_VISIBLE_PALETTE_ITEMS};
+use crate::palette::{build_palette_entries, filter_palette};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
 
@@ -147,11 +147,7 @@ impl ArvineView {
         let all = build_palette_entries(workspaces);
         let filtered = filter_palette(&all, &self.palette_query);
         let total_matches = filtered.len();
-        let matches: Vec<_> = filtered
-            .into_iter()
-            .take(MAX_VISIBLE_PALETTE_ITEMS)
-            .cloned()
-            .collect();
+        let matches: Vec<_> = filtered.into_iter().cloned().collect();
         let selected = self.palette_selected.min(matches.len().saturating_sub(1));
         let query_display = if self.palette_query.is_empty() {
             "Type a command, workspace, or pane...".to_string()
@@ -275,6 +271,7 @@ impl ArvineView {
                             .flex_1()
                             .min_h(px(0.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.palette_scroll)
                             .flex()
                             .flex_col()
                             .gap(px(4.))
