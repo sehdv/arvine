@@ -8,8 +8,8 @@ use std::time::Duration;
 use arvine_mux::git::{pull_request_diff, PullRequestInfo};
 use arvine_mux::workspace::Workspace;
 use gpui::{
-    div, prelude::*, px, turns, Context, MouseButton, MouseMoveEvent, Radians, SharedString,
-    Transformation, Window,
+    div, prelude::*, px, turns, Context, MouseButton, MouseMoveEvent, Pixels, Radians,
+    SharedString, Transformation, Window,
 };
 
 use super::diff_view::{
@@ -28,6 +28,14 @@ const PEEK_GAP_PX: f32 = 10.0;
 /// Left strip of the card the pointer crosses on its way to the peek.
 const CORRIDOR_PX: f32 = 16.0;
 const MAX_FILES: usize = 100;
+const CHEVRON_PX: f32 = 10.0;
+const PR_ICON_PX: f32 = 12.0;
+
+/// Where a pull request's title starts in its header row; its file rows and
+/// notes are padded to it.
+fn title_start() -> Pixels {
+    Space::xs() + px(CHEVRON_PX) + Space::xs() + px(PR_ICON_PX) + Space::xs()
+}
 const MAX_PEEK_LINES: usize = 500;
 const MAX_LINE_BYTES: usize = 4000;
 /// `gh pr diff` processes at once; the rest wait for a later render.
@@ -363,12 +371,12 @@ impl ArvineView {
                     }),
                 )
                 .child(
-                    icons::icon(icons::CHEVRON_RIGHT, 10., t.icon())
+                    icons::icon(icons::CHEVRON_RIGHT, CHEVRON_PX, t.icon())
                         .with_transformation(Transformation::rotate(chevron_angle(open))),
                 )
                 .child(icons::icon(
                     icons::PULL_REQUEST,
-                    12.,
+                    PR_ICON_PX,
                     pr_color(t, pr.checks_state),
                 ))
                 .child(
@@ -402,7 +410,7 @@ impl ArvineView {
             }
             let note = |text: String| {
                 div()
-                    .pl(Space::md())
+                    .pl(title_start())
                     .py(px(3.))
                     .truncate()
                     .text_color(t.text_muted())
@@ -437,7 +445,7 @@ impl ArvineView {
         let path = one_line(&file.path);
         div()
             .id(SharedString::from(format!("ov-pr-file-{number}-{n}")))
-            .pl(Space::md())
+            .pl(title_start())
             .pr(Space::xs())
             .py(px(2.))
             .rounded(Radius::sm())
@@ -571,6 +579,23 @@ impl ArvineView {
 mod tests {
     use super::super::overview::hover_after_move;
     use super::*;
+
+    #[test]
+    fn title_start_follows_the_header_icons_and_gaps() {
+        assert_eq!(title_start(), px(34.));
+        let gaps = Space::xs() + Space::xs() + Space::xs();
+        assert_eq!(title_start(), gaps + px(CHEVRON_PX + PR_ICON_PX));
+    }
+
+    #[test]
+    fn files_start_where_the_pull_request_title_starts() {
+        // Both the file rows and the note lines are padded by it.
+        let source = include_str!("pr_diffs.rs").split("mod tests").next();
+        assert_eq!(
+            source.map(|s| s.matches(".pl(title_start())").count()),
+            Some(2)
+        );
+    }
 
     const DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
         @@ -1,2 +1,3 @@\n keep\n-old\n+new\n+more\n\

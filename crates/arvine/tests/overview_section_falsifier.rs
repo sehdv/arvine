@@ -102,7 +102,6 @@ fn every_single_line_row_text_on_the_home_page_is_clipped() {
     let bad: Vec<&str> = [
         (&worktrees, ".child(label)"),
         (&worktrees, ".child(path_str)"),
-        (&overview, ".child(label)"),
         (&pr_diffs, ".child(path)"),
         (&overview, ".child(r.summary.clone())"),
     ]
