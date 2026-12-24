@@ -729,7 +729,7 @@ impl ArvineView {
         self.palette_query.clear();
         self.palette_selected = 0;
         match action {
-            PaletteAction::NewWorkspace => self.spawn_new_workspace(window, cx),
+            PaletteAction::NewPane => self.spawn_new_workspace(window, cx),
             PaletteAction::NewWorktree => self.spawn_worktree_workspace(window, cx),
             PaletteAction::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
             PaletteAction::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
@@ -766,14 +766,6 @@ impl ArvineView {
                         session.scroll_to_bottom();
                     }
                 }
-                cx.notify();
-            }
-            PaletteAction::FocusWorkspace(ws_id) => {
-                self.wiring.tab.leave();
-                let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = mgr.select_workspace(ws_id);
-                drop(mgr);
-                window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
             PaletteAction::FocusPane(ws_id, pane_id) => {

@@ -135,7 +135,7 @@ fn no_text_from_outside_can_break_the_row_in_two() {
 fn every_action_has_its_own_icon() {
     let icons = squeeze(&between(&source(), "fn palette_icon(", "\n}"));
     for (action, icon) in [
-        ("NewWorkspace", "PLUS"),
+        ("NewPane", "PLUS"),
         ("NewWorktree", "BRANCH"),
         ("SplitRight", "SPLIT_RIGHT"),
         ("SplitDown", "SPLIT_DOWN"),
@@ -150,7 +150,6 @@ fn every_action_has_its_own_icon() {
         ("CopyBuffer", "FILE_TEXT"),
         ("ScrollBottom", "ARROW_RIGHT"),
         ("ClosePane", "CLOSE"),
-        ("FocusWorkspace(_)", "SIDEBAR"),
         ("FocusPane(..)", "SOLID"),
     ] {
         let arm = format!("PaletteAction::{action}=>icons::{icon},");

@@ -222,7 +222,7 @@ fn palette_heading(
     action: &PaletteAction,
 ) -> Option<&'static str> {
     let group = |action: &PaletteAction| match action {
-        PaletteAction::FocusWorkspace(_) | PaletteAction::FocusPane(..) => "Workspaces and panes",
+        PaletteAction::FocusPane(..) => "Panes",
         _ => "Commands",
     };
     let heading = group(action);
@@ -231,7 +231,7 @@ fn palette_heading(
 
 fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
     let path = match action {
-        PaletteAction::NewWorkspace => icons::PLUS,
+        PaletteAction::NewPane => icons::PLUS,
         PaletteAction::NewWorktree => icons::BRANCH,
         PaletteAction::SplitRight => icons::SPLIT_RIGHT,
         PaletteAction::SplitDown => icons::SPLIT_DOWN,
@@ -246,7 +246,6 @@ fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
         PaletteAction::CopyBuffer => icons::FILE_TEXT,
         PaletteAction::ScrollBottom => icons::ARROW_RIGHT,
         PaletteAction::ClosePane => icons::CLOSE,
-        PaletteAction::FocusWorkspace(_) => icons::SIDEBAR,
         PaletteAction::FocusPane(..) => icons::SOLID,
     };
     let glyph = icons::icon(path, 15., color);
@@ -279,7 +278,7 @@ impl ArvineView {
         let matches: Vec<_> = filtered.into_iter().cloned().collect();
         let selected = self.palette_selected.min(matches.len().saturating_sub(1));
         let query_display = if self.palette_query.is_empty() {
-            "Type a command, workspace, or pane...".to_string()
+            "Type a command or pane...".to_string()
         } else {
             format!("{}█", self.palette_query)
         };
@@ -414,7 +413,7 @@ impl ArvineView {
                                         .justify_center()
                                         .text_xs()
                                         .text_color(t.text_muted())
-                                        .child("No matching commands, workspaces, or panes"),
+                                        .child("No matching commands or panes"),
                                 )
                             })
                             .children(matches.into_iter().enumerate().map(|(idx, entry)| {
@@ -1131,11 +1130,9 @@ mod tests {
             let open: Vec<_> = manager.workspaces().into_iter().cloned().collect();
             assert_eq!(open.len(), workspaces);
             let entries = build_palette_entries(&open);
-            for query in ["", " ", "pane", "Switch", "zzzz"] {
+            for query in ["", " ", "pane", "Focus", "zzzz"] {
                 let shown = filter_palette(&entries, query);
-                let first_target = shown.iter().position(|e| {
-                    e.title.starts_with("Switch Workspace") || e.title.starts_with("Focus Pane")
-                });
+                let first_target = shown.iter().position(|e| e.title.starts_with("Focus Pane"));
                 let mut previous = None;
                 let got: Vec<_> = shown
                     .iter()
@@ -1148,9 +1145,7 @@ mod tests {
                 let mut want = Vec::new();
                 if query.is_empty() {
                     want.push(("Commands", shown[0].title.as_str()));
-                    want.extend(
-                        first_target.map(|i| ("Workspaces and panes", shown[i].title.as_str())),
-                    );
+                    want.extend(first_target.map(|i| ("Panes", shown[i].title.as_str())));
                 }
                 assert_eq!(got, want, "{workspaces} workspaces, query {query:?}");
             }
@@ -1180,18 +1175,17 @@ mod tests {
 
     #[test]
     fn a_heading_opens_each_group_of_the_unsearched_list() {
-        let workspace = PaletteAction::FocusWorkspace(1);
+        let other = PaletteAction::FocusPane(2, 3);
         let pane = PaletteAction::FocusPane(1, 2);
-        let (new, close) = (PaletteAction::NewWorkspace, PaletteAction::ClosePane);
-        let (cmds, targets) = (Some("Commands"), Some("Workspaces and panes"));
+        let (new, close) = (PaletteAction::NewPane, PaletteAction::ClosePane);
+        let (cmds, targets) = (Some("Commands"), Some("Panes"));
         for (previous, action, heading) in [
             (None, &new, cmds),
             (Some(&new), &close, None),
-            (Some(&close), &workspace, targets),
             (Some(&close), &pane, targets),
-            (Some(&workspace), &pane, None),
-            (Some(&pane), &workspace, None),
-            (None, &workspace, targets),
+            (Some(&other), &pane, None),
+            (Some(&pane), &other, None),
+            (None, &other, targets),
         ] {
             assert_eq!(palette_heading("", previous, action), heading, "{action:?}");
             for query in ["a", " ", "split"] {

@@ -1,8 +1,8 @@
-use arvine_mux::workspace::{PaneId, Workspace, WorkspaceId};
+use arvine_mux::workspace::{clean_workspace_name, PaneId, Workspace, WorkspaceId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
-    NewWorkspace,
+    NewPane,
     NewWorktree,
     SplitRight,
     SplitDown,
@@ -17,7 +17,6 @@ pub enum PaletteAction {
     NextUnread,
     CopyBuffer,
     ScrollBottom,
-    FocusWorkspace(WorkspaceId),
     FocusPane(WorkspaceId, PaneId),
 }
 
@@ -30,18 +29,18 @@ pub struct PaletteEntry {
 }
 
 /// Build the full Command Palette catalog including static actions and live
-/// workspace/pane jump targets.
+/// pane jump targets.
 pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
     let mut items = vec![
         PaletteEntry {
-            title: "New Workspace".into(),
-            subtitle: "Create a fresh workspace in current directory".into(),
+            title: "New Pane".into(),
+            subtitle: "Open a pane in the focused pane's folder".into(),
             shortcut: Some("Ctrl+Shift+N"),
-            action: PaletteAction::NewWorkspace,
+            action: PaletteAction::NewPane,
         },
         PaletteEntry {
             title: "New Isolated Git Worktree".into(),
-            subtitle: "Allocate sibling git worktree branch + workspace".into(),
+            subtitle: "Open a pane on a new git worktree branch".into(),
             shortcut: None,
             action: PaletteAction::NewWorktree,
         },
@@ -58,8 +57,8 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
             action: PaletteAction::SplitDown,
         },
         PaletteEntry {
-            title: "Toggle Workspace Barn".into(),
-            subtitle: "Open in-memory shared scratchpad drawer".into(),
+            title: "Toggle Barn".into(),
+            subtitle: "Show or hide the shared notes".into(),
             shortcut: Some("Ctrl+Shift+B"),
             action: PaletteAction::ToggleBarn,
         },
@@ -83,7 +82,7 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             title: "Toggle Broadcast Sync Input".into(),
-            subtitle: "Type simultaneously into every pane in the active workspace".into(),
+            subtitle: "Type into every pane of this split at once".into(),
             shortcut: Some("Ctrl+Shift+S"),
             action: PaletteAction::ToggleSync,
         },
@@ -119,29 +118,33 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             title: "Close Active Pane".into(),
-            subtitle: "Close active pane (or workspace if last pane)".into(),
+            subtitle: "Close the focused pane".into(),
             shortcut: Some("Ctrl+Shift+W"),
             action: PaletteAction::ClosePane,
         },
     ];
 
     for ws in workspaces {
-        let branch = ws
-            .git
-            .as_ref()
-            .and_then(|g| g.branch.as_deref())
-            .or(ws.worktree_branch.as_deref())
-            .unwrap_or("local");
-        items.push(PaletteEntry {
-            title: format!("Switch Workspace: {}", ws.name),
-            subtitle: format!("ws {} · {branch} · {} pane(s)", ws.id, ws.panes.len()),
-            shortcut: None,
-            action: PaletteAction::FocusWorkspace(ws.id),
-        });
         for pane in ws.panes.values() {
+            let folder = pane.cwd.file_name().unwrap_or(pane.cwd.as_os_str());
+            let folder = folder.to_string_lossy();
+            let mut subtitle = folder.to_string();
+            // The git facts are those of the holder's folder: a pane elsewhere has none.
+            let branch = ws
+                .git
+                .as_ref()
+                .map_or(ws.worktree_branch.as_deref(), |g| g.branch.as_deref());
+            if let Some(branch) = branch.filter(|_| pane.cwd == ws.cwd) {
+                subtitle = format!("{subtitle} · {branch}");
+            }
+            // A name the folder does not show, such as one set from the command line.
+            // "workspace" is the stand-in for a missing name.
+            if ws.name != "workspace" && clean_workspace_name(&folder).as_ref() != Some(&ws.name) {
+                subtitle = format!("{subtitle} · {}", ws.name);
+            }
             items.push(PaletteEntry {
-                title: format!("Focus Pane {}: {}", pane.id, pane.title),
-                subtitle: format!("workspace {} ({})", ws.id, ws.name),
+                title: format!("Focus Pane {}: {}", pane.id, pane.label()),
+                subtitle,
                 shortcut: None,
                 action: PaletteAction::FocusPane(ws.id, pane.id),
             });

@@ -102,15 +102,15 @@ fn palette_catalog_and_fuzzy_scoring_cover_static_actions_and_dynamic_targets() 
     let workspaces: Vec<_> = mgr.workspaces().into_iter().cloned().collect();
     let entries = build_palette_entries(&workspaces);
 
-    // 12 static actions + 1 workspace + 2 panes = 15 entries (> 12).
+    // The static actions and 2 panes (> 12).
     assert!(
         entries.len() > 12,
-        "expected > 12 palette entries with an active workspace, got {}",
+        "expected > 12 palette entries with open panes, got {}",
         entries.len()
     );
     assert!(entries
         .iter()
-        .any(|e| e.action == PaletteAction::FocusWorkspace(ws1)));
+        .any(|e| e.action == PaletteAction::FocusPane(ws1, p1)));
     assert!(entries
         .iter()
         .any(|e| e.action == PaletteAction::FocusPane(ws1, p2)));

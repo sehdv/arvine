@@ -343,11 +343,11 @@ fn command_palette_fuzzy_ranks_actions_and_live_workspaces() {
     assert!(!glass.is_empty());
     assert_eq!(glass[0].action, PaletteAction::ToggleGlass);
 
-    // Dynamic workspace jump target is searchable.
+    // Dynamic pane jump target is searchable.
     let billing = filter_palette(&entries, "billing");
     assert!(billing
         .iter()
-        .any(|e| e.action == PaletteAction::FocusWorkspace(ws_id)));
+        .any(|e| matches!(e.action, PaletteAction::FocusPane(w, _) if w == ws_id)));
 
     // Unmatched gibberish returns empty cleanly.
     assert!(filter_palette(&entries, "zzzzqqqqxxxx").is_empty());
