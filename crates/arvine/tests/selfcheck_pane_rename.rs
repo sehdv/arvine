@@ -55,7 +55,7 @@ fn a_closed_pane_ends_the_edit_and_lets_the_key_through() {
 fn the_open_field_takes_keys_before_the_terminal() {
     let src = source("mod.rs");
     let keys = between(&src, "fnhandle_key_down(", "fnrender(");
-    let field = keys.find("ifself.rename_key(event,window,cx){return;}");
+    let field = keys.find("self.rename_key(event,window,cx){return;}");
     let typed = keys.find("self.worktree_input_key(");
     assert!(field.expect("rename_key") < typed.expect("worktree input"));
 }
