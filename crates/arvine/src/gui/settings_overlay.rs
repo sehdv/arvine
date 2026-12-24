@@ -1,70 +1,115 @@
 use std::time::Instant;
 
 use arvine_mux::review::{PendingReview, ReviewMode};
-use gpui::{div, prelude::*, px, Context, MouseButton, Window};
+use gpui::{div, prelude::*, px, Context, Keystroke, MouseButton, Window};
 
-use super::sheen::{scroll_sheen, sheen};
+use super::settings_rows::{rows, visible, Control, Page};
+use super::sheen::sheen;
 use crate::gui::{icons, panels, tooltips, ArvineView, STATUS_BAR_PX};
-use crate::shortcuts::{leader_hint, leader_live};
-use crate::terminal_input::AppShortcut;
+use crate::shortcuts::{is_leader, leader_action, leader_hint, leader_live};
+use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
 use crate::theme::{save_ui_prefs, Appearance, GlassStyle, Radius, Space, Theme};
 
-/// Selectable row with a state dot; the house toggle.
-fn mode_row(
+/// One choice of a segmented control; the caller attaches the click.
+fn segment(
     t: Theme,
     id: &'static str,
-    icon: &'static str,
     label: &'static str,
     active: bool,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .w_full()
-        .px(Space::sm())
-        .py(px(6.))
-        .rounded(Radius::md())
-        .bg(if active {
-            t.bg_card_active()
+        .px(px(12.))
+        .py(px(3.))
+        .rounded(Radius::pill())
+        .when(active, |el| el.bg(t.bg_card_active()))
+        .text_xs()
+        .text_color(if active {
+            t.text_primary()
         } else {
-            t.bg_card()
+            t.text_muted()
         })
-        .border_1()
-        .border_color(if active { t.border_focus() } else { t.border() })
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
         .cursor_pointer()
-        .hover(|s| s.bg(t.bg_card_active()))
+        .hover(|s| s.text_color(t.text_primary()))
+        .child(label)
+}
+
+fn segmented(t: Theme, segments: [gpui::Stateful<gpui::Div>; 3]) -> gpui::Div {
+    div()
+        .flex()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(Radius::pill())
+        .border_1()
+        .border_color(t.border())
+        .bg(t.bg_card())
+        .children(segments)
+}
+
+/// An on/off switch; the caller attaches the click.
+fn toggle(t: Theme, id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(px(34.))
+        .h(px(20.))
+        .px(px(2.))
+        .rounded(Radius::pill())
+        .border_1()
+        .border_color(if on { t.border_focus() } else { t.border() })
+        .bg(if on { t.bg_card_active() } else { t.bg_card() })
+        .flex()
+        .items_center()
+        .when(on, |el| el.justify_end())
+        .cursor_pointer()
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(Space::sm())
-                .child(icons::icon(icon, 12., t.icon()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_xs()
-                        .text_color(if active {
-                            t.text_primary()
-                        } else {
-                            t.text_secondary()
-                        })
-                        .child(label),
-                ),
-        )
-        .child(
-            div()
-                .w(px(7.))
-                .h(px(7.))
+                .w(px(14.))
+                .h(px(14.))
                 .rounded(Radius::pill())
-                .bg(if active { t.text_primary() } else { t.border() }),
+                .bg(if on { t.text_primary() } else { t.text_muted() }),
         )
+}
+
+/// What a key pressed while the settings window is open does.
+#[derive(Debug, PartialEq, Eq)]
+enum WindowKey {
+    /// Left to the usual shortcuts and leader.
+    Pass,
+    Swallow,
+    Erase,
+    Type(String),
+}
+
+/// Nothing that would write to a pane passes, a paste included.
+fn window_key(ks: &Keystroke, armed: bool) -> WindowKey {
+    let m = ks.modifiers;
+    let leader = is_leader(&ks.key, m.control, m.shift, m.alt);
+    if armed {
+        // A second leader sends a NUL to the pane.
+        return if leader || leader_action(&ks.key) == Some(AppShortcut::PasteClipboard) {
+            WindowKey::Swallow
+        } else {
+            WindowKey::Pass
+        };
+    }
+    if leader {
+        return WindowKey::Pass;
+    }
+    // The search gets the text the pane would have got, AltGr and all.
+    let sent = map_keystroke(&ks.key, ks.key_char.as_deref(), m.control, m.shift, m.alt);
+    let text = match sent {
+        InputAction::Shortcut(AppShortcut::PasteClipboard) => return WindowKey::Swallow,
+        InputAction::Shortcut(_) => return WindowKey::Pass,
+        InputAction::WritePty(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+        InputAction::Ignore => String::new(),
+    };
+    if !text.is_empty() && !text.chars().any(char::is_control) {
+        WindowKey::Type(text)
+    } else if ks.key.eq_ignore_ascii_case("backspace") {
+        WindowKey::Erase
+    } else {
+        WindowKey::Swallow
+    }
 }
 
 /// Forces the OS window to the chosen appearance and resolves the theme against it.
@@ -74,91 +119,53 @@ pub(super) fn apply_appearance(theme: &mut Theme, cx: &mut gpui::App) {
 }
 
 impl ArvineView {
+    /// Every way of opening the window goes through here: it starts at Appearance, unsearched.
+    pub(super) fn toggle_view_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_view_settings = !self.show_view_settings;
+        self.settings_page = Page::Appearance;
+        self.settings_query.clear();
+        cx.notify();
+    }
+
+    /// Takes the keys that belong to the open window; true when `ks` was one of them.
+    pub(super) fn settings_key(
+        &mut self,
+        ks: &Keystroke,
+        armed: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match window_key(ks, armed) {
+            WindowKey::Pass => return false,
+            WindowKey::Swallow => {}
+            WindowKey::Erase => {
+                self.settings_query.pop();
+            }
+            WindowKey::Type(text) => self.settings_query.push_str(&text),
+        }
+        self.leader_armed = None;
+        cx.notify();
+        true
+    }
+
+    pub(super) fn end_dragging_opacity(&mut self) {
+        if self.dragging_opacity {
+            self.dragging_opacity = false;
+            let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
+        }
+    }
+
+    pub(super) fn toggle_frosted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme.frosted = !self.theme.frosted;
+        window.set_background_appearance(self.theme.window_background());
+        let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
+        cx.notify();
+    }
+
     fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
         self.theme.appearance = appearance;
         apply_appearance(&mut self.theme, cx);
         let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
         cx.notify();
-    }
-
-    fn appearance_row(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let t = self.theme;
-        let choices = [
-            ("vs-dark", "Dark", Appearance::Dark),
-            ("vs-light", "Light", Appearance::Light),
-            ("vs-auto", "Auto", Appearance::Auto),
-        ];
-        let buttons = choices.map(|(id, label, appearance)| {
-            let active = t.appearance == appearance;
-            div()
-                .id(id)
-                .flex_1()
-                .py(px(3.))
-                .rounded(Radius::sm())
-                .bg(if active {
-                    t.bg_card_active()
-                } else {
-                    t.bg_card()
-                })
-                .border_1()
-                .border_color(if active { t.border_focus() } else { t.border() })
-                .flex()
-                .justify_center()
-                .text_xs()
-                .text_color(if active {
-                    t.text_primary()
-                } else {
-                    t.text_muted()
-                })
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| this.set_appearance(appearance, cx)),
-                )
-                .child(label)
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(Space::xs())
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(t.text_muted())
-                    .child("APPEARANCE"),
-            )
-            .child(div().flex().flex_row().gap(px(4.)).children(buttons))
-    }
-
-    fn edit_review_rows(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let t = self.theme;
-        let (next, keep) = (t.auto_advance, t.keep_history);
-        let next_row = mode_row(
-            t,
-            "vs-auto-advance",
-            icons::ARROW_RIGHT,
-            "Go to the next file after a decision",
-            next,
-        );
-        let keep_row = mode_row(t, "vs-history", icons::FILE_TEXT, "Keep history", keep);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(t.text_muted())
-                    .child("EDIT REVIEW"),
-            )
-            .child(next_row.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.set_edit_prefs(!next, keep, cx)),
-            ))
-            .child(keep_row.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.set_edit_prefs(next, !keep, cx)),
-            ))
     }
 
     pub(super) fn set_review_mode(&mut self, mode: ReviewMode, cx: &mut Context<Self>) {
@@ -253,8 +260,7 @@ impl ArvineView {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.show_view_settings = !this.show_view_settings;
-                                    cx.notify();
+                                    this.toggle_view_settings(cx);
                                 }),
                             )
                             .child(panels::render_layered_glass_icon(t, 16.0))
@@ -311,10 +317,134 @@ impl ArvineView {
             })
     }
 
-    fn view_section(&self, cx: &mut Context<Self>) -> gpui::Div {
+    /// The rows of the open page, or of every page that matches the search.
+    fn view_section(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
+        let t = self.theme;
+        let all = rows();
+        let shown = visible(&all, self.settings_page, &self.settings_query);
+        let last = shown.len().saturating_sub(1);
+        shown
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                div()
+                    .flex_shrink_0()
+                    .py(px(10.))
+                    .when(i < last, |el| el.border_b_1().border_color(t.border()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(24.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_color(t.text_primary()).child(row.title))
+                            .when(!row.detail.is_empty(), |el| {
+                                el.child(div().text_color(t.text_muted()).child(row.detail))
+                            }),
+                    )
+                    .child(div().flex_shrink_0().child(self.control(&row.control, cx)))
+            })
+            .collect()
+    }
+
+    fn control(&self, control: &Control, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        match control {
+            Control::Theme => {
+                let choices = [
+                    ("vs-dark", "Dark", Appearance::Dark),
+                    ("vs-light", "Light", Appearance::Light),
+                    ("vs-auto", "Auto", Appearance::Auto),
+                ];
+                let segments = choices.map(|(id, label, appearance)| {
+                    segment(t, id, label, t.appearance == appearance).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.set_appearance(appearance, cx)),
+                    )
+                });
+                segmented(t, segments).into_any_element()
+            }
+            Control::Surface => {
+                // Solid keeps the glass style, so that turning glass on again restores it.
+                let choices = [
+                    (
+                        "vs-frosted-liquid",
+                        "Frosted",
+                        Some(GlassStyle::FrostedLiquid),
+                    ),
+                    ("vs-liquid", "Liquid", Some(GlassStyle::Liquid)),
+                    ("vs-solid", "Solid", None),
+                ];
+                let segments = choices.map(|(id, label, style)| {
+                    let active = match style {
+                        Some(style) => t.frosted && t.glass_style == style,
+                        None => !t.frosted,
+                    };
+                    segment(t, id, label, active).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            let kept = this.theme.glass_style;
+                            this.set_glass_mode(style.is_some(), style.unwrap_or(kept), window, cx);
+                        }),
+                    )
+                });
+                segmented(t, segments).into_any_element()
+            }
+            Control::Opacity => self.opacity_control(cx).into_any_element(),
+            Control::ReviewMode => {
+                let choices = [
+                    ("vs-review-no", "No", ReviewMode::No),
+                    ("vs-review-light", "Light", ReviewMode::Light),
+                    ("vs-review-heavy", "Heavy", ReviewMode::Heavy),
+                ];
+                let segments = choices.map(|(id, label, mode)| {
+                    segment(t, id, label, t.review_mode == mode).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.set_review_mode(mode, cx)),
+                    )
+                });
+                segmented(t, segments).into_any_element()
+            }
+            Control::AutoAdvance => {
+                let (next, keep) = (t.auto_advance, t.keep_history);
+                toggle(t, "vs-auto-advance", next)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.set_edit_prefs(!next, keep, cx)),
+                    )
+                    .into_any_element()
+            }
+            Control::KeepHistory => {
+                let (next, keep) = (t.auto_advance, t.keep_history);
+                toggle(t, "vs-history", keep)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.set_edit_prefs(next, !keep, cx)),
+                    )
+                    .into_any_element()
+            }
+            Control::Keys(keys) => div()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(Radius::sm())
+                .bg(t.bg_base())
+                .border_1()
+                .border_color(t.border())
+                .font_family("Consolas")
+                .text_size(px(10.))
+                .text_color(t.text_muted())
+                .child(keys.clone())
+                .into_any_element(),
+        }
+    }
+
+    fn opacity_control(&self, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
         let current_pct = t.opacity_pct;
-        let appearance_row = self.appearance_row(cx);
 
         let thumb_pct = current_pct.min(100).div_ceil(2) * 2;
         let slider_steps = (0u8..=50).map(|step| {
@@ -368,111 +498,18 @@ impl ArvineView {
         });
 
         div()
+            .w(px(240.))
             .flex()
             .flex_col()
-            .gap(Space::md())
-            .child(appearance_row)
+            .gap(px(6.))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(Space::xs())
+                    .items_center()
+                    .gap(Space::sm())
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .text_color(t.text_muted())
-                            .child("SURFACE MATERIAL"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                mode_row(
-                                    t,
-                                    "vs-frosted-liquid",
-                                    icons::FROST,
-                                    "Frosted",
-                                    t.frosted && t.glass_style == GlassStyle::FrostedLiquid,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.set_glass_mode(
-                                            true,
-                                            GlassStyle::FrostedLiquid,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ),
-                            )
-                            .child(
-                                mode_row(
-                                    t,
-                                    "vs-liquid",
-                                    icons::GLASS,
-                                    "Liquid",
-                                    t.frosted && t.glass_style == GlassStyle::Liquid,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.set_glass_mode(true, GlassStyle::Liquid, window, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                mode_row(t, "vs-solid", icons::SOLID, "Solid", !t.frosted)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.set_glass_mode(
-                                                false,
-                                                this.theme.glass_style,
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(Space::xs())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(t.text_muted())
-                                    .child("OPACITY"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(Radius::sm())
-                                    .bg(t.bg_card())
-                                    .border_1()
-                                    .border_color(t.border())
-                                    .font_family("Consolas")
-                                    .text_size(px(10.))
-                                    .text_color(t.text_primary())
-                                    .child(format!("{current_pct}%")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
+                            .flex_1()
                             .px(Space::xs())
                             .py(px(2.))
                             .rounded(Radius::pill())
@@ -482,112 +519,216 @@ impl ArvineView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(0.))
                             .children(slider_steps),
                     )
-                    .child(div().flex().flex_row().gap(px(4.)).children(
-                        [20u8, 36, 60, 85].into_iter().map(|preset| {
-                            let active = current_pct == preset;
-                            div()
-                                .id(("vs-opacity-preset", usize::from(preset)))
-                                .flex_1()
-                                .py(px(3.))
-                                .rounded(Radius::sm())
-                                .bg(if active {
-                                    t.bg_card_active()
-                                } else {
-                                    t.bg_base()
-                                })
-                                .border_1()
-                                .border_color(if active { t.border_focus() } else { t.border() })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family("Consolas")
-                                .text_size(px(10.))
-                                .text_color(if active {
-                                    t.text_primary()
-                                } else {
-                                    t.text_muted()
-                                })
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_opacity_pct(preset, true, cx);
-                                    }),
-                                )
-                                .child(format!("{preset}%"))
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .flex()
+                            .justify_end()
+                            .font_family("Consolas")
+                            .text_size(px(10.))
+                            .text_color(t.text_primary())
+                            .child(format!("{current_pct}%")),
+                    ),
             )
+            .child(div().flex().flex_row().gap(px(4.)).children(
+                [20u8, 36, 60, 85].into_iter().map(|preset| {
+                    let active = current_pct == preset;
+                    div()
+                        .id(("vs-opacity-preset", usize::from(preset)))
+                        .flex_1()
+                        .py(px(3.))
+                        .rounded(Radius::pill())
+                        .bg(if active {
+                            t.bg_card_active()
+                        } else {
+                            t.bg_card()
+                        })
+                        .border_1()
+                        .border_color(if active { t.border_focus() } else { t.border() })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family("Consolas")
+                        .text_size(px(10.))
+                        .text_color(if active {
+                            t.text_primary()
+                        } else {
+                            t.text_muted()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_opacity_pct(preset, true, cx);
+                            }),
+                        )
+                        .child(format!("{preset}%"))
+                }),
+            ))
     }
 
     pub(super) fn render_view_settings_popover(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
+        let query = self.settings_query.clone();
+        let searching = !query.trim().is_empty();
+
+        let search = div()
+            .flex()
+            .items_center()
+            .gap(Space::sm())
+            .px(px(10.))
+            .py(px(5.))
+            .mb(Space::sm())
+            .rounded(Radius::pill())
+            .bg(t.bg_card())
+            .border_1()
+            .border_color(t.border_focus())
+            .child(icons::icon(icons::SEARCH, 13., t.icon()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_color(if query.is_empty() {
+                        t.text_muted()
+                    } else {
+                        t.text_primary()
+                    })
+                    .child(if query.is_empty() {
+                        "Search settings".to_string()
+                    } else {
+                        query
+                    }),
+            );
+        let pages = Page::ALL.map(|page| {
+            let open = !searching && self.settings_page == page;
+            div()
+                .id(page.label())
+                .flex()
+                .items_center()
+                .gap(Space::sm())
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(Radius::md())
+                .when(open, |el| el.bg(t.bg_card_active()))
+                .text_color(if open {
+                    t.text_primary()
+                } else {
+                    t.text_secondary()
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_card_active()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.settings_page = page;
+                        this.settings_query.clear();
+                        cx.notify();
+                    }),
+                )
+                .child(icons::icon(page.icon(), 14., t.icon()))
+                .child(page.label())
+        });
+        let title = if searching {
+            "Search results"
+        } else {
+            self.settings_page.label()
+        };
+        let close = div()
+            .id("view-settings-close")
+            .size(px(24.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(Radius::sm())
+            .cursor_pointer()
+            .hover(|s| s.bg(t.bg_card_active()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_view_settings = false;
+                    cx.notify();
+                }),
+            )
+            .child(icons::icon(icons::CLOSE, 14., t.icon()));
+        let found = self.view_section(cx);
+        let none = found.is_empty();
+        let list = div()
+            // Each page keeps its own scroll position.
+            .id(("settings-rows", self.settings_page as usize))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .children(found)
+            .when(none, |el| {
+                el.child(div().text_color(t.text_muted()).child("No settings match."))
+            });
+
         let card = div()
             .id("view-settings-popover")
             .occlude()
-            .w(px(228.))
-            // Shrinks and scrolls rather than leaving a short window.
+            .w(px(760.))
+            .h(px(520.))
+            // Shrinks rather than leaving a small window.
+            .max_w_full()
+            .max_h_full()
+            .min_w(px(0.))
             .min_h(px(0.))
-            .overflow_y_scroll()
-            .p(Space::md())
+            .overflow_hidden()
             .rounded(Radius::lg())
             .bg(t.bg_floating())
             .shadow_lg()
             .border_1()
             .border_color(t.border_focus())
             .flex()
-            .flex_col()
-            .gap(Space::md())
+            .text_xs()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(scroll_sheen(Radius::lg() - px(1.), t.light))
+            .child(sheen(Radius::lg() - px(1.), t.light))
             .child(
                 div()
-                    .pb(Space::xs())
-                    .border_b_1()
+                    .w(px(208.))
+                    .flex_shrink_0()
+                    .px(px(8.))
+                    .py(px(12.))
+                    .border_r_1()
                     .border_color(t.border())
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(search)
+                    .children(pages),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .px(px(24.))
+                    .py(px(20.))
+                    .flex()
+                    .flex_col()
                     .child(
                         div()
+                            .pb(Space::sm())
                             .flex()
-                            .flex_row()
                             .items_center()
-                            .gap(Space::xs())
-                            .child(panels::render_layered_glass_icon(t, 15.0))
+                            .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_primary())
-                                    .child("View Settings"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("view-settings-close")
-                            .px(Space::xs())
-                            .py(px(2.))
-                            .rounded(Radius::sm())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_view_settings = false;
-                                    cx.notify();
-                                }),
+                                    .child(title),
                             )
-                            .child(icons::icon(icons::CLOSE, 12., t.icon())),
-                    ),
-            )
-            .child(self.view_section(cx))
-            .child(self.edit_review_rows(cx));
+                            .child(close),
+                    )
+                    .child(list),
+            );
 
         div()
             .id("view-settings-backdrop")
@@ -597,21 +738,15 @@ impl ArvineView {
             .left(px(0.))
             .size_full()
             .flex()
-            .flex_col()
-            .justify_end()
-            .items_start()
-            .pl(Space::sm())
-            .pt(Space::sm())
-            .pb(px(STATUS_BAR_PX + 8.0))
+            .items_center()
+            .justify_center()
+            .p(px(12.))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.show_view_settings = false;
-                    if this.dragging_opacity {
-                        this.dragging_opacity = false;
-                        let _ = save_ui_prefs(&this.home, &this.theme.to_prefs());
-                    }
+                    this.end_dragging_opacity();
                     cx.notify();
                 }),
             )
@@ -652,6 +787,186 @@ mod tests {
                 .map(|p| ((*p).to_string(), FileVerdict::Approved))
                 .collect(),
         }
+    }
+
+    fn key(text: &'static str, key_char: Option<&str>) -> Keystroke {
+        let mut ks = Keystroke::parse(text).unwrap();
+        ks.key_char = key_char.map(str::to_string);
+        ks
+    }
+
+    #[test]
+    fn typing_edits_the_search() {
+        let table = [
+            ("a", Some("a"), WindowKey::Type("a".into())),
+            ("shift-a", Some("A"), WindowKey::Type("A".into())),
+            ("7", Some("7"), WindowKey::Type("7".into())),
+            ("e", Some("\u{e9}"), WindowKey::Type("\u{e9}".into())),
+            ("space", Some(" "), WindowKey::Type(" ".into())),
+            ("space", None, WindowKey::Type(" ".into())),
+            ("backspace", None, WindowKey::Erase),
+        ];
+        for (name, key_char, want) in table {
+            assert_eq!(window_key(&key(name, key_char), false), want, "{name}");
+        }
+    }
+
+    /// Whatever the terminal would be sent is typed, erased or dropped, never passed on.
+    #[test]
+    fn nothing_that_writes_to_a_pane_passes() {
+        let names = [
+            "enter",
+            "tab",
+            "up",
+            "down",
+            "left",
+            "right",
+            "home",
+            "end",
+            "delete",
+            "pageup",
+            "f5",
+            "ctrl-c",
+            "ctrl-d",
+            "ctrl-z",
+            "alt-b",
+            "ctrl-v",
+            "ctrl-shift-v",
+            "a",
+            "space",
+            "backspace",
+            "shift-enter",
+            "ctrl-backspace",
+        ];
+        for name in names {
+            let got = window_key(&key(name, None), false);
+            assert_ne!(got, WindowKey::Pass, "{name}");
+        }
+        // After the leader: a second leader is a NUL, and v pastes.
+        for name in ["ctrl-space", "v"] {
+            assert_eq!(
+                window_key(&key(name, None), true),
+                WindowKey::Swallow,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcuts_and_the_leader_still_run() {
+        for name in [
+            "ctrl-shift-n",
+            "ctrl-shift-p",
+            "ctrl-shift-w",
+            "ctrl-shift-t",
+            "ctrl-shift-c",
+            "ctrl-space",
+        ] {
+            assert_eq!(
+                window_key(&key(name, None), false),
+                WindowKey::Pass,
+                "{name}"
+            );
+        }
+        for name in ["h", "l", "i", "m"] {
+            assert_eq!(
+                window_key(&key(name, Some(name)), true),
+                WindowKey::Pass,
+                "{name}"
+            );
+        }
+    }
+
+    /// Every key with every modifier set, against what the terminal would have been sent.
+    #[test]
+    fn selfcheck_every_keystroke_types_passes_or_is_dropped() {
+        let names = [
+            "a",
+            "b",
+            "c",
+            "h",
+            "v",
+            "y",
+            "7",
+            "2",
+            "@",
+            "[",
+            "-",
+            "space",
+            "enter",
+            "tab",
+            "escape",
+            "backspace",
+            "delete",
+            "insert",
+            "up",
+            "pageup",
+            "f5",
+        ];
+        let chars = [
+            None,
+            Some(""),
+            Some("a"),
+            Some("A"),
+            Some(" "),
+            Some("@"),
+            Some("\u{e9}"),
+            Some("\u{65e5}\u{672c}"),
+            Some("\r"),
+            Some("\t"),
+            Some("\u{7f}"),
+        ];
+        let mut cases = 0;
+        for name in names {
+            for bits in 0..8u8 {
+                for key_char in chars {
+                    for armed in [false, true] {
+                        let mut ks = key("a", key_char);
+                        ks.key = name.to_string();
+                        ks.modifiers.control = bits & 1 != 0;
+                        ks.modifiers.shift = bits & 2 != 0;
+                        ks.modifiers.alt = bits & 4 != 0;
+                        let m = ks.modifiers;
+                        let got = window_key(&ks, armed);
+                        let case = format!("{name} {bits} {key_char:?} {armed}: {got:?}");
+                        cases += 1;
+                        let leader = is_leader(name, m.control, m.shift, m.alt);
+                        let paste = Some(AppShortcut::PasteClipboard);
+                        if armed {
+                            let writes = leader || leader_action(name) == paste;
+                            assert_eq!(got == WindowKey::Swallow, writes, "{case}");
+                            assert_eq!(got == WindowKey::Pass, !writes, "{case}");
+                            continue;
+                        }
+                        if let WindowKey::Type(text) = &got {
+                            assert!(!text.is_empty(), "{case}");
+                            assert!(!text.chars().any(char::is_control), "{case}");
+                        }
+                        let sent = map_keystroke(name, key_char, m.control, m.shift, m.alt);
+                        match sent {
+                            _ if leader => assert_eq!(got, WindowKey::Pass, "{case}"),
+                            InputAction::Shortcut(s) => {
+                                assert_eq!(got == WindowKey::Pass, Some(s) != paste, "{case}")
+                            }
+                            InputAction::WritePty(bytes) => {
+                                assert_ne!(got, WindowKey::Pass, "{case}");
+                                // Text the terminal would get as typed, the search gets.
+                                let typed = key_char.filter(|c| {
+                                    !c.is_empty()
+                                        && c.as_bytes() == bytes
+                                        && !c.chars().any(char::is_control)
+                                });
+                                if let Some(c) = typed {
+                                    assert_eq!(got, WindowKey::Type(c.to_string()), "{case}");
+                                }
+                            }
+                            InputAction::Ignore => assert_ne!(got, WindowKey::Pass, "{case}"),
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 21 * 8 * 11 * 2);
     }
 
     #[test]

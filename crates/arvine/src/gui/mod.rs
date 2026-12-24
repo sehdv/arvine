@@ -62,7 +62,7 @@ use crate::palette::{
 use crate::refresh::git_refresh_due;
 use crate::shortcuts::{is_leader, leader_action, leader_live};
 use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
-use crate::theme::{load_ui_prefs, save_ui_prefs, Radius, Space, Theme, UiPrefs};
+use crate::theme::{load_ui_prefs, Radius, Space, Theme, UiPrefs};
 
 /// Menubar height in px; matches gui/menu.rs.
 const MENUBAR_PX: f32 = 36.0;
@@ -97,6 +97,8 @@ pub(super) struct ArvineView {
     pub(super) show_sidebar: bool,
     sidebar_hover: bool,
     pub(super) show_view_settings: bool,
+    settings_page: settings_rows::Page,
+    settings_query: String,
     pub(super) dragging_opacity: bool,
     pub(super) sync_input: bool,
     pub(super) zen_mode: bool,
@@ -272,6 +274,8 @@ impl ArvineView {
             show_sidebar: false,
             sidebar_hover: false,
             show_view_settings: false,
+            settings_page: settings_rows::Page::Appearance,
+            settings_query: String::new(),
             dragging_opacity: false,
             sync_input: false,
             zen_mode: false,
@@ -562,13 +566,6 @@ impl ArvineView {
         self.show_palette = !self.show_palette;
         self.palette_query.clear();
         self.palette_selected = 0;
-        cx.notify();
-    }
-
-    pub(super) fn toggle_frosted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme.frosted = !self.theme.frosted;
-        window.set_background_appearance(self.theme.window_background());
-        let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
         cx.notify();
     }
 
@@ -916,7 +913,8 @@ impl ArvineView {
         if self.approval_key(event, window, cx) {
             return; // a pending agent launch captures every key
         }
-        if self.peek_key(event, window, cx) {
+        // Behind the settings window a half-typed reason or name waits, and gets no keys.
+        if !self.show_view_settings && self.peek_key(event, window, cx) {
             return; // the deny reason never reaches the terminal
         }
         let armed = leader_live(self.leader_armed, Instant::now());
@@ -934,7 +932,7 @@ impl ArvineView {
             self.handle_palette_key(event, window, cx);
             return;
         }
-        if self.rename_key(event, window, cx) {
+        if !self.show_view_settings && self.rename_key(event, window, cx) {
             return;
         }
         if self.worktree_input_key(event, window, cx) {
@@ -952,10 +950,7 @@ impl ArvineView {
 
             if self.show_view_settings {
                 self.show_view_settings = false;
-                if self.dragging_opacity {
-                    self.dragging_opacity = false;
-                    let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
-                }
+                self.end_dragging_opacity();
                 cx.notify();
                 return;
             }
@@ -974,7 +969,11 @@ impl ArvineView {
         let ks = &event.keystroke;
         let m = ks.modifiers;
         let leader = is_leader(&ks.key, m.control, m.shift, m.alt);
-        if armed && self.leader_armed.is_some() {
+        let armed = armed && self.leader_armed.is_some();
+        if self.show_view_settings && self.settings_key(ks, armed, cx) {
+            return; // typing goes to the search, never to a pane
+        }
+        if armed {
             self.leader_armed = None;
             if leader {
                 self.mouse.selection = None;
@@ -1415,20 +1414,14 @@ impl Render for ArvineView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
-                    if this.dragging_opacity {
-                        this.dragging_opacity = false;
-                        let _ = save_ui_prefs(&this.home, &this.theme.to_prefs());
-                    }
+                    this.end_dragging_opacity();
                     this.end_divider_drag();
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
-                    if this.dragging_opacity {
-                        this.dragging_opacity = false;
-                        let _ = save_ui_prefs(&this.home, &this.theme.to_prefs());
-                    }
+                    this.end_dragging_opacity();
                     this.end_divider_drag();
                 }),
             )
