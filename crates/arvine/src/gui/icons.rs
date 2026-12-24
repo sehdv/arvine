@@ -216,32 +216,67 @@ mod tests {
         assert_eq!(bytes[16..24], [0, 0, 0, 64, 0, 0, 0, 64]);
     }
 
-    /// Whether the font's format 4 `cmap` gives `c` a glyph.
-    fn font_maps(c: char) -> bool {
-        let font = TYPE_FONT_BYTES;
-        let word = |at: usize| u16::from_be_bytes([font[at], font[at + 1]]);
-        let long = |at: usize| usize::from(word(at)) << 16 | usize::from(word(at + 2));
-        let cmap = (0..usize::from(word(4)))
+    fn word(at: usize) -> u16 {
+        u16::from_be_bytes([TYPE_FONT_BYTES[at], TYPE_FONT_BYTES[at + 1]])
+    }
+
+    fn long(at: usize) -> usize {
+        usize::from(word(at)) << 16 | usize::from(word(at + 2))
+    }
+
+    /// Where the font's `tag` table starts.
+    fn table(tag: &[u8; 4]) -> usize {
+        (0..usize::from(word(4)))
             .map(|i| 12 + 16 * i)
-            .find(|&record| font[record..].starts_with(b"cmap"))
+            .find(|&record| TYPE_FONT_BYTES[record..].starts_with(tag))
             .map(|record| long(record + 8))
-            .expect("cmap table");
-        let map = (0..usize::from(word(cmap + 2)))
-            .map(|i| cmap + long(cmap + 8 + 8 * i))
-            .find(|&at| word(at) == 4)
-            .expect("format 4 subtable");
+            .expect("font table")
+    }
+
+    /// The glyph the font's format 4 `cmap` subtables give `c`, which must agree; 0 for none.
+    fn glyph_of(c: char) -> u16 {
+        let cmap = table(b"cmap");
         let c = u16::try_from(c).expect("basic plane");
-        // Four parallel arrays of `len` bytes each: end, start, delta, range offset.
-        let len = usize::from(word(map + 6));
-        (0..len).step_by(2).any(|i| {
-            let (end, start) = (word(map + 14 + i), word(map + 16 + len + i));
-            let at = map + 16 + 3 * len + i;
-            (start..=end).contains(&c)
-                && match usize::from(word(at)) {
-                    0 => c.wrapping_add(word(map + 16 + 2 * len + i)) != 0,
-                    offset => word(at + offset + 2 * usize::from(c - start)) != 0,
-                }
-        })
+        let mut glyphs = (0..usize::from(word(cmap + 2)))
+            .map(|i| cmap + long(cmap + 8 + 8 * i))
+            .filter(|&map| word(map) == 4)
+            .map(|map| {
+                // Four parallel arrays of `len` bytes each: end, start, delta, range offset.
+                let len = usize::from(word(map + 6));
+                let found = (0..len).step_by(2).find_map(|i| {
+                    let (end, start) = (word(map + 14 + i), word(map + 16 + len + i));
+                    let delta = word(map + 16 + 2 * len + i);
+                    let at = map + 16 + 3 * len + i;
+                    (start..=end)
+                        .contains(&c)
+                        .then(|| match usize::from(word(at)) {
+                            0 => c.wrapping_add(delta),
+                            offset => match word(at + offset + 2 * usize::from(c - start)) {
+                                0 => 0,
+                                glyph => glyph.wrapping_add(delta),
+                            },
+                        })
+                });
+                found.unwrap_or(0)
+            });
+        let glyph = glyphs.next().expect("format 4 subtable");
+        assert!(glyphs.all(|other| other == glyph), "U+{c:04X} differs");
+        glyph
+    }
+
+    /// A glyph's advance in `hmtx`; glyphs past the last record share its width.
+    fn advance(glyph: u16) -> u16 {
+        let last = word(table(b"hhea") + 34) - 1;
+        word(table(b"hmtx") + 4 * usize::from(glyph.min(last)))
+    }
+
+    #[test]
+    fn the_space_has_a_glyph_with_a_width() {
+        // Windows takes the tab stop from the space of a run's first font; at 0 the layout
+        // fails and the symbol is blank.
+        let space = glyph_of(' ');
+        assert_ne!(space, 0, "the font does not map the space");
+        assert!(advance(space) > 0);
     }
 
     #[test]
@@ -255,16 +290,16 @@ mod tests {
             let ((kind, key), (glyph, ..)) = type_row(line).expect(line);
             assert!(matches!(kind, "default" | "name" | "ext"), "{line}");
             assert_eq!(key, key.to_ascii_lowercase(), "{line}");
-            assert!(font_maps(glyph), "{line}");
+            assert_ne!(glyph_of(glyph), 0, "{line}");
         }
         assert_eq!(
             TYPES.len(),
             TYPE_TABLE.lines().count(),
             "a key is listed twice"
         );
-        assert!(!font_maps('\u{e100}'), "the cmap check accepts anything");
+        assert_eq!(glyph_of('\u{e100}'), 0, "the cmap check accepts anything");
         // gpui's macOS and Linux text systems do not load a font that has no `m`.
-        assert!(font_maps('m'));
+        assert_ne!(glyph_of('m'), 0);
         let family: Vec<u8> = TYPE_FAMILY
             .encode_utf16()
             .flat_map(u16::to_be_bytes)
