@@ -24,6 +24,7 @@ mod rename;
 mod resize;
 mod ring;
 mod settings_overlay;
+mod settings_rows;
 mod sheen;
 mod terminal_element;
 mod tooltips;
