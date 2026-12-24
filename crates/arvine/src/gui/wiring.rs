@@ -1,7 +1,7 @@
 //! Connects the Code Peek workspace to the app: state, background work, keys.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,17 +12,40 @@ use gpui::{div, prelude::*, px, AnyView, App, Context, KeyDownEvent, MouseButton
 
 use super::code_peek::{self, run_job, Action, CodePeekState, Done, Job, PeekTab};
 use super::diff_view::{DiffLineKind, ParsedDiffLine};
+use super::edits::{Edits, Opened, PeekView};
+use super::edits_diff::DiffView;
 use super::icons;
 use super::pane_io::GuiPaneIo;
+use super::pr_list::PrList;
 use super::ArvineView;
-use crate::theme::{Radius, Space, Theme};
+use crate::theme::{Radius, Space, Theme, UiPrefs};
 
-#[derive(Default)]
 pub(super) struct Wiring {
     pub code_peek: CodePeekState,
     pub tab: PeekTab,
+    pub edits: Edits,
+    pub pr_list: PrList,
     /// Reviews already announced.
     seen_reviews: HashSet<u64>,
+}
+
+impl Wiring {
+    pub fn new(home: &Path, prefs: UiPrefs) -> Self {
+        Self {
+            code_peek: CodePeekState::default(),
+            tab: PeekTab::default(),
+            edits: Edits::new(home, prefs),
+            pr_list: PrList::default(),
+            seen_reviews: HashSet::new(),
+        }
+    }
+
+    pub fn diff_of(&mut self, view: PeekView) -> &mut DiffView {
+        match view {
+            PeekView::Edits => &mut self.edits.diff,
+            PeekView::Pr => &mut self.pr_list.view,
+        }
+    }
 }
 
 pub(super) fn changed_lines(lines: &[ParsedDiffLine]) -> Rc<Vec<ParsedDiffLine>> {
@@ -56,29 +79,51 @@ pub(super) fn peek_tip(
     }
 }
 
+/// The action picks a held file, so a pull request's file gives way to it.
+fn selects(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Select(_) | Action::Approve(_) | Action::Deny(_)
+    )
+}
+
 impl ArvineView {
     /// A prompt that is off screen must not swallow keys. Called from render.
     pub(super) fn sync_pages(&mut self) {
         let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         self.wiring.tab.follow(mgr.active_workspace_id());
         drop(mgr);
-        if !self.wiring.tab.shown() {
+        if !self.wiring.tab.shown() || self.wiring.edits.view != PeekView::Pr {
             self.wiring.code_peek.reason = None;
         }
     }
 
-    /// Opens or focuses Code Peek, on the review it showed last or else the oldest.
+    /// Opens or focuses Code Peek on the agents' edits.
     pub(super) fn open_peek(&mut self, cx: &mut Context<Self>) {
-        let (active, id) = {
+        let active = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let last = self.wiring.code_peek.review_id;
-            let last = last.filter(|id| mgr.review(*id).is_some());
-            let id = last.or_else(|| mgr.reviews().next().map(|r| r.id));
-            (mgr.active_workspace_id(), id)
+            mgr.active_workspace_id()
         };
         self.wiring.tab.open(active);
         self.overview_hover = false;
         self.rename_edit = None;
+        self.open_edits(cx);
+    }
+
+    /// Switches to the PR view: on the pull request's file it showed, else on the review it showed
+    /// last or the oldest.
+    pub(super) fn open_held(&mut self, cx: &mut Context<Self>) {
+        self.wiring.edits.opened(Opened::Review);
+        if self.wiring.pr_list.selected.is_some() {
+            cx.notify();
+            return;
+        }
+        let id = {
+            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            let last = self.wiring.code_peek.review_id;
+            let last = last.filter(|id| mgr.review(*id).is_some());
+            last.or_else(|| mgr.reviews().next().map(|r| r.id))
+        };
         if let Some(id) = id {
             self.open_review(id, cx);
         }
@@ -98,6 +143,8 @@ impl ArvineView {
             (mgr.active_workspace_id(), mgr.review(id).cloned())
         };
         let Some(review) = review else { return };
+        self.wiring.edits.opened(Opened::Review);
+        self.wiring.pr_list.deselect();
         self.wiring.tab.open(active);
         self.overview_hover = false;
         if self.wiring.code_peek.review_id != Some(id) {
@@ -113,6 +160,9 @@ impl ArvineView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if selects(&action) {
+            self.wiring.pr_list.deselect();
+        }
         let job = {
             let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             self.wiring.code_peek.handle(&mut mgr, action, &self.home)
@@ -156,7 +206,8 @@ impl ArvineView {
         .detach();
     }
 
-    /// True while the deny reason input owns the keyboard.
+    /// True if the key was for Code Peek: the deny reason input owns the keyboard, and the Edits
+    /// view has keys of its own.
     pub(super) fn peek_key(
         &mut self,
         event: &KeyDownEvent,
@@ -165,7 +216,7 @@ impl ArvineView {
     ) -> bool {
         self.sync_pages();
         if self.wiring.code_peek.reason.is_none() {
-            return false;
+            return self.edits_key(event, cx);
         }
         let ks = &event.keystroke;
         let (ctrl, alt) = (ks.modifiers.control, ks.modifiers.alt);
@@ -193,6 +244,8 @@ impl ArvineView {
                 let body = format!("Review #{id}: {files} file(s) await approval");
                 // The pane may be gone already; the review stays listed in the Overview.
                 let _ = mgr.notify_pane(ws, pane, Some("review".to_string()), body);
+                self.wiring.edits.opened(Opened::NewReview);
+                self.wiring.pr_list.deselect();
                 changed = true;
             }
         }
@@ -210,7 +263,7 @@ impl ArvineView {
             self._runtime.spawn_blocking(move || {
                 if let Ok(worktrees) = list_worktrees(&cwd) {
                     let mut mgr = manager.lock().unwrap_or_else(|e| e.into_inner());
-                    mgr.set_workspace_worktrees(id, worktrees);
+                    mgr.set_workspace_worktrees(id, &cwd, worktrees);
                 }
             });
         }
@@ -257,5 +310,30 @@ impl ArvineView {
                     )
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_actions_on_one_held_file_select_it() {
+        let path = || "a".to_string();
+        for action in [
+            Action::Select(path()),
+            Action::Approve(path()),
+            Action::Deny(path()),
+        ] {
+            assert!(selects(&action), "{action:?}");
+        }
+        for action in [
+            Action::SubmitReason,
+            Action::CancelReason,
+            Action::AcceptAll,
+            Action::Retry,
+        ] {
+            assert!(!selects(&action), "{action:?}");
+        }
     }
 }

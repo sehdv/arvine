@@ -336,6 +336,7 @@ pub fn worktree_status(path: &Path) -> Result<WorktreeStatus, String> {
             "diff",
             "HEAD",
             "--numstat",
+            "-l1000",
             "--no-ext-diff",
             "--no-relative",
         ],
@@ -457,6 +458,8 @@ pub struct PullRequestInfo {
     pub is_draft: bool,
     pub review_decision: Option<String>,
     pub checks_state: CheckState,
+    #[serde(default)]
+    pub changed_files: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -475,6 +478,8 @@ struct GhPrRow {
     review_decision: Option<String>,
     #[serde(default)]
     status_check_rollup: Option<Vec<GhCheckRow>>,
+    #[serde(default)]
+    changed_files: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -521,6 +526,7 @@ pub fn parse_pull_requests_json(raw: &str) -> Result<Vec<PullRequestInfo>, Strin
                 is_draft: r.is_draft,
                 review_decision: r.review_decision.filter(|s| !s.is_empty()),
                 checks_state,
+                changed_files: r.changed_files,
             }
         })
         .collect())
@@ -532,7 +538,7 @@ pub fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Out
 }
 
 /// As above, keeping at most `cap` bytes of each pipe; the rest is read and thrown away.
-fn output_capped(cmd: &mut Command, limit: Duration, cap: u64) -> io::Result<Output> {
+pub(crate) fn output_capped(cmd: &mut Command, limit: Duration, cap: u64) -> io::Result<Output> {
     // Pipes are drained on threads so a full pipe cannot stall the child.
     fn drain(mut pipe: impl Read + Send + 'static, cap: u64) -> Receiver<io::Result<Vec<u8>>> {
         let (tx, rx) = mpsc::channel();
@@ -588,11 +594,14 @@ pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
         "--limit",
         "20",
         "--json",
-        "number,title,state,url,headRefName,headRefOid,isDraft,reviewDecision,statusCheckRollup",
+        "number,title,state,url,headRefName,headRefOid,isDraft,reviewDecision,statusCheckRollup,changedFiles",
     ]);
     let out = match output_with_timeout(&mut gh, Duration::from_secs(20)) {
         Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // A deleted `cwd` is "not found" too, and is not gh's fault.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && cwd.is_dir() => {
+            return Err("gh was not found".to_string())
+        }
         Err(e) => return Err(format!("failed to run gh: {e}")),
     };
     if !out.status.success() {
@@ -672,7 +681,7 @@ fn run_diff(cwd: &Path, has_head: bool, format: &[&str]) -> Result<String, Strin
     args.extend(["-c", "diff.suppressBlankEmpty=false", "diff"]);
     args.push(if has_head { "HEAD" } else { "--cached" });
     args.extend(["--no-color", "--no-ext-diff", "--no-relative"]);
-    args.extend(["--no-textconv", "--submodule=short"]);
+    args.extend(["--no-textconv", "--submodule=short", "-l1000"]);
     args.extend(format);
     run_git(cwd, &args)
 }

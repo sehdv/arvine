@@ -1,4 +1,4 @@
-//! `arvine hook`: post one agent tool-use event to the workspace barn.
+//! `arvine hook`: record the agent's file edits and post one tool-use event to the workspace barn.
 //!
 //! This is an agent hook, so it must never block or fail the agent: every path
 //! ends in exit status 0, nothing goes to stdout, and the input is never echoed.
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use arvine_mux::ipc::{IpcClient, IpcCommand};
 
-pub const MAX_STDIN_BYTES: u64 = 256 * 1024;
+pub const MAX_STDIN_BYTES: u64 = 64 * 1024 * 1024;
 const TOTAL_DEADLINE: Duration = Duration::from_millis(900);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -40,13 +40,19 @@ pub fn run<R: Read + Send + 'static>(
 ) -> Option<String> {
     let ws_id: u64 = workspace?.parse().ok()?;
     let pane_id: u64 = pane?.parse().ok()?;
-    let deadline = Instant::now() + TOTAL_DEADLINE;
-    let msg = |e: String| Some(format!("arvine hook: {e}"));
     let raw = match read_stdin_bounded(input, TOTAL_DEADLINE) {
         Ok(raw) => raw,
-        Err(e) => return msg(e),
+        Err(e) => return Some(format!("arvine hook: {e}")),
     };
-    let Some(event) = arvine_feed::parse_hook(&raw) else {
+    let not_recorded = crate::capture::run(home, ws_id, pane_id, &raw);
+    let not_posted = post(home, ws_id, pane_id, &raw);
+    not_recorded.or(not_posted)
+}
+
+fn post(home: &Path, ws_id: u64, pane_id: u64, raw: &str) -> Option<String> {
+    let deadline = Instant::now() + TOTAL_DEADLINE;
+    let msg = |e: String| Some(format!("arvine hook: {e}"));
+    let Some(event) = arvine_feed::parse_hook(raw) else {
         return msg("unrecognized hook input".to_string());
     };
     let client = match IpcClient::from_home(home) {

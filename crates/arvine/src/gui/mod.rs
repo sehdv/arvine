@@ -5,6 +5,9 @@ mod code_peek_diff;
 mod code_peek_view;
 pub mod cwd;
 mod diff_view;
+mod edits;
+mod edits_diff;
+mod edits_rail;
 pub mod feed_view;
 mod icons;
 mod menu;
@@ -16,6 +19,7 @@ mod pane_header;
 mod pane_io;
 mod panels;
 mod pr_diffs;
+mod pr_list;
 mod rename;
 mod resize;
 mod ring;
@@ -147,7 +151,7 @@ impl ArvineView {
         let (ws_id, pane_id) = mgr.create_workspace(ws_name, cwd.clone());
         mgr.set_review_mode(prefs.review_mode);
         if let Ok(git) = inspect_git(&cwd) {
-            mgr.set_workspace_git(ws_id, git);
+            mgr.set_workspace_git(ws_id, &cwd, git);
         }
 
         let mut ptys = BTreeMap::new();
@@ -205,6 +209,7 @@ impl ArvineView {
                 .await;
             let keep_going = view
                 .update(cx, |this, cx| {
+                    this.poll_edits(cx);
                     if this.poll_dirty_events() | this.approval_changed() | this.poll_wiring() {
                         cx.notify();
                     }
@@ -243,6 +248,7 @@ impl ArvineView {
         .detach();
 
         Self {
+            wiring: wiring::Wiring::new(&home, prefs),
             home,
             manager,
             ptys,
@@ -297,7 +303,6 @@ impl ArvineView {
             last_pty_sizes: BTreeMap::new(),
             approvals,
             approval_seen: None,
-            wiring: Default::default(),
             _ipc: ipc,
             _runtime: runtime,
         }
@@ -460,14 +465,8 @@ impl ArvineView {
         let active = mgr.active_workspace_id();
         let now = Instant::now();
         let active_cwd = active.and_then(|id| mgr.workspace(id).map(|w| (id, w.cwd.as_path())));
-        let last_ws = self.git_cwd.as_ref().map(|(id, _)| *id);
         if cwd::cwd_changed(&mut self.git_cwd, active_cwd) {
             self.git_last = None;
-            // Same workspace, new directory: the old repo's lists must not linger.
-            if let Some(id) = active.filter(|id| last_ws == Some(*id)) {
-                dirty |= mgr.set_workspace_worktrees(id, Vec::new());
-                dirty |= mgr.set_workspace_prs(id, Vec::new());
-            }
         }
         dirty |= self.pane_diffs.take_changed();
         if git_refresh_due(self.git_last, active, self.git_focus_gained, now) {
@@ -490,14 +489,19 @@ impl ArvineView {
                             return;
                         }
                         if let Ok(git) = git {
-                            m.set_workspace_git(id, git);
+                            m.set_workspace_git(id, &cwd, git);
                         }
-                        m.set_workspace_worktrees(id, wts.unwrap_or_default());
+                        m.set_workspace_worktrees(id, &cwd, wts.unwrap_or_default());
                     }
                     let prs = list_pull_requests(&cwd);
                     let mut m = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                    // A failed listing keeps the last one; an empty answer empties it.
                     if git_gen.load(Ordering::SeqCst) == gen {
-                        m.set_workspace_prs(id, prs.unwrap_or_default());
+                        m.set_workspace_prs(
+                            id,
+                            &cwd,
+                            prs.map_err(|e| arvine_feed::redact_output(&e)),
+                        );
                     }
                 });
             }
@@ -576,7 +580,7 @@ impl ArvineView {
         let idx = mgr.workspaces().len() + 1;
         let (ws_id, _) = mgr.create_workspace(format!("workspace-{idx}"), cwd.clone());
         if let Ok(git) = inspect_git(&cwd) {
-            mgr.set_workspace_git(ws_id, git);
+            mgr.set_workspace_git(ws_id, &cwd, git);
         }
         drop(mgr);
         self.poll_dirty_events();

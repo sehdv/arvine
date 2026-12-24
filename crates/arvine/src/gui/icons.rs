@@ -39,6 +39,7 @@ icons! {
     CHEVRON_RIGHT = "chevron-right",
     CLOSE = "x",
     CODE_PEEK = "scan-eye",
+    DATABASE = "database",
     DIFF = "file-diff",
     DOT = "dot",
     ELLIPSIS = "ellipsis",
@@ -51,12 +52,14 @@ icons! {
     FILE_SCRIPT = "file-terminal",
     FILE_TEXT = "file-text",
     FOLDER = "folder",
+    FOLDER_GIT = "folder-git",
     FOLDER_OPEN = "folder-open",
     FROST = "snowflake",
     GLASS = "gem",
     OVERVIEW = "panel-right",
     PLUS = "plus",
     PULL_REQUEST = "git-pull-request",
+    REDO = "redo",
     SEARCH = "search",
     SETTINGS = "settings",
     SIDEBAR = "panel-left",
@@ -64,6 +67,7 @@ icons! {
     SPLIT_DOWN = "rows-2",
     SPLIT_RIGHT = "columns-2",
     SYNC = "arrow-left-right",
+    UNDO = "undo",
     ZEN = "focus",
     ZOOM = "maximize-2",
 }
@@ -113,8 +117,10 @@ fn file_kind(path: &str) -> &'static str {
     }
     match ext {
         "rs" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "go" | "c" | "h" | "cpp"
-        | "hpp" | "java" | "kt" | "rb" | "php" | "cs" | "swift" | "html" | "css" | "scss"
-        | "sql" => FILE_CODE,
+        | "hpp" | "java" | "kt" | "rb" | "php" | "cs" | "swift" | "html" | "css" | "scss" => {
+            FILE_CODE
+        }
+        "sql" => DATABASE,
         "md" | "mdx" | "txt" | "rst" | "log" => FILE_TEXT,
         "json" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "env" => FILE_CONFIG,
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "tiff" => FILE_IMAGE,
@@ -170,6 +176,7 @@ mod tests {
         for (path, kind) in [
             ("src/main.rs", FILE_CODE),
             ("web/App.TSX", FILE_CODE),
+            ("db/001_Init.SQL", DATABASE),
             ("README.md", FILE_TEXT),
             ("Cargo.toml", FILE_CONFIG),
             ("a/b.json", FILE_CONFIG),

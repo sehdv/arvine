@@ -12,7 +12,7 @@ use crate::review::{commit_args, CommitArg};
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Diff options under which neither attributes nor config hide or rewrite a change.
-pub const DIFF_FLAGS: [&str; 10] = [
+pub const DIFF_FLAGS: [&str; 11] = [
     "--text",
     "--ignore-submodules=none",
     "--no-textconv",
@@ -22,6 +22,7 @@ pub const DIFF_FLAGS: [&str; 10] = [
     "--src-prefix=a/",
     "--dst-prefix=b/",
     "-M",
+    "-l1000", // git's default, whatever `diff.renameLimit` says
     "-U1000000",
 ];
 
@@ -177,7 +178,8 @@ impl CommitTree {
 
     /// `diff-tree` of what lands, with `format` choosing the output.
     pub fn diff(&self, format: &[&str]) -> Result<String, String> {
-        let mut args = vec!["diff-tree", "-r"];
+        // No flag overrides this one, and it strips the space off blank context lines.
+        let mut args = vec!["-c", "diff.suppressBlankEmpty=false", "diff-tree", "-r"];
         args.extend(format);
         args.extend(DIFF_FLAGS);
         args.extend([self.base.as_str(), self.tree.as_str(), "--"]);
@@ -345,6 +347,33 @@ mod tests {
         git("add a");
         git("commit -q -m base");
         (repo, git)
+    }
+
+    #[test]
+    fn a_users_diff_settings_do_not_change_the_held_diff() {
+        let (repo, git) = repo();
+        let body = |i| {
+            let lines = (0..20).map(|n| format!("file {i} line {n}\n"));
+            lines.collect::<String>() + "\nend\n"
+        };
+        let put =
+            |name: String, text: String| std::fs::write(repo.path().join(name), text).unwrap();
+        for i in 0..2 {
+            put(format!("old{i}"), body(i));
+        }
+        git("add .");
+        git("commit -q -m files");
+        for i in 0..2 {
+            std::fs::remove_file(repo.path().join(format!("old{i}"))).unwrap();
+            put(format!("new{i}"), body(i) + "more\n");
+        }
+        git("add -A");
+        git("config diff.renameLimit 1");
+        git("config diff.suppressBlankEmpty true");
+        let tree = CommitTree::new(repo.path(), &words("commit -m x"));
+        let diff = tree.unwrap().unwrap().diff(&["-p"]).unwrap();
+        assert_eq!(diff.matches("\nrename from ").count(), 2, "{diff}");
+        assert!(diff.contains("\n \n end\n"), "{diff}");
     }
 
     #[test]

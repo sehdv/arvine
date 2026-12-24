@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -314,6 +314,9 @@ pub struct Workspace {
     pub worktrees: Vec<WorktreeInfo>,
     #[serde(default)]
     pub prs: Vec<PullRequestInfo>,
+    /// Why the last pull request listing failed.
+    #[serde(skip)]
+    pub prs_error: Option<String>,
     #[serde(default)]
     pub barn: BTreeMap<String, BarnEntry>,
 }
@@ -322,7 +325,13 @@ impl Workspace {
     /// Workspace directory (crumb, git summary, diff) tracks the active pane's live cwd.
     fn follow_active_cwd(&mut self) {
         if let Some(p) = self.panes.get(&self.active_pane) {
-            self.cwd = p.cwd.clone();
+            if self.cwd != p.cwd {
+                self.cwd = p.cwd.clone();
+                // They belong to the old directory; a failed re-listing must not keep them.
+                self.worktrees.clear();
+                self.prs.clear();
+                self.prs_error = None;
+            }
         }
     }
 }
@@ -373,8 +382,13 @@ impl WorkspaceManager {
         self.wake.notify();
     }
 
-    pub fn set_workspace_git(&mut self, ws_id: WorkspaceId, git: GitSummary) -> bool {
-        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+    /// The workspace, unless it has left `cwd` since a result for that directory was asked for.
+    fn still_at(&mut self, ws_id: WorkspaceId, cwd: &Path) -> Option<&mut Workspace> {
+        self.workspaces.get_mut(&ws_id).filter(|ws| ws.cwd == cwd)
+    }
+
+    pub fn set_workspace_git(&mut self, ws_id: WorkspaceId, cwd: &Path, git: GitSummary) -> bool {
+        if let Some(ws) = self.still_at(ws_id, cwd) {
             if ws.git.as_ref() != Some(&git) {
                 ws.git = Some(git);
                 self.bump();
@@ -387,9 +401,10 @@ impl WorkspaceManager {
     pub fn set_workspace_worktrees(
         &mut self,
         ws_id: WorkspaceId,
+        cwd: &Path,
         worktrees: Vec<WorktreeInfo>,
     ) -> bool {
-        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+        if let Some(ws) = self.still_at(ws_id, cwd) {
             if ws.worktrees != worktrees {
                 ws.worktrees = worktrees;
                 self.bump();
@@ -399,15 +414,30 @@ impl WorkspaceManager {
         false
     }
 
-    pub fn set_workspace_prs(&mut self, ws_id: WorkspaceId, prs: Vec<PullRequestInfo>) -> bool {
-        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-            if ws.prs != prs {
-                ws.prs = prs;
-                self.bump();
-                return true;
-            }
+    /// A failed listing keeps the older list and its reason, which the caller has redacted.
+    pub fn set_workspace_prs(
+        &mut self,
+        ws_id: WorkspaceId,
+        cwd: &Path,
+        listed: Result<Vec<PullRequestInfo>, String>,
+    ) -> bool {
+        let Some(ws) = self.still_at(ws_id, cwd) else {
+            return false;
+        };
+        let (prs, error) = match listed {
+            Ok(prs) => (Some(prs), None),
+            Err(why) => (None, Some(why)),
+        };
+        let prs = prs.filter(|prs| *prs != ws.prs);
+        if prs.is_none() && error == ws.prs_error {
+            return false;
         }
-        false
+        if let Some(prs) = prs {
+            ws.prs = prs;
+        }
+        ws.prs_error = error;
+        self.bump();
+        true
     }
 
     /// Record a pane's live directory (from OSC 7). Ignores non-directories and repeats.
@@ -484,6 +514,7 @@ impl WorkspaceManager {
             git: None,
             worktrees: Vec::new(),
             prs: Vec::new(),
+            prs_error: None,
             barn: BTreeMap::new(),
         };
         self.order.push(ws_id);
@@ -726,6 +757,7 @@ impl WorkspaceManager {
                     git: None,
                     worktrees: Vec::new(),
                     prs: Vec::new(),
+                    prs_error: None,
                     barn: BTreeMap::new(),
                 };
                 self.order.push(id);

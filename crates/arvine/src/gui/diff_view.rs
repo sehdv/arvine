@@ -7,11 +7,23 @@ use std::rc::Rc;
 use super::wiring::{changed_lines, peek_tip};
 use arvine_mux::git::{repo_toplevel, CheckState};
 use arvine_mux::workspace::Workspace;
-use gpui::{div, prelude::*, px, Context, MouseButton};
+use gpui::{div, prelude::*, px, Context, Div, MouseButton, Stateful};
 
 use super::tooltips::tip;
 use super::ArvineView;
 use crate::theme::{Radius, Space, Theme};
+
+/// What an empty list says when its listing failed; the whole reason is in the tooltip.
+pub(super) fn load_error(t: Theme, id: &'static str, why: &str) -> Stateful<Div> {
+    let first = why.lines().next().unwrap_or_default().to_string();
+    div()
+        .id(id)
+        .min_w(px(0.))
+        .text_color(t.text_muted())
+        .tooltip(tip(t, why.to_string()))
+        .child("Pull requests could not be loaded")
+        .child(div().truncate().child(first))
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DiffTab {
@@ -285,6 +297,7 @@ impl ArvineView {
         let t = self.theme;
         let git = active_ws.and_then(|w| w.git.as_ref());
         let prs = active_ws.map(|w| w.prs.clone()).unwrap_or_default();
+        let prs_error = active_ws.and_then(|w| w.prs_error.as_deref());
         let ws_cwd = active_ws.map(|w| w.cwd.clone());
         let branch = git
             .and_then(|g| g.branch.clone())
@@ -461,7 +474,10 @@ impl ArvineView {
                             .border_1()
                             .border_color(t.border())
                             .text_color(t.text_muted())
-                            .child("No open pull requests (requires gh CLI)."),
+                            .child(match prs_error {
+                                Some(why) => load_error(t, "diff-pr-error", why).into_any_element(),
+                                None => "No open pull requests (requires gh CLI).".into_any_element(),
+                            }),
                     )
                 })
                 .children(prs.iter().enumerate().map(|(idx, pr)| {

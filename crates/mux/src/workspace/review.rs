@@ -281,7 +281,8 @@ fn branch_files(dir: &Path) -> Result<Vec<String>, String> {
         "master",
     ] {
         let range = format!("{base}...HEAD");
-        let out = git(dir, &["diff", "--name-only", "-z", &range, "--"])?;
+        let args = ["diff", "--name-only", "-z", "-M", "-l1000", &range, "--"];
+        let out = git(dir, &args)?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout)
                 .split('\0')
@@ -311,6 +312,41 @@ mod tests {
 
     fn words(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_users_rename_settings_do_not_change_the_branch_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |line: &str| {
+            let args = words(line);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert!(git(dir.path(), &args).unwrap().status.success(), "{line}");
+        };
+        let put = |name: String, i| {
+            let lines: String = (0..20).map(|n| format!("file {i} line {n}\n")).collect();
+            std::fs::write(dir.path().join(name), lines + &format!("{i}\n")).unwrap();
+        };
+        run("init -q -b main");
+        run("config user.name t");
+        run("config user.email t@t");
+        run("config commit.gpgsign false");
+        for i in 0..2 {
+            put(format!("old{i}"), i);
+        }
+        run("add .");
+        run("commit -q -m base");
+        run("checkout -q -b topic");
+        for i in 0..2 {
+            run(&format!("mv old{i} new{i}"));
+            let path = dir.path().join(format!("new{i}"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, text + "more\n").unwrap();
+        }
+        run("add -A");
+        run("commit -q -m move");
+        run("config diff.renameLimit 1");
+        run("config diff.renames false");
+        assert_eq!(branch_files(dir.path()).unwrap(), ["new0", "new1"]);
     }
 
     #[test]

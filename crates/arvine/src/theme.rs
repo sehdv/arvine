@@ -86,6 +86,10 @@ pub struct UiPrefs {
     pub glass_style: GlassStyle,
     pub review_mode: ReviewMode,
     pub appearance: Appearance,
+    /// Edit review: go to the next file after a decision.
+    pub auto_advance: bool,
+    /// Edit review: archive a session when it is cleared.
+    pub keep_history: bool,
 }
 
 impl Default for UiPrefs {
@@ -96,6 +100,8 @@ impl Default for UiPrefs {
             glass_style: GlassStyle::FrostedLiquid,
             review_mode: ReviewMode::No,
             appearance: Appearance::Dark,
+            auto_advance: true,
+            keep_history: true,
         }
     }
 }
@@ -110,6 +116,8 @@ pub struct Theme {
     pub glass_style: GlassStyle,
     // Not visual: carried so that saving through `to_prefs` never resets them.
     pub review_mode: ReviewMode,
+    pub auto_advance: bool,
+    pub keep_history: bool,
     pub appearance: Appearance,
     /// `appearance` resolved against the system; see [`Theme::resolve`].
     pub light: bool,
@@ -182,6 +190,8 @@ impl Theme {
             opacity_pct: prefs.opacity_pct.min(100),
             glass_style: prefs.glass_style,
             review_mode: prefs.review_mode,
+            auto_advance: prefs.auto_advance,
+            keep_history: prefs.keep_history,
             appearance: prefs.appearance,
             light: prefs.appearance == Appearance::Light,
         }
@@ -214,6 +224,8 @@ impl Theme {
             glass_style: self.glass_style,
             review_mode: self.review_mode,
             appearance: self.appearance,
+            auto_advance: self.auto_advance,
+            keep_history: self.keep_history,
         }
     }
 
@@ -587,6 +599,23 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         save_ui_prefs(dir.path(), &Theme::from_prefs(prefs).to_prefs()).expect("save");
         assert_eq!(load_ui_prefs(dir.path()), prefs);
+    }
+
+    #[test]
+    fn edit_review_prefs_are_on_in_an_old_file_and_survive_a_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("ui.json"), r#"{"frosted":true}"#).expect("write");
+        let old = load_ui_prefs(dir.path());
+        assert!(old.frosted && old.auto_advance && old.keep_history);
+        for (auto_advance, keep_history) in [(false, true), (true, false)] {
+            let prefs = UiPrefs {
+                auto_advance,
+                keep_history,
+                ..old
+            };
+            save_ui_prefs(dir.path(), &Theme::from_prefs(prefs).to_prefs()).expect("save");
+            assert_eq!(load_ui_prefs(dir.path()), prefs);
+        }
     }
 
     #[test]
