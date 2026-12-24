@@ -14,12 +14,12 @@ use gpui::{div, prelude::*, px, rgba, AnyElement};
 use super::code_peek_diff::{load, Loaded};
 use super::diff_view::{DiffLineKind, ParsedDiffLine};
 use super::icons;
+use crate::line_comments::{type_key, Typed};
 use crate::shim::{find_real, program_name, APPROVED_ENV};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
 
 pub(super) const PEEK_LINES: usize = 30;
-const MAX_REASON_CHARS: usize = 500;
 const MOVED: &str = "changes moved since review, run the command again";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,20 +173,11 @@ impl CodePeekState {
         alt: bool,
     ) -> Option<Action> {
         let (_, text) = self.reason.as_mut()?;
-        match key.to_ascii_lowercase().as_str() {
-            "escape" => return Some(Action::CancelReason),
-            "enter" => return Some(Action::SubmitReason),
-            "backspace" => {
-                text.pop();
-            }
-            _ if !ctrl && !alt => {
-                let room = MAX_REASON_CHARS.saturating_sub(text.chars().count());
-                let typed = key_char.unwrap_or_default().chars();
-                text.extend(typed.filter(|c| !c.is_control()).take(room));
-            }
-            _ => {}
+        match type_key(text, key, key_char, ctrl, alt) {
+            Typed::Edited => None,
+            Typed::Cancel => Some(Action::CancelReason),
+            Typed::Save => Some(Action::SubmitReason),
         }
-        None
     }
 
     pub fn handle(
@@ -492,6 +483,7 @@ mod tests {
     use arvine_mux::review::ReviewFile;
 
     use super::*;
+    use crate::line_comments::MAX_CHARS;
 
     fn words(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
@@ -554,6 +546,41 @@ mod tests {
         assert!(text.contains("- b: nope"), "{text}");
         assert!(!text.chars().any(char::is_control));
         assert_eq!(mgr.reviews().count(), 0);
+    }
+
+    #[test]
+    fn the_reason_bar_types_like_a_line_comment_and_swallows_every_key() {
+        let (mut mgr, mut state, _) = queued(&["a"], Path::new("/r"));
+        assert_eq!(state.key("x", Some("x"), false, false), None);
+        assert!(state.reason.is_none());
+        state.handle(&mut mgr, Action::Deny("a".into()), Path::new("h"));
+        let typed = |state: &CodePeekState| state.reason.clone().unwrap().1;
+        let long = "é".repeat(MAX_CHARS + 3);
+        let full = "é".repeat(MAX_CHARS);
+        let less = "é".repeat(MAX_CHARS - 1);
+        for (key, key_char, ctrl, alt, action, text) in [
+            ("a", Some("a\n\tb"), false, false, None, "ab"),
+            ("c", Some("c"), true, false, None, "ab"),
+            ("d", Some("d"), false, true, None, "ab"),
+            ("tab", None, false, false, None, "ab"),
+            ("Backspace", None, false, false, None, "a"),
+            (
+                "ESCAPE",
+                None,
+                false,
+                false,
+                Some(Action::CancelReason),
+                "a",
+            ),
+            ("Enter", None, false, false, Some(Action::SubmitReason), "a"),
+            ("backspace", None, false, false, None, ""),
+            ("é", Some(long.as_str()), false, false, None, full.as_str()),
+            ("x", Some("x"), false, false, None, full.as_str()),
+            ("backspace", None, true, false, None, less.as_str()),
+        ] {
+            assert_eq!(state.key(key, key_char, ctrl, alt), action, "{key}");
+            assert_eq!(typed(&state), text, "{key}");
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod home;
 pub mod hook;
 pub mod hover;
 pub mod layout;
+pub mod line_comments;
 pub mod links;
 pub mod logo;
 pub mod mcp;
