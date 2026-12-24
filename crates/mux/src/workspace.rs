@@ -112,9 +112,17 @@ pub struct PaneState {
     pub alive: bool,
     #[serde(default)]
     pub launch: Option<LaunchSpec>,
+    /// Name the user gave the pane; shown instead of `title`, which the program may rewrite.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 impl PaneState {
+    /// What the pane is called on screen: the user's name, else the program's title.
+    pub fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.title)
+    }
+
     /// Raises a notice; without `kind` the text decides. An unread NeedsInput is never downgraded.
     pub fn notify(&mut self, title: Option<String>, body: String, kind: Option<NoticeKind>) {
         let kind = kind.unwrap_or_else(|| NoticeKind::classify(title.as_deref(), &body));
@@ -500,6 +508,7 @@ impl WorkspaceManager {
             listening_ports: Vec::new(),
             alive: true,
             launch: None,
+            name: None,
         };
         let mut panes = BTreeMap::new();
         panes.insert(pane_id, pane);
@@ -591,6 +600,7 @@ impl WorkspaceManager {
                 listening_ports: Vec::new(),
                 alive: true,
                 launch: None,
+                name: None,
             },
         );
         ws.active_pane = new_id;
@@ -830,6 +840,21 @@ impl WorkspaceManager {
             self.bump();
         }
         Ok(clean)
+    }
+
+    /// Name a pane, cleaned like a workspace name; a name with nothing left removes it, so
+    /// the program's title shows again. Naming it the same again changes nothing.
+    pub fn rename_pane(&mut self, pane_id: PaneId, name: &str) -> Result<(), String> {
+        let clean = clean_workspace_name(name);
+        let mut all = self.workspaces.values_mut();
+        let Some(pane) = all.find_map(|ws| ws.panes.get_mut(&pane_id)) else {
+            return Err(format!("pane {pane_id} not found"));
+        };
+        if pane.name != clean {
+            pane.name = clean;
+            self.bump();
+        }
+        Ok(())
     }
 
     /// Resize the split at `path` below the workspace root (empty path = the root split).
