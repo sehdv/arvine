@@ -140,6 +140,12 @@ impl ArvineView {
         pane.relative().child(probe).into_any_element()
     }
 
+    /// Makes the next render bring the focused pane into view, even if the focus did not move.
+    pub(super) fn reveal_again(&mut self) {
+        self.canvas_scroll.seen = None;
+        self.canvas_scroll.hovered = None;
+    }
+
     /// Scrolls the focused pane into view, once each time the focus moves, as soon as a frame
     /// has painted it.
     pub(super) fn reveal_focus(&mut self, ws: Option<&Workspace>, window: &Window) {
