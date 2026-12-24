@@ -73,14 +73,16 @@ fn panes_inside(mgr: &WorkspaceManager, target: &Path) -> Vec<(WorkspaceId, Pane
         .collect()
 }
 
-/// Agents whose pane sits in the worktree at `path`, one entry per pane.
-fn agents_in(mgr: &WorkspaceManager, path: &Path) -> Vec<AgentKind> {
-    mgr.workspaces()
-        .iter()
+/// Agents whose pane sits in the worktree at `path`, one entry per pane; `None` with no pane there.
+fn agents_in(mgr: &WorkspaceManager, path: &Path) -> Option<Vec<AgentKind>> {
+    let mut panes = mgr
+        .workspaces()
+        .into_iter()
         .flat_map(|ws| ws.panes.values().map(move |p| (ws.id, p)))
         .filter(|(ws, p)| mgr.pane_worktree(*ws, p.id).is_some_and(|w| w.path == path))
-        .filter_map(|(_, p)| p.agent)
-        .collect()
+        .peekable();
+    panes.peek()?;
+    Some(panes.filter_map(|(_, p)| p.agent).collect())
 }
 
 fn agent_name(agent: AgentKind) -> &'static str {
@@ -595,12 +597,9 @@ impl ArvineView {
             .unwrap_or_default();
         let worktrees: Vec<WorktreeInfo> = all.iter().take(limit).cloned().collect();
         let mut statuses = self.worktree_statuses(&worktrees, cx);
-        let (open_cwds, mut agents): (Vec<PathBuf>, Vec<Vec<AgentKind>>) = {
+        let mut agents: Vec<Option<Vec<AgentKind>>> = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                mgr.workspaces().iter().map(|w| canon(&w.cwd)).collect(),
-                worktrees.iter().map(|w| agents_in(&mgr, &w.path)).collect(),
-            )
+            worktrees.iter().map(|w| agents_in(&mgr, &w.path)).collect()
         };
 
         div()
@@ -619,7 +618,7 @@ impl ArvineView {
                 )
             })
             .children(worktrees.into_iter().enumerate().map(|(idx, wt)| {
-                let is_open = open_cwds.contains(&canon(&wt.path));
+                let is_open = agents.get(idx).is_some_and(Option::is_some);
                 let label = wt.branch.clone().unwrap_or_else(|| {
                     wt.head
                         .as_deref()
@@ -637,7 +636,7 @@ impl ArvineView {
                     &wt.path.to_string_lossy(),
                     agents
                         .get_mut(idx)
-                        .map(std::mem::take)
+                        .and_then(Option::take)
                         .unwrap_or_default()
                         .as_slice(),
                     status
@@ -856,8 +855,11 @@ mod tests {
         if let Some(p) = mgr.workspace_mut(ws).and_then(|w| w.panes.get_mut(&pane)) {
             p.agent = Some(AgentKind::Codex);
         }
-        assert_eq!(agents_in(&mgr, Path::new("/r/wt")), vec![AgentKind::Codex]);
-        assert!(agents_in(&mgr, Path::new("/r")).is_empty());
+        assert_eq!(
+            agents_in(&mgr, Path::new("/r/wt")),
+            Some(vec![AgentKind::Codex])
+        );
+        assert_eq!(agents_in(&mgr, Path::new("/r")), None);
     }
 
     #[test]
