@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 
 use arvine_mux::workspace::{PaneId, SplitAxis, SplitNode};
 
-const MIN_PANE_WIDTH_PX: f32 = 380.0;
 // Header is h(px(30)) at gui/pane_header.rs:37; the pane has border_1 top and bottom.
 const PANE_HEADER_PX: f32 = 30.0 + 2.0;
 const PANE_PADDING_PX: f32 = 16.0;
 use crate::resize::GAP_PX as SPLIT_GAP_PX;
 use crate::resize::MIN_H_PX as MIN_PANE_HEIGHT_PX;
+use crate::resize::MIN_W_PX as MIN_PANE_WIDTH_PX;
 const PANE_BORDER_PX: f32 = 2.0;
 /// `(width, height)` of a cell until the first paint: Consolas at `text_xs`.
 pub const FALLBACK_CELL_PX: (f32, f32) = (6.6, 19.0);

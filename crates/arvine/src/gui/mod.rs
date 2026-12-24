@@ -1159,12 +1159,10 @@ impl ArvineView {
 
                 let terminal = self.terminal_element(pid, snap, is_focused);
 
-                div()
-                    .flex_1()
+                resize::node_box(node)
+                    .flex_grow(1.)
                     .flex()
                     .flex_col()
-                    .min_w(px(380.))
-                    .min_h(px(crate::resize::MIN_H_PX))
                     .bg(t.bg_pane())
                     .border_1()
                     .border_color(border_color)
@@ -1220,7 +1218,7 @@ impl ArvineView {
                 self.render_divided(
                     ws_id,
                     path,
-                    (*axis, *ratio),
+                    (node, *axis, *ratio),
                     (first, second),
                     (first_el, second_el),
                     cx,
