@@ -301,6 +301,14 @@ pub fn drawer_note(git: Option<&GitSummary>) -> (Option<String>, &'static str, S
     (Some(branch), "Working tree clean", text)
 }
 
+/// What `drawer_note` would claim is not known until git has answered for the workspace's folder:
+/// then this is shown in its place.
+pub fn waiting_note(ws: Option<&Workspace>) -> Option<(Option<String>, &'static str, String)> {
+    let ws = ws.filter(|w| w.git.is_none() && !w.git_unreadable)?;
+    let text = "Waiting for git's answer for this folder.".to_string();
+    Some((ws.worktree_branch.clone(), "Reading git", text))
+}
+
 impl ArvineView {
     pub(super) fn render_diff_drawer(
         &self,
@@ -312,7 +320,8 @@ impl ArvineView {
         let prs = active_ws.map(|w| w.prs.clone()).unwrap_or_default();
         let prs_error = active_ws.and_then(|w| w.prs_error.as_deref());
         let ws_cwd = active_ws.map(|w| w.cwd.clone());
-        let (branch, clean_title, clean_text) = drawer_note(git);
+        let (branch, clean_title, clean_text) =
+            waiting_note(active_ws).unwrap_or_else(|| drawer_note(git));
         // Without a repository there is nothing to switch to: only the card is shown.
         let repo = git.is_some();
         let tab = if repo {
