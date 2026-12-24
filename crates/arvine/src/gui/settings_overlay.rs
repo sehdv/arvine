@@ -1,7 +1,10 @@
 use std::time::Instant;
 
 use arvine_mux::review::{PendingReview, ReviewMode};
-use gpui::{div, prelude::*, px, Context, Keystroke, MouseButton, Window};
+use gpui::{
+    canvas, div, prelude::*, px, Bounds, Context, DispatchPhase, Keystroke, MouseButton,
+    MouseMoveEvent, Pixels, Window,
+};
 
 use super::settings_rows::{rows, visible, Control, Page};
 use super::sheen::sheen;
@@ -78,6 +81,13 @@ fn toggle(t: Theme, id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
 /// fit the 322px row of a 620px window.
 const OPACITY_TEXT_MIN_PX: f32 = 130.;
 const OPACITY_MIN_PX: f32 = 160.;
+
+/// The slider step under `x`, on a track from `left` that is `width` wide; past an end it is
+/// that end's value, and a track with no width gives none.
+fn opacity_at(x: f32, left: f32, width: f32) -> Option<u8> {
+    // `as u8` cuts the fraction and turns a negative into 0.
+    (width > 0.).then(|| (((x - left) / width * 51.) as u8).min(50) * 2)
+}
 
 /// What a key pressed while the settings window is open does.
 #[derive(Debug, PartialEq, Eq)]
@@ -495,14 +505,9 @@ impl ArvineView {
                         this.set_opacity_pct(pct, true, cx);
                     }),
                 )
-                .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
-                    if this.dragging_opacity {
-                        if ev.pressed_button == Some(MouseButton::Left) {
-                            this.set_opacity_pct(pct, false, cx);
-                        } else {
-                            this.dragging_opacity = false;
-                            let _ = save_ui_prefs(&this.home, &this.theme.to_prefs());
-                        }
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.end_dragging_opacity();
                     }
                 }))
                 .child(
@@ -521,6 +526,23 @@ impl ArvineView {
             .size(px(12.))
             .rounded(Radius::pill())
             .bg(t.text_primary());
+        // Heard by the window, not by an element: the settings window blocks the root's
+        // listeners, and a drag goes on past the track and past the window.
+        let view = cx.entity();
+        let drag = canvas(
+            |_, _, _| (),
+            move |track, _, window, _| {
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && view.read(cx).dragging_opacity {
+                        view.update(cx, |this, cx| this.drag_opacity(ev, track, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
 
         div()
             .flex()
@@ -547,7 +569,8 @@ impl ArvineView {
                                     .flex()
                                     .flex_row()
                                     .children(slider_steps)
-                                    .child(knob),
+                                    .child(knob)
+                                    .child(drag),
                             ),
                     )
                     .child(
@@ -597,6 +620,18 @@ impl ArvineView {
                         .child(format!("{preset}%"))
                 }),
             ))
+    }
+
+    /// One pointer move of a slider drag; `track` is where the steps were painted.
+    fn drag_opacity(&mut self, ev: &MouseMoveEvent, track: Bounds<Pixels>, cx: &mut Context<Self>) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            return self.end_dragging_opacity();
+        }
+        let x = f32::from(ev.position.x);
+        let (left, width) = (f32::from(track.left()), f32::from(track.size.width));
+        if let Some(pct) = opacity_at(x, left, width) {
+            self.set_opacity_pct(pct, false, cx);
+        }
     }
 
     pub(super) fn render_view_settings_popover(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1076,6 +1111,40 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_gives_the_step_under_the_pointer_and_stops_at_both_ends() {
+        let (left, width) = (100., 255.); // 51 steps of 5px
+        let table = [
+            (left, 0),
+            (left + width, 100),
+            (left - 0.1, 0),
+            (left - 5000., 0),
+            (-5000., 0),
+            (left + width + 0.1, 100),
+            (left + 5000., 100),
+            (left + 4.9, 0),
+            (left + 5.1, 2),
+            (left + 127.5, 50),
+            (left + 249.9, 98),
+            (left + 250.1, 100),
+        ];
+        for (x, pct) in table {
+            assert_eq!(opacity_at(x, left, width), Some(pct), "{x}");
+        }
+        for width in [51., 160., 173.3, 255., 1000.] {
+            for step in 0u8..=50 {
+                let x = left + (f32::from(step) + 0.5) * width / 51.;
+                let got = opacity_at(x, left, width);
+                assert_eq!(got, Some(step * 2), "{width} {step}");
+            }
+        }
+        for width in [0., -1., f32::NAN] {
+            for x in [0., left, 5000.] {
+                assert_eq!(opacity_at(x, left, width), None, "{width} {x}");
+            }
+        }
+    }
+
+    #[test]
     fn pending_counts_undecided_files_across_reviews() {
         assert_eq!(pending_files([].into_iter()), 0);
         let reviews = [review(&["a", "b"], &["a"]), review(&["c"], &[])];
@@ -1083,3 +1152,7 @@ mod tests {
         assert_eq!(pending_files([review(&["a"], &["a"])].iter()), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "selfcheck_slider_past_the_end.rs"]
+mod slider_selfcheck;

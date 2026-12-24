@@ -134,7 +134,9 @@ fn pages_split_the_rows_without_loss_or_reordering() {
     let titles: std::collections::HashSet<_> = all.iter().map(|r| r.title).collect();
     assert_eq!(titles.len(), all.len());
     for page in Page::ALL {
-        let icon = crate::gui::icons::Assets.load(page.icon()).unwrap();
+        let icon = crate::gui::icons::Assets
+            .load(page.icon())
+            .expect("icons load");
         assert!(icon.is_some(), "{page:?}");
     }
 }
