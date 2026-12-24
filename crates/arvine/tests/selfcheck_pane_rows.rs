@@ -61,7 +61,6 @@ fn close_shuts_that_pane_as_its_header_does_without_selecting_the_row() {
         .contains("cx.stop_propagation();this.close_pane_or_workspace(ws_id,pane_id,window,cx);"));
     assert!(close.contains(".invisible().group_hover(\"pane-row\",|s|s.visible())"));
     assert!(!src.contains("close_workspace_by_id"));
-    assert!(!src.contains("click_count") && !src.contains("begin_rename"));
 }
 
 #[test]

@@ -120,7 +120,7 @@ pub(super) struct ArvineView {
     canvas_scroll: canvas::CanvasScroll,
     pub(super) overview_scroll: gpui::ScrollHandle,
     resize: resize::ResizeState,
-    rename_edit: Option<crate::rename::NameEdit>,
+    rename_edit: Option<(crate::rename::NameEdit, String)>,
     pub(super) focus_handle: FocusHandle,
     last_mux_revision: u64,
     wake: Wake,

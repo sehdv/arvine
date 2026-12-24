@@ -4,8 +4,8 @@ use arvine_mux::flatten_line;
 use arvine_mux::git::FolderGit;
 use arvine_mux::workspace::{AgentKind, PaneId, PaneState, SplitNode, Workspace, WorkspaceId};
 use gpui::{
-    canvas, div, point, prelude::*, px, turns, Context, Div, MouseButton, PathBuilder,
-    Transformation, Window,
+    canvas, div, point, prelude::*, px, turns, Context, Div, MouseButton, MouseDownEvent,
+    PathBuilder, Transformation, Window,
 };
 
 use super::ring::WsStatus;
@@ -705,7 +705,8 @@ impl ArvineView {
                             Some(state) => format!("{} · {state}", row.name),
                             None => row.name.clone(),
                         };
-                        let label = self.sidebar_label(ws_id, &row.name);
+                        let label = self.sidebar_label(pane_id, &row.name);
+                        let name = row.name.clone();
                         let number = div()
                             .flex()
                             .items_center()
@@ -745,8 +746,11 @@ impl ArvineView {
                             .group("pane-row")
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.show_pane(ws_id, pane_id, window, cx)
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.show_pane(ws_id, pane_id, window, cx);
+                                    if ev.click_count >= 2 {
+                                        this.begin_rename(pane_id, &name);
+                                    }
                                 }),
                             )
                             .child(
