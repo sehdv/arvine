@@ -2,8 +2,9 @@
 
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful, Window,
+    anchored, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful,
+    Window,
 };
 
 use super::terminal_element::{highlight_segments, Grids, Segment};
@@ -342,9 +343,6 @@ impl ArvineView {
         let t = self.theme;
         let has_sel = self.mouse.selection.is_some_and(|(_, s)| !s.caret);
         let mut panel = div()
-            .absolute()
-            .left(at.x)
-            .top(at.y)
             .min_w(px(180.))
             .p(Space::xs())
             .rounded(Radius::md())
@@ -401,7 +399,12 @@ impl ArvineView {
                     MouseButton::Right,
                     cx.listener(move |this, _, _, cx| close(this, cx)),
                 )
-                .child(panel)
+                .child(
+                    anchored()
+                        .position(at)
+                        .snap_to_window_with_margin(Space::xs())
+                        .child(panel),
+                )
                 .into_any_element(),
         )
     }
