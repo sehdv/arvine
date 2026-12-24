@@ -1,13 +1,15 @@
+use arvine_mux::flatten_line;
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{
-    canvas, div, point, prelude::*, px, Context, Div, MouseButton, MouseDownEvent, PathBuilder,
+    canvas, div, point, prelude::*, px, turns, Context, Div, MouseButton, MouseDownEvent,
+    PathBuilder, Transformation,
 };
 
 use super::sheen::sheen;
 use crate::gui::canvas::agent_breakdown;
 use crate::gui::tooltips::tip;
 use crate::gui::{feed_view, icons, ArvineView};
-use crate::palette::{build_palette_entries, filter_palette, MAX_VISIBLE_PALETTE_ITEMS};
+use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
 
@@ -137,7 +139,58 @@ pub(super) fn sidebar_tile(t: Theme) -> Div {
         .justify_center()
 }
 
+/// The heading above a palette row: it opens a group, and only while nothing is searched.
+fn palette_heading(
+    query: &str,
+    previous: Option<&PaletteAction>,
+    action: &PaletteAction,
+) -> Option<&'static str> {
+    let group = |action: &PaletteAction| match action {
+        PaletteAction::FocusWorkspace(_) | PaletteAction::FocusPane(..) => "Workspaces and panes",
+        _ => "Commands",
+    };
+    let heading = group(action);
+    (query.is_empty() && previous.map(group) != Some(heading)).then_some(heading)
+}
+
+fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
+    let path = match action {
+        PaletteAction::NewWorkspace => icons::PLUS,
+        PaletteAction::NewWorktree => icons::BRANCH,
+        PaletteAction::SplitRight => icons::SPLIT_RIGHT,
+        PaletteAction::SplitDown => icons::SPLIT_DOWN,
+        PaletteAction::ToggleBarn => icons::BARN,
+        PaletteAction::ToggleDiff => icons::DIFF,
+        PaletteAction::CodePeek => icons::CODE_PEEK,
+        PaletteAction::ToggleGlass => icons::GLASS,
+        PaletteAction::ToggleSync => icons::SYNC,
+        PaletteAction::ToggleZoom => icons::ZOOM,
+        PaletteAction::ToggleZen => icons::ZEN,
+        PaletteAction::NextUnread => icons::DOT,
+        PaletteAction::CopyBuffer => icons::FILE_TEXT,
+        PaletteAction::ScrollBottom => icons::ARROW_RIGHT,
+        PaletteAction::ClosePane => icons::CLOSE,
+        PaletteAction::FocusWorkspace(_) => icons::SIDEBAR,
+        PaletteAction::FocusPane(..) => icons::SOLID,
+    };
+    let glyph = icons::icon(path, 15., color);
+    if *action == PaletteAction::ScrollBottom {
+        glyph.with_transformation(Transformation::rotate(turns(0.25)))
+    } else {
+        glyph
+    }
+}
+
 impl ArvineView {
+    /// The highlighted row of command search: the stored one, limited to what matches now.
+    pub(super) fn palette_row(&self) -> usize {
+        let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+        let open: Vec<_> = mgr.workspaces().into_iter().cloned().collect();
+        let all = build_palette_entries(&open);
+        let count = filter_palette(&all, &self.palette_query).len();
+        self.palette_selected.min(count.saturating_sub(1))
+    }
+
     pub(super) fn render_palette_overlay(
         &self,
         workspaces: &[Workspace],
@@ -147,17 +200,15 @@ impl ArvineView {
         let all = build_palette_entries(workspaces);
         let filtered = filter_palette(&all, &self.palette_query);
         let total_matches = filtered.len();
-        let matches: Vec<_> = filtered
-            .into_iter()
-            .take(MAX_VISIBLE_PALETTE_ITEMS)
-            .cloned()
-            .collect();
+        let matches: Vec<_> = filtered.into_iter().cloned().collect();
         let selected = self.palette_selected.min(matches.len().saturating_sub(1));
         let query_display = if self.palette_query.is_empty() {
             "Type a command, workspace, or pane...".to_string()
         } else {
             format!("{}█", self.palette_query)
         };
+        let mut previous = None;
+        let last = matches.len().saturating_sub(1);
 
         div()
             .id("palette-backdrop")
@@ -168,8 +219,11 @@ impl ArvineView {
             .size_full()
             .bg(t.scrim(0x66))
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
+            .px(px(12.))
             .pt(px(64.))
+            .pb(px(12.))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
@@ -182,17 +236,17 @@ impl ArvineView {
             .child(
                 div()
                     .id("palette-card")
-                    .w(px(580.))
-                    .max_h(px(480.))
+                    .w(px(640.))
+                    .max_w_full()
+                    .max_h(px(520.))
+                    .min_h(px(0.))
                     .bg(t.bg_floating())
                     .shadow_lg()
                     .border_1()
-                    .border_color(t.border_focus())
+                    .border_color(t.border())
                     .rounded(Radius::lg())
-                    .p(Space::md())
                     .flex()
                     .flex_col()
-                    .gap(Space::sm())
                     .child(sheen(Radius::lg() - px(1.), t.light))
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(
@@ -203,11 +257,9 @@ impl ArvineView {
                     )
                     .child(
                         div()
-                            .px(Space::md())
-                            .py(Space::sm())
-                            .rounded(Radius::md())
-                            .bg(t.bg_base())
-                            .border_1()
+                            .px(px(16.))
+                            .py(px(14.))
+                            .border_b_1()
                             .border_color(t.border_focus())
                             .flex()
                             .flex_row()
@@ -268,20 +320,20 @@ impl ArvineView {
                                     ),
                             ),
                     )
-                    .child(div().h(px(1.)).w_full().bg(t.border()))
                     .child(
                         div()
                             .id("palette-list")
-                            .flex_1()
                             .min_h(px(0.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.palette_scroll)
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .px(px(8.))
+                            .gap(px(2.))
                             .when(matches.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .py(Space::md())
+                                        .py(Space::md() + px(8.))
                                         .flex()
                                         .justify_center()
                                         .text_xs()
@@ -290,24 +342,18 @@ impl ArvineView {
                                 )
                             })
                             .children(matches.into_iter().enumerate().map(|(idx, entry)| {
-                                let is_sel = idx == selected;
                                 let action = entry.action.clone();
-                                div()
+                                let heading = palette_heading(
+                                    &self.palette_query,
+                                    previous.replace(entry.action.clone()).as_ref(),
+                                    &entry.action,
+                                );
+                                let row = div()
                                     .id(("palette-item", idx))
-                                    .px(Space::md())
-                                    .py(px(7.))
+                                    .px(px(12.))
+                                    .py(px(8.))
                                     .rounded(Radius::md())
-                                    .bg(if is_sel {
-                                        t.bg_card_active()
-                                    } else {
-                                        t.bg_card()
-                                    })
-                                    .border_1()
-                                    .border_color(if is_sel {
-                                        t.border_focus()
-                                    } else {
-                                        t.border()
-                                    })
+                                    .when(idx == selected, |el| el.bg(t.bg_card_active()))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.bg_card_active()))
                                     .on_mouse_down(
@@ -320,46 +366,30 @@ impl ArvineView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
                                     .gap(Space::sm())
+                                    .child(palette_icon(&entry.action, t.icon()))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(13.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.text_primary())
+                                            .child(flatten_line(&entry.title)),
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w(px(0.))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(Space::sm())
-                                            .when(is_sel, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(3.))
-                                                        .h(px(22.))
-                                                        .rounded(Radius::pill())
-                                                        .bg(t.warm_orange(0xff)),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(t.text_primary())
-                                                            .child(entry.title),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(t.text_muted())
-                                                            .child(entry.subtitle),
-                                                    ),
-                                            ),
+                                            .ml(px(12.) - Space::sm())
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(12.))
+                                            .text_color(t.text_muted())
+                                            .child(flatten_line(&entry.subtitle)),
                                     )
                                     .when_some(entry.shortcut, |el, sc| {
                                         el.child(
@@ -376,7 +406,25 @@ impl ArvineView {
                                                 .text_color(t.text_muted())
                                                 .child(sc),
                                         )
+                                    });
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .when(idx == 0, |el| el.pt(px(8.)))
+                                    .when(idx == last, |el| el.pb(px(8.)))
+                                    .when_some(heading, |el, heading| {
+                                        el.child(
+                                            div()
+                                                .px(px(12.))
+                                                .pt(px(8.))
+                                                .pb(px(4.))
+                                                .text_size(px(11.))
+                                                .text_color(t.text_muted())
+                                                .child(heading),
+                                        )
                                     })
+                                    .child(row)
                             })),
                     ),
             )
@@ -730,7 +778,96 @@ impl ArvineView {
 
 #[cfg(test)]
 mod tests {
-    use super::{workspace_initials, workspaces_label};
+    use super::{palette_heading, workspace_initials, workspaces_label};
+    use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
+
+    #[test]
+    fn built_lists_of_any_size_get_one_heading_per_group() {
+        let mut manager = arvine_mux::workspace::WorkspaceManager::new();
+        for workspaces in 0..5 {
+            let open: Vec<_> = manager.workspaces().into_iter().cloned().collect();
+            assert_eq!(open.len(), workspaces);
+            let entries = build_palette_entries(&open);
+            for query in ["", " ", "pane", "Switch", "zzzz"] {
+                let shown = filter_palette(&entries, query);
+                let first_target = shown.iter().position(|e| {
+                    e.title.starts_with("Switch Workspace") || e.title.starts_with("Focus Pane")
+                });
+                let mut previous = None;
+                let got: Vec<_> = shown
+                    .iter()
+                    .filter_map(|e| {
+                        let heading = palette_heading(query, previous, &e.action);
+                        previous = Some(&e.action);
+                        heading.map(|h| (h, e.title.as_str()))
+                    })
+                    .collect();
+                let mut want = Vec::new();
+                if query.is_empty() {
+                    want.push(("Commands", shown[0].title.as_str()));
+                    want.extend(
+                        first_target.map(|i| ("Workspaces and panes", shown[i].title.as_str())),
+                    );
+                }
+                assert_eq!(got, want, "{workspaces} workspaces, query {query:?}");
+            }
+            manager.create_workspace(format!("ws{workspaces}"), std::env::temp_dir());
+        }
+    }
+
+    /// Padding on the list itself would be scrolled past by `scroll_to_item(0)`.
+    #[test]
+    fn the_lists_top_and_bottom_space_is_on_its_end_children() {
+        let source: String = include_str!("panels.rs")
+            .split("mod tests")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        for need in [
+            ".px(px(8.)).gap(px(2.))",
+            ".when(idx==0,|el|el.pt(px(8.)))",
+            ".when(idx==last,|el|el.pb(px(8.)))",
+            ".pt(px(64.)).pb(px(12.))",
+        ] {
+            assert!(source.contains(need), "missing {need}");
+        }
+        assert!(!source.contains(".p(px(8.)).gap(px(2.))"));
+    }
+
+    #[test]
+    fn a_heading_opens_each_group_of_the_unsearched_list() {
+        let workspace = PaletteAction::FocusWorkspace(1);
+        let pane = PaletteAction::FocusPane(1, 2);
+        let (new, close) = (PaletteAction::NewWorkspace, PaletteAction::ClosePane);
+        let (cmds, targets) = (Some("Commands"), Some("Workspaces and panes"));
+        for (previous, action, heading) in [
+            (None, &new, cmds),
+            (Some(&new), &close, None),
+            (Some(&close), &workspace, targets),
+            (Some(&close), &pane, targets),
+            (Some(&workspace), &pane, None),
+            (Some(&pane), &workspace, None),
+            (None, &workspace, targets),
+        ] {
+            assert_eq!(palette_heading("", previous, action), heading, "{action:?}");
+            for query in ["a", " ", "split"] {
+                assert_eq!(palette_heading(query, previous, action), None, "{query:?}");
+            }
+        }
+    }
+
+    /// The built list has its commands first, so one walk of it gives one heading.
+    #[test]
+    fn the_command_list_has_one_commands_heading_at_the_top() {
+        let entries = build_palette_entries(&[]);
+        let mut previous = None;
+        for (idx, entry) in entries.iter().enumerate() {
+            let heading = palette_heading("", previous, &entry.action);
+            assert_eq!(heading, (idx == 0).then_some("Commands"), "{}", entry.title);
+            previous = Some(&entry.action);
+        }
+    }
 
     #[test]
     fn workspaces_label_shows_the_count() {
