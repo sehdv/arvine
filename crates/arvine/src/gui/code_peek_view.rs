@@ -133,12 +133,8 @@ fn side(
         )
 }
 
-pub(super) fn row(t: Theme, cells: &Row) -> gpui::Div {
-    commented_row(t, cells, (None, None))
-}
-
-/// A [`row`] with the comment buttons of its old and new side.
-fn commented_row(
+/// A row of the comparison, with the comment buttons of its old and new side.
+fn row(
     t: Theme,
     (old, new): &Row,
     (on_old, on_new): (Option<Stateful<Div>>, Option<Stateful<Div>>),
@@ -699,7 +695,7 @@ fn compare(
             new.as_ref()
                 .map(|c| comment_button(t, at, Side::New, c, cx)),
         );
-        lines.push(commented_row(t, cells, buttons).into_any_element());
+        lines.push(row(t, cells, buttons).into_any_element());
         for &i in under.get(at).into_iter().flatten() {
             lines.push(comment_box(t, shown[i], false, cx).into_any_element());
         }
@@ -1225,6 +1221,37 @@ mod tests {
             assert_eq!(place(&[], &shown).0, all, "{comments:?}");
         }
         assert_eq!(place(&rows, &[]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_comparison_row_grows_with_its_text_with_and_without_comment_buttons() {
+        let t = Theme::from_frosted(false);
+        let cell = || {
+            Some(Cell {
+                line: 1,
+                text: "long ".repeat(100),
+                changed: true,
+                cut: false,
+            })
+        };
+        let button = |id| Some(div().id(id));
+        let lines: [Row; 4] = [
+            (cell(), cell()),
+            (cell(), None),
+            (None, cell()),
+            (None, None),
+        ];
+        for cells in &lines {
+            for buttons in [(None, None), (button("old"), button("new"))] {
+                let mut drawn = row(t, cells, buttons);
+                let style = drawn.style();
+                assert_eq!(style.display, Some(gpui::Display::Flex), "{cells:?}");
+                // Side by side, and as high as the taller side.
+                assert_eq!(style.flex_direction, None, "{cells:?}");
+                assert_eq!(style.size.height, None, "{cells:?}");
+                assert_eq!(style.max_size.height, None, "{cells:?}");
+            }
+        }
     }
 
     #[test]
