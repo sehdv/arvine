@@ -73,14 +73,16 @@ fn panes_inside(mgr: &WorkspaceManager, target: &Path) -> Vec<(WorkspaceId, Pane
         .collect()
 }
 
-/// Agents whose pane sits in the worktree at `path`, one entry per pane.
-fn agents_in(mgr: &WorkspaceManager, path: &Path) -> Vec<AgentKind> {
-    mgr.workspaces()
-        .iter()
+/// Agents whose pane sits in the worktree at `path`, one entry per pane; `None` with no pane there.
+fn agents_in(mgr: &WorkspaceManager, path: &Path) -> Option<Vec<AgentKind>> {
+    let mut panes = mgr
+        .workspaces()
+        .into_iter()
         .flat_map(|ws| ws.panes.values().map(move |p| (ws.id, p)))
         .filter(|(ws, p)| mgr.pane_worktree(*ws, p.id).is_some_and(|w| w.path == path))
-        .filter_map(|(_, p)| p.agent)
-        .collect()
+        .peekable();
+    panes.peek()?;
+    Some(panes.filter_map(|(_, p)| p.agent).collect())
 }
 
 fn agent_name(agent: AgentKind) -> &'static str {
@@ -265,26 +267,20 @@ impl ArvineView {
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
+                let res = res.and_then(|(alloc, git, wts)| {
+                    let mut mgr = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ws_id, _) = mgr.open_folder(&alloc.path)?;
+                    if let Some(g) = git {
+                        mgr.set_workspace_git(ws_id, &alloc.path, g);
+                    }
+                    if let Some(w) = wts {
+                        mgr.set_workspace_worktrees(ws_id, &alloc.path, w);
+                    }
+                    Ok(())
+                });
                 this.worktree_creating = false;
                 match res {
-                    Ok((alloc, git, wts)) => {
-                        let name = alloc
-                            .branch
-                            .as_deref()
-                            .map(|b| b.strip_prefix("arvine/").unwrap_or(b).to_string())
-                            .unwrap_or_else(|| sanitize_slug(&slug));
-                        let mut mgr = bg_mgr.lock().unwrap_or_else(|e| e.into_inner());
-                        let (ws_id, _) = mgr.create_workspace(name, alloc.path.clone());
-                        if let Some(ws) = mgr.workspace_mut(ws_id) {
-                            ws.worktree_branch = alloc.branch;
-                        }
-                        if let Some(g) = git {
-                            mgr.set_workspace_git(ws_id, &alloc.path, g);
-                        }
-                        if let Some(w) = wts {
-                            mgr.set_workspace_worktrees(ws_id, &alloc.path, w);
-                        }
-                        drop(mgr);
+                    Ok(()) => {
                         this.worktree_status = None;
                         // Only the prompt that asked for this one closes.
                         if this
@@ -314,45 +310,20 @@ impl ArvineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target_canon = std::fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
-        let existing_id = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.workspaces()
-                .iter()
-                .find(|w| {
-                    std::fs::canonicalize(&w.cwd).unwrap_or_else(|_| w.cwd.clone()) == target_canon
-                })
-                .map(|w| w.id)
-        };
-        self.wiring.tab.leave();
-        if let Some(ws_id) = existing_id {
-            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = mgr.select_workspace(ws_id);
-            drop(mgr);
-        } else {
-            let name = wt
-                .branch
-                .as_deref()
-                .map(|b| b.strip_prefix("arvine/").unwrap_or(b).to_string())
-                .or_else(|| {
-                    wt.path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| "worktree".to_string());
-            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let (ws_id, _) = mgr.create_workspace(name, wt.path.clone());
-            if let Some(ws) = mgr.workspace_mut(ws_id) {
-                ws.worktree_branch = wt.branch.clone();
+        let opened = self
+            .manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_folder(&wt.path);
+        match opened {
+            Ok(_) => {
+                self.worktree_status = None;
+                self.wiring.tab.leave();
+                self.poll_dirty_events();
+                window.focus(&self.focus_handle, cx);
             }
-            if let Ok(git) = inspect_git(&wt.path) {
-                mgr.set_workspace_git(ws_id, &wt.path, git);
-            }
-            drop(mgr);
-            self.poll_dirty_events();
+            Err(err) => self.worktree_status = Some(err),
         }
-        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -626,12 +597,9 @@ impl ArvineView {
             .unwrap_or_default();
         let worktrees: Vec<WorktreeInfo> = all.iter().take(limit).cloned().collect();
         let mut statuses = self.worktree_statuses(&worktrees, cx);
-        let (open_cwds, mut agents): (Vec<PathBuf>, Vec<Vec<AgentKind>>) = {
+        let mut agents: Vec<Option<Vec<AgentKind>>> = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                mgr.workspaces().iter().map(|w| canon(&w.cwd)).collect(),
-                worktrees.iter().map(|w| agents_in(&mgr, &w.path)).collect(),
-            )
+            worktrees.iter().map(|w| agents_in(&mgr, &w.path)).collect()
         };
 
         div()
@@ -650,7 +618,7 @@ impl ArvineView {
                 )
             })
             .children(worktrees.into_iter().enumerate().map(|(idx, wt)| {
-                let is_open = open_cwds.contains(&canon(&wt.path));
+                let is_open = agents.get(idx).is_some_and(Option::is_some);
                 let label = wt.branch.clone().unwrap_or_else(|| {
                     wt.head
                         .as_deref()
@@ -668,7 +636,7 @@ impl ArvineView {
                     &wt.path.to_string_lossy(),
                     agents
                         .get_mut(idx)
-                        .map(std::mem::take)
+                        .and_then(Option::take)
                         .unwrap_or_default()
                         .as_slice(),
                     status
@@ -887,8 +855,11 @@ mod tests {
         if let Some(p) = mgr.workspace_mut(ws).and_then(|w| w.panes.get_mut(&pane)) {
             p.agent = Some(AgentKind::Codex);
         }
-        assert_eq!(agents_in(&mgr, Path::new("/r/wt")), vec![AgentKind::Codex]);
-        assert!(agents_in(&mgr, Path::new("/r")).is_empty());
+        assert_eq!(
+            agents_in(&mgr, Path::new("/r/wt")),
+            Some(vec![AgentKind::Codex])
+        );
+        assert_eq!(agents_in(&mgr, Path::new("/r")), None);
     }
 
     #[test]

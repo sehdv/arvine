@@ -69,6 +69,13 @@ pub(super) const STATUS_BAR_PX: f32 = 32.0;
 const SIDEBAR_COMPACT_W_PX: f32 = 48.0;
 /// Expanded workspace sidebar width (px); must match gui/panels.rs.
 const SIDEBAR_W_PX: f32 = 236.0;
+
+/// The focused pane of the active workspace.
+fn focused_pane(mgr: &WorkspaceManager) -> Option<(WorkspaceId, PaneId)> {
+    let ws = mgr.active_workspace_id()?;
+    Some((ws, mgr.workspace(ws)?.active_pane))
+}
+
 pub(super) struct ArvineView {
     home: PathBuf,
     pub(super) manager: Arc<Mutex<WorkspaceManager>>,
@@ -582,10 +589,10 @@ impl ArvineView {
         let cwd = cwd::active_pane_cwd(&mgr)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let idx = mgr.workspaces().len() + 1;
-        let (ws_id, _) = mgr.create_workspace(format!("workspace-{idx}"), cwd.clone());
-        if let Ok(git) = inspect_git(&cwd) {
-            mgr.set_workspace_git(ws_id, &cwd, git);
+        if let Err(e) = mgr.new_pane_in(&cwd) {
+            if let Some((ws, pane)) = focused_pane(&mgr) {
+                let _ = mgr.notify_pane(ws, pane, Some("could not start a pane".into()), e);
+            }
         }
         drop(mgr);
         self.poll_dirty_events();
@@ -607,11 +614,7 @@ impl ArvineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.active_workspace_id()
-                .and_then(|ws_id| mgr.workspace(ws_id).map(|w| (ws_id, w.active_pane)))
-        };
+        let target = focused_pane(&self.manager.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some((ws_id, pane_id)) = target {
             self.split_pane_by_id(ws_id, pane_id, axis, window, cx);
         }
@@ -651,13 +654,8 @@ impl ArvineView {
     }
 
     fn scroll_active_pty(&mut self, up: bool, lines: usize, cx: &mut Context<Self>) {
-        let active_pane = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.active_workspace_id()
-                .and_then(|id| mgr.workspace(id))
-                .map(|w| w.active_pane)
-        };
-        if let Some(pid) = active_pane {
+        let target = focused_pane(&self.manager.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some((_, pid)) = target {
             let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = ptys.get(&pid) {
                 if up {
@@ -671,13 +669,8 @@ impl ArvineView {
     }
 
     fn copy_active_buffer(&self, cx: &mut Context<Self>) {
-        let active_pane = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.active_workspace_id()
-                .and_then(|id| mgr.workspace(id))
-                .map(|w| w.active_pane)
-        };
-        if let Some(pid) = active_pane {
+        let target = focused_pane(&self.manager.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some((_, pid)) = target {
             let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = ptys.get(&pid) {
                 let text = session.snapshot().lines.join("\n");
@@ -1022,11 +1015,7 @@ impl ArvineView {
             AppShortcut::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
             AppShortcut::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
             AppShortcut::ClosePane => {
-                let target = {
-                    let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                    mgr.active_workspace_id()
-                        .and_then(|ws| mgr.workspace(ws).map(|w| (ws, w.active_pane)))
-                };
+                let target = focused_pane(&self.manager.lock().unwrap_or_else(|e| e.into_inner()));
                 if let Some((ws_id, pane_id)) = target {
                     self.close_pane_or_workspace(ws_id, pane_id, window, cx);
                 }
