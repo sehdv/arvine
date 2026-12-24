@@ -738,7 +738,7 @@ fn a_new_diff_that_failed_is_loaded_again_before_the_accept() {
     };
     let failed = Done::Diff {
         archive: None,
-        entry: Box::new(entry),
+        entry,
         diff: Err("the file could not be read".into()),
         seen: None,
         live: false,

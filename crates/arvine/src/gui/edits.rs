@@ -462,7 +462,7 @@ mod tests {
         let accept = edits.review.handle(accept).remove(0);
         let diff = |entry: &EditEntry| Job::Diff {
             archive: None,
-            entry: entry.clone(),
+            entry: Box::new(entry.clone()),
             live: false,
         };
         let mut queue = Queue::default();
@@ -494,7 +494,7 @@ mod tests {
         let entry = edits.review.pending.iter().find(|f| f.item.id == id);
         let job = |entry: &EditEntry| Job::Diff {
             archive: None,
-            entry: entry.clone(),
+            entry: Box::new(entry.clone()),
             live: true,
         };
         let job = job(&entry.unwrap().item);

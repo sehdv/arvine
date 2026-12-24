@@ -41,7 +41,7 @@ pub enum Job {
     },
     Diff {
         archive: Option<String>,
-        entry: EditEntry,
+        entry: Box<EditEntry>,
         /// Take the result from the disk even if one is recorded.
         live: bool,
     },
@@ -141,7 +141,7 @@ pub fn run(job: Job, store: &EditStore) -> Done {
             let (diff, seen) = compared(sides.map(|s| (s.old, s.new)));
             Done::Diff {
                 archive,
-                entry: Box::new(entry),
+                entry,
                 diff,
                 seen,
                 live,

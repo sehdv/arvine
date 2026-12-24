@@ -7,10 +7,13 @@ mod jobs;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use arvine_mux::edits::{Archive, Cleared, EditEntry, EditError, Fingerprint};
+use arvine_mux::edits::{Archive, Cleared, EditContext, EditEntry, EditError, Fingerprint, Wrote};
 use arvine_mux::file_tree::{tree_rows, FileStatus, NodeKind, TreeFile, TreeRow};
 use arvine_mux::text_diff::FileDiff;
+
+use crate::line_comments::{message, LineComments, Side};
 
 pub(crate) use jobs::root_names;
 pub use jobs::{run, Done, Job, Loaded, Seen};
@@ -20,6 +23,28 @@ pub type Diff = Result<FileDiff, String>;
 
 /// Busy key of a clear and of deleting all archives; entry and archive ids never look like it.
 const SESSION: &str = "session";
+
+/// Why a message has no pane.
+const BEFORE_START: &str = "edited before arvine was last started";
+const NOT_PENDING: &str = "the change is no longer waiting for review";
+
+/// Comments on a file, to be pasted into a pane or kept as unsent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// The file, as the tree names it.
+    pub name: String,
+    pub text: String,
+    /// The pane that wrote the file, or why there is none.
+    pub to: Result<EditContext, &'static str>,
+}
+
+/// The comments of an entry, with what a message needs once the entry is gone.
+#[derive(Debug)]
+struct Noted {
+    name: String,
+    wrote: Option<Wrote>,
+    comments: LineComments,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -209,6 +234,12 @@ pub struct EditReview {
     /// Diffs of the files on screen.
     diffs: HashMap<String, Slot>,
     counts: HashMap<String, Counts>,
+    /// Line comments by entry id.
+    comments: HashMap<String, Noted>,
+    /// Messages not yet taken for delivery.
+    messages: Vec<Message>,
+    /// A writer from before this may name a pane of an earlier run.
+    started_ms: u64,
     /// What an action is running on.
     busy: HashSet<String>,
     seq: u64,
@@ -221,8 +252,122 @@ impl EditReview {
         Self {
             auto_advance,
             keep_history,
+            // The clock of the store's entries. Without one, no pane is trusted.
+            started_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(u64::MAX, |d| d.as_millis() as u64),
             ..Self::default()
         }
+    }
+
+    /// Takes another time than now as the start of this app.
+    pub fn started_at(mut self, ms: u64) -> Self {
+        self.started_ms = ms;
+        self
+    }
+
+    pub fn comments(&self, id: &str) -> Option<&LineComments> {
+        self.comments.get(id).map(|noted| &noted.comments)
+    }
+
+    /// Saved comments of an entry.
+    pub fn comment_count(&self, id: &str) -> usize {
+        self.comments(id).map_or(0, LineComments::count)
+    }
+
+    /// Opens the input of a line of a pending file.
+    pub fn start_comment(&mut self, id: &str, side: Side, line: usize, quoted: &str) {
+        let Some(file) = self.pending.iter().find(|f| f.item.id == id) else {
+            return;
+        };
+        let noted = Noted {
+            name: file.path.clone(),
+            wrote: file.item.wrote.clone(),
+            comments: LineComments::default(),
+        };
+        self.save_inputs_but(id);
+        let noted = self.comments.entry(id.into()).or_insert(noted);
+        noted.comments.start(side, line, quoted);
+    }
+
+    /// Opens a saved comment.
+    pub fn edit_comment(&mut self, id: &str, index: usize) {
+        self.save_inputs_but(id);
+        if let Some(noted) = self.comments.get_mut(id) {
+            noted.comments.edit(index);
+        }
+    }
+
+    /// True while a comment input owns the keyboard; feeds it one key.
+    pub fn comment_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+    ) -> bool {
+        let mut all = self.comments.values_mut();
+        all.any(|noted| noted.comments.key(key, key_char, ctrl, alt))
+    }
+
+    /// The messages decisions and vanished files have left since the last call.
+    pub fn take_messages(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.messages)
+    }
+
+    /// Only one input is open at a time.
+    fn save_inputs_but(&mut self, id: &str) {
+        for (other, noted) in &mut self.comments {
+            if other != id {
+                noted.comments.save();
+            }
+        }
+    }
+
+    /// Takes the comments of a file that was accepted or rejected.
+    fn decided(&mut self, id: &str, accepted: bool) {
+        let Some(mut noted) = self.comments.remove(id) else {
+            return;
+        };
+        let Some(text) = message(&noted.name, accepted, &noted.comments.take()) else {
+            return;
+        };
+        let to = match noted.wrote {
+            Some(wrote) if wrote.ms >= self.started_ms => Ok(wrote.context),
+            _ => Err(BEFORE_START),
+        };
+        self.messages.push(Message {
+            name: noted.name,
+            text,
+            to,
+        });
+    }
+
+    /// Brings the comments up to the loaded list. Those of a file that is no longer pending
+    /// become unsent messages, also when its entry could no longer be read.
+    fn check_commented(&mut self) {
+        let (pending, messages) = (&self.pending, &mut self.messages);
+        self.comments.retain(|id, noted| {
+            if let Some(file) = pending.iter().find(|f| f.item.id == *id) {
+                noted.name.clone_from(&file.path);
+                noted.wrote.clone_from(&file.item.wrote);
+                return true;
+            }
+            // No decision was made here, so the header must not claim one.
+            if let Some(text) = message(&noted.name, true, &noted.comments.take()) {
+                let text = text.replacen(
+                    " was accepted. Comments:",
+                    " is no longer under review. Comments:",
+                    1,
+                );
+                messages.push(Message {
+                    name: noted.name.clone(),
+                    text,
+                    to: Err(NOT_PENDING),
+                });
+            }
+            false
+        });
     }
 
     /// Files of the shown tab; for History, those of the open archive.
@@ -412,6 +557,11 @@ impl EditReview {
                 if let Some(slot) = slot.filter(|s| s.updated_ms == Some(entry.updated_ms)) {
                     // Read again and still the same: what is drawn, coloured and seen stays.
                     if seen.is_none() || slot.seen != seen {
+                        let noted = self.comments.get_mut(&entry.id);
+                        let noted = noted.filter(|_| archive.is_none());
+                        if let (Some(noted), Ok(FileDiff::Text(text))) = (noted, &diff) {
+                            noted.comments.follow(text);
+                        }
                         slot.diff = Some(Arc::new(diff));
                         slot.number = number;
                         slot.seen = seen;
@@ -430,6 +580,9 @@ impl EditReview {
                             said += &format!(". The replaced content is at {}", kept.display());
                         }
                         self.status = Some(said);
+                        if matches!(act, Act::Accept | Act::Reject) {
+                            self.decided(&target.id, act == Act::Accept);
+                        }
                         self.leave(act.tab(), &target.id);
                     }
                     Err(EditError::Conflict) => {
@@ -586,7 +739,7 @@ impl EditReview {
             }
             jobs.push(Job::Diff {
                 archive: archive.clone(),
-                entry,
+                entry: Box::new(entry),
                 live: slot.live,
             });
         }
@@ -618,6 +771,7 @@ impl EditReview {
         self.skipped = loaded.skipped;
         self.counts = loaded.counts;
         self.drop_missing();
+        self.check_commented();
         // Only here, as a file that is acted on is on no list until the next load.
         let archived = self.archive.as_ref().and_then(|a| a.files.as_deref());
         let lists = [&self.pending, &self.accepted, &self.rejected];
