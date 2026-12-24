@@ -12,7 +12,10 @@ use arvine_mux::git::{
     WorktreeInfo, WorktreeStatus,
 };
 use arvine_mux::workspace::{AgentKind, PaneId, Workspace, WorkspaceId, WorkspaceManager};
-use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton, PromptLevel, Rgba, Window};
+use gpui::{
+    div, prelude::*, px, Context, KeyDownEvent, MouseButton, MouseDownEvent, PromptLevel, Rgba,
+    Window,
+};
 
 use super::icons;
 use super::tooltips::tip;
@@ -29,6 +32,11 @@ const BUSY: &str = "Another worktree is still being created";
 struct StatusCache(HashMap<PathBuf, (Instant, Option<Result<WorktreeStatus, String>>)>);
 
 impl gpui::Global for StatusCache {}
+
+/// A repeated click is dropped: the first click of a remove moves the rows under the pointer.
+fn is_first_click(click_count: usize) -> bool {
+    click_count <= 1
+}
 
 /// What the prompt text asks for. `:` cannot occur in a branch name, so it is a safe separator.
 #[derive(Debug, PartialEq, Eq)]
@@ -704,8 +712,10 @@ impl ArvineView {
                     .hover(|s| s.bg(t.bg_card_active()))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.open_or_switch_worktree(wt_click.clone(), window, cx);
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                            if is_first_click(e.click_count) {
+                                this.open_or_switch_worktree(wt_click.clone(), window, cx);
+                            }
                         }),
                     )
                     .child(
@@ -801,15 +811,19 @@ impl ArvineView {
                                         .tooltip(tip(t, "Remove worktree".to_string()))
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.remove_worktree_entry(
-                                                    wt_rm_path.clone(),
-                                                    wt_main.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
+                                            cx.listener(
+                                                move |this, e: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    if is_first_click(e.click_count) {
+                                                        this.remove_worktree_entry(
+                                                            wt_rm_path.clone(),
+                                                            wt_main.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            ),
                                         )
                                         .child(
                                             icons::icon(icons::CLOSE, 12., t.icon())
@@ -1017,6 +1031,14 @@ mod tests {
         };
         assert!(!untouched.finished_by(""));
         assert!(!typed.finished_by("a"));
+    }
+
+    #[test]
+    fn only_a_first_click_acts() {
+        assert!(is_first_click(1));
+        for clicks in (2..=1000).chain([usize::MAX]) {
+            assert!(!is_first_click(clicks), "click {clicks}");
+        }
     }
 
     #[test]
