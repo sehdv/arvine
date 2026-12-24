@@ -12,6 +12,7 @@ use gpui::{
     Svg, Transformation, UniformListScrollHandle,
 };
 
+use super::code_peek_diff::visible;
 use super::code_peek_view::button;
 use super::edits::menu::open_label;
 use super::edits::{action_button, acts};
@@ -126,9 +127,9 @@ fn file_label(name: &str, status: &FileStatus) -> String {
     match status {
         FileStatus::Renamed { from } => {
             let old = from.rsplit(['/', '\\']).next().unwrap_or(from);
-            format!("{old} → {name}")
+            visible(&format!("{old} → {name}"))
         }
-        _ => name.into(),
+        _ => visible(name),
     }
 }
 
@@ -249,6 +250,11 @@ pub(super) fn arrow(open: bool, t: Theme) -> Svg {
     })
 }
 
+/// The text of a folder row's name.
+fn folder_label(row: &TreeRow) -> String {
+    visible(&row.name)
+}
+
 pub(super) fn folder_row(row: &TreeRow, t: Theme) -> Stateful<Div> {
     let name = div()
         .min_w(px(0.))
@@ -257,7 +263,7 @@ pub(super) fn folder_row(row: &TreeRow, t: Theme) -> Stateful<Div> {
         .when(row.kind == NodeKind::Repo, |el| {
             el.font_weight(FontWeight::SEMIBOLD)
         })
-        .child(row.name.clone());
+        .child(folder_label(row));
     list_row(t, format!("edit-folder-{}", row.key), indent(row.depth))
         .children(guides(row.depth, t))
         .child(arrow(row.open, t))
@@ -316,7 +322,7 @@ pub(super) fn file_cells_as<T>(
         .text_size(px(13.))
         .text_color(color)
         .when(struck, |el| el.line_through())
-        .tooltip(tip(t, path))
+        .tooltip(tip(t, visible(&path)))
         .child(file_label(&row.name, &file.status));
     // A selected row keeps its shade under the pointer.
     let shade = if selected {
@@ -663,6 +669,16 @@ mod tests {
     }
 
     #[test]
+    fn both_names_of_a_rename_are_marked_once() {
+        // The held list hands over names that are marked already.
+        let marked = "a⟨U+202E⟩.rs";
+        for (from, name) in [("src/a\u{202e}.rs", "a\u{202e}.rs"), (marked, marked)] {
+            let status = FileStatus::Renamed { from: from.into() };
+            assert_eq!(file_label(name, &status), format!("{marked} → {marked}"));
+        }
+    }
+
+    #[test]
     fn an_empty_tab_says_why() {
         let mut review = EditReview::new(true, true);
         let text = empty_text(&review).unwrap();
@@ -844,6 +860,83 @@ mod tests {
                 let want: Vec<_> = colors.into_iter().map(|c| Some(c.into())).collect();
                 assert_eq!(got, want, "+{added} -{removed}");
             }
+        }
+    }
+
+    /// The names the rail draws once an agent has made these files.
+    fn drawn_names(files: &[String]) -> Vec<String> {
+        use crate::edit_review::run;
+        use arvine_mux::edits::{EditContext, EditStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let store = EditStore::new(&dir.path().join("home"), Duration::from_secs(20));
+        let pane = EditContext {
+            agent: "agent".into(),
+            workspace: 1,
+            pane: 1,
+        };
+        for name in files {
+            let path = repo.join(name);
+            store.begin_edit(&pane, &path).unwrap();
+            std::fs::write(&path, "new\n").unwrap();
+            store.finish_edit(&pane, &path).unwrap();
+        }
+        let mut review = EditReview::new(true, true);
+        for job in review.handle(Action::Reload) {
+            review.finish(run(job, &store));
+        }
+        let rows = review.rows();
+        let names = rows.iter().filter_map(|row| match row.kind {
+            NodeKind::File(i) => Some(file_label(&row.name, &review.files()[i].status)),
+            _ => None,
+        });
+        names.collect()
+    }
+
+    #[test]
+    fn a_name_that_reorders_its_letters_is_marked() {
+        // Drawn unmarked, this reads as "bill_exe.pdf".
+        let drawn = drawn_names(&["bill_\u{202e}fdp.exe".into()]);
+        assert!(drawn[0].contains("U+202E"), "{drawn:?}");
+    }
+
+    #[test]
+    fn no_name_is_drawn_with_a_character_that_hides_or_reorders() {
+        use crate::gui::code_peek_diff::hidden_char;
+
+        let hidden = "\u{ad}\u{61c}\u{200b}\u{200e}\u{202e}\u{2060}\u{2066}\u{3164}\u{feff}";
+        let mut files = Vec::new();
+        for c in hidden.chars() {
+            let at = u32::from(c);
+            files.extend([
+                format!("{c}a{at}"),
+                format!("a{c}{at}"),
+                format!("a{at}{c}"),
+            ]);
+        }
+        let drawn = drawn_names(&files);
+        assert_eq!(drawn.len(), files.len());
+        let raw: Vec<_> = drawn.iter().filter(|n| n.contains(hidden_char)).collect();
+        assert!(raw.is_empty(), "drawn as they are: {raw:?}");
+    }
+
+    #[test]
+    fn a_folder_rows_name_is_marked_like_a_files() {
+        for (name, drawn) in [
+            ("src/gui", "src/gui"),
+            ("fdp_\u{202e}exe", "fdp_⟨U+202E⟩exe"),
+            ("\u{200b}a\u{2066}", "⟨U+200B⟩a⟨U+2066⟩"),
+            ("a\nb\tc", "a⟨U+000A⟩b→   c"),
+            // The held list hands over names that are marked already.
+            ("a⟨U+202E⟩", "a⟨U+202E⟩"),
+        ] {
+            let row = TreeRow {
+                name: name.into(),
+                ..tree_row(NodeKind::Folder, 1)
+            };
+            assert_eq!(folder_label(&row), drawn, "{name:?}");
         }
     }
 }

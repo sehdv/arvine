@@ -204,6 +204,19 @@ fn revert_returns_to_pending_with_the_original_baseline() {
 }
 
 #[test]
+fn accepting_exactly_the_agents_version_leaves_an_unasked_reject_possible() {
+    let f = Fixture::new();
+    let (path, id) = f.edited();
+    let seen = bytes(NEW).fingerprint();
+    for seen in [None, Some(&seen)] {
+        f.store.accept(&id, seen).unwrap();
+        f.store.revert(&id, false).unwrap();
+    }
+    f.store.reject(&id, false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), OLD);
+}
+
+#[test]
 fn forced_revert_does_not_hide_the_users_change() {
     let f = Fixture::new();
     let (path, id) = f.edited();
@@ -234,6 +247,39 @@ fn a_user_edit_blocks_reject_until_forced_and_is_kept() {
     f.store.reapply(&id, false).unwrap();
     f.edit(&path, NEW);
     assert_eq!(fs::read(&kept).unwrap(), USER);
+}
+
+#[test]
+fn only_a_forced_reject_of_a_users_change_makes_the_next_reject_ask() {
+    let f = Fixture::new();
+    let (path, id) = f.edited();
+    for force in [false, true] {
+        f.store.reject(&id, force).unwrap();
+        f.store.reapply(&id, false).unwrap();
+    }
+    // Both replaced only the agent's version, so this one needs no force either.
+    f.store.reject(&id, false).unwrap();
+    f.store.reapply(&id, false).unwrap();
+
+    fs::write(&path, USER).unwrap();
+    f.store.reject(&id, true).unwrap();
+    f.store.reapply(&id, false).unwrap();
+    assert_eq!(f.store.reject(&id, false), Err(EditError::Conflict));
+    assert_eq!(fs::read(&path).unwrap(), USER);
+}
+
+#[test]
+fn the_list_says_when_the_user_changed_the_file_between_agent_edits() {
+    for user_wrote in [false, true] {
+        let f = Fixture::new();
+        let (path, id) = f.edited();
+        if user_wrote {
+            fs::write(&path, USER).unwrap();
+        }
+        assert_eq!(f.edit(&path, b"agent\n"), id);
+        let pending = f.list().pending;
+        assert_eq!(pending[0].outside(), user_wrote, "user wrote: {user_wrote}");
+    }
 }
 
 #[test]
@@ -364,6 +410,38 @@ fn finish_without_begin_records_nothing() {
         None
     );
     assert_eq!(f.ids(), [none(), none(), none()]);
+}
+
+#[test]
+fn a_finish_without_a_begin_asks_before_undoing_content_not_on_record() {
+    let other = EditContext {
+        pane: 3,
+        ..context()
+    };
+    // Whether an agent version is on record, what the file holds at the finish, whether a
+    // reject must ask.
+    for (recorded, disk, asks) in [(true, NEW, false), (true, USER, true), (false, USER, true)] {
+        let f = Fixture::new();
+        let path = f.file("a.txt");
+        fs::write(&path, OLD).unwrap();
+        let id = if recorded {
+            f.edit(&path, NEW)
+        } else {
+            f.store.begin_edit(&other, &path).unwrap()
+        };
+        fs::write(&path, disk).unwrap();
+        assert_eq!(
+            f.store.finish_edit(&context(), &path).unwrap(),
+            Some(id.clone())
+        );
+        let (result, left) = if asks {
+            (Err(EditError::Conflict), disk)
+        } else {
+            (Ok(None), OLD)
+        };
+        assert_eq!(f.store.reject(&id, false), result, "{recorded} {asks}");
+        assert_eq!(fs::read(&path).unwrap(), left, "{recorded} {asks}");
+    }
 }
 
 #[test]
@@ -724,7 +802,111 @@ fn contents_reads_one_entry_and_checks_its_id() {
     fs::write(f.entry_dir(&broken).join("entry.json"), "{").unwrap();
     assert_eq!(f.store.contents(&id).unwrap(), contents(OLD, NEW));
     let nested = format!("../review/{id}");
-    for bad in [&broken, "../review", &nested, "", ".", "00", "lock"] {
+    for bad in [
+        &broken,
+        "../review",
+        &nested,
+        "",
+        ".",
+        "00",
+        "lock",
+        "stamp",
+    ] {
         assert_eq!(f.store.contents(bad), Err(EditError::NotFound), "{bad}");
     }
+}
+
+#[test]
+fn only_windows_takes_paths_that_differ_in_case_for_one_file() {
+    let f = Fixture::new();
+    // Files and folders that do not exist yet keep the case they were asked with.
+    for (first, second) in [
+        ("New.txt", "nEW.TXT"),
+        ("Deep/Folder/file.rs", "dEEP/folder/FILE.RS"),
+        ("\u{dc}bung.txt", "\u{fc}bung.TXT"),
+    ] {
+        let path = f.file(second);
+        let id = f.begin(&f.file(first));
+        let other = f.begin(&path);
+        assert_eq!(id == other, cfg!(windows), "{second}");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, NEW).unwrap();
+        let finished = f.store.finish_edit(&context(), &path).unwrap();
+        assert_eq!(finished, Some(other), "{second}");
+    }
+}
+
+#[test]
+fn files_whose_path_hashes_collide_do_not_mix() {
+    let f = Fixture::new();
+    let [a, b] = ["a.txt", "b.txt"].map(|name| f.file(name));
+    fs::write(&a, OLD).unwrap();
+    fs::write(&b, USER).unwrap();
+    let id_a = f.edit(&a, NEW);
+    let id_b = f.begin(&b);
+    // An id starts with the hash of its path: give `a`'s entry, the older one, `b`'s.
+    assert_ne!(id_a[..16], id_b[..16]);
+    let forged = format!("{}{}", &id_b[..16], &id_a[16..]);
+    fs::rename(f.entry_dir(&id_a), f.entry_dir(&forged)).unwrap();
+    let meta = f.entry_dir(&forged).join("entry.json");
+    let json = fs::read_to_string(&meta).unwrap();
+    fs::write(&meta, json.replace(&id_a, &forged)).unwrap();
+
+    fs::write(&b, NEW).unwrap();
+    let finished = f.store.finish_edit(&context(), &b).unwrap();
+    assert_eq!(finished, Some(id_b.clone()));
+    assert_eq!(f.store.contents(&id_b).unwrap(), contents(USER, NEW));
+    // With nothing of its own pending, `b` still takes up nothing of `a`'s.
+    f.store.accept(&id_b, None).unwrap();
+    assert_eq!(f.store.finish_edit(&context(), &b).unwrap(), None);
+    let next = f.begin(&b);
+    assert!(next != forged && next != id_b, "{next}");
+    assert_eq!(f.store.contents(&forged).unwrap(), contents(OLD, NEW));
+}
+
+#[test]
+fn times_keep_rising_when_the_clock_goes_back() {
+    let f = Fixture::new();
+    let entries = || {
+        let list = f.list();
+        [list.pending, list.accepted, list.rejected].concat()
+    };
+    let updated = |id: &str| entries().iter().find(|e| e.id == id).unwrap().updated_ms;
+    let newest = || entries().iter().map(|e| e.updated_ms).max().unwrap();
+    let stamp = f.dir.path().join("home/review/stamp");
+
+    let a = f.edit(&f.file("a.txt"), NEW);
+    // As if the clock had been set back by years since the last change.
+    let ahead = updated(&a) + 100_000_000_000;
+    fs::write(&stamp, ahead.to_string()).unwrap();
+    // A hook does not read the entries of other files, and still stamps after them.
+    let b = f.edit(&f.file("b.txt"), NEW);
+    assert!(updated(&b) > ahead);
+    let c = f.edit(&f.file("c.txt"), NEW);
+    assert!(updated(&c) > updated(&b));
+
+    // Without the stamp file a hook goes on from its own file's entries.
+    let before = updated(&b);
+    fs::remove_file(&stamp).unwrap();
+    f.edit(&f.file("b.txt"), USER);
+    assert!(updated(&b) > before);
+
+    // A call that reads every entry goes on from the newest, whatever became of the file.
+    for lost in [None, Some(""), Some("soon"), Some("1")] {
+        let before = newest();
+        match lost {
+            Some(text) => fs::write(&stamp, text).unwrap(),
+            None => fs::remove_file(&stamp).unwrap(),
+        }
+        f.store.accept(&a, None).unwrap();
+        assert!(updated(&a) > before, "{lost:?}");
+        f.store.revert(&a, false).unwrap();
+    }
+
+    // Clearing takes the entries, not the last time given out.
+    let before = newest();
+    f.store.clear(false, true).unwrap();
+    let d = f.edit(&f.file("d.txt"), NEW);
+    assert!(updated(&d) > before);
+    assert_eq!(f.list().skipped, []);
 }

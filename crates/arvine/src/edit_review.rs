@@ -101,15 +101,16 @@ pub struct Target {
     pub act: Act,
     pub id: String,
     pub name: String,
-    /// Accept: the content the user means.
+    /// The content the user means: an accept takes only this, and so does an act confirmed in
+    /// a comparison.
     seen: Option<Seen>,
 }
 
 /// A question that waits for `Confirm` or `Cancel`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    /// The file differs from what its entry recorded or, for an accept, from what was seen, so the
-    /// action changed nothing.
+    /// The file differs from what its entry recorded or from what was seen, so the action changed
+    /// nothing.
     Conflict(Target),
     Clear {
         pending: usize,
@@ -117,7 +118,7 @@ pub enum Ask {
     DeleteArchives,
 }
 
-/// What an entry recorded or, for an accept, what was shown (old) against what is on disk (new).
+/// What an entry recorded, what was shown or the original (old) against what is on disk (new).
 #[derive(Debug)]
 pub struct Compare {
     pub target: Target,
@@ -126,9 +127,22 @@ pub struct Compare {
     /// See [`EditReview::loaded_diff`].
     pub number: u64,
     pub open: HashSet<usize>,
+    /// The left side is the original; false while loading.
+    original: bool,
     /// The disk side.
     seen: Option<Seen>,
     seq: u64,
+}
+
+impl Compare {
+    /// What the left side is.
+    pub fn left(&self) -> &'static str {
+        match self.target.act {
+            _ if self.original => "the original",
+            Act::Accept => "what was shown",
+            _ => "what this entry recorded",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -333,7 +347,7 @@ impl EditReview {
             Action::ClearSession if self.pending.is_empty() => self.clear(false),
             Action::ClearSession => {
                 let pending = self.pending.len();
-                self.ask = Some(Ask::Clear { pending });
+                self.raise(Ask::Clear { pending });
                 Vec::new()
             }
             Action::OpenArchive(id) => {
@@ -352,7 +366,9 @@ impl EditReview {
             }
             Action::DeleteArchive(id) => self.delete_archive(Some(id)),
             Action::DeleteAllArchives => {
-                self.ask = (!self.archives.is_empty()).then_some(Ask::DeleteArchives);
+                if !self.archives.is_empty() {
+                    self.raise(Ask::DeleteArchives);
+                }
                 Vec::new()
             }
         }
@@ -401,17 +417,23 @@ impl EditReview {
                         if let Some(slot) = slot.filter(|_| act == Act::Accept) {
                             slot.live = true;
                         }
-                        self.ask = Some(Ask::Conflict(target));
+                        self.raise(Ask::Conflict(target));
                     }
                     Err(e) => self.status = Some(format!("{} {name}: {e}", act.label())),
                 }
                 self.settled()
             }
-            Done::Compared { seq, diff, seen } => {
+            Done::Compared {
+                seq,
+                original,
+                diff,
+                seen,
+            } => {
                 let number = self.next_seq();
                 if let Some(compare) = self.compare.as_mut().filter(|c| c.seq == seq) {
                     compare.diff = Some(Arc::new(diff));
                     compare.number = number;
+                    compare.original = original;
                     compare.seen = seen;
                 }
                 Vec::new()
@@ -421,7 +443,7 @@ impl EditReview {
                 match result {
                     Ok(cleared) => self.status = Some(said_cleared(archive, &cleared)),
                     Err(EditError::PendingLeft(pending)) => {
-                        self.ask = Some(Ask::Clear { pending });
+                        self.raise(Ask::Clear { pending });
                     }
                     Err(e) => self.status = Some(format!("Clear session: {e}")),
                 }
@@ -474,6 +496,13 @@ impl EditReview {
         self.review_all = false;
         self.archive = None;
         self.compare = None;
+    }
+
+    /// Every question starts here. It closes a comparison, whose button sends the same `Confirm`
+    /// and would answer the question instead.
+    fn raise(&mut self, ask: Ask) {
+        self.compare = None;
+        self.ask = Some(ask);
     }
 
     /// The open folds of an entry's diff, or of the comparison while one is shown.
@@ -622,16 +651,23 @@ impl EditReview {
         started
     }
 
-    /// The result of a pending file as last shown, else as last counted.
+    /// The result of a pending file as its diff shows it while it is on screen, where no diff
+    /// yet means not seen. Off screen, as last counted. An open comparison is drawn in place of
+    /// the diffs, and may be older than its own file, so neither is seen then.
     fn seen(&self, id: &str) -> Option<Seen> {
-        let shown = self.diffs.get(id).and_then(|slot| slot.seen.clone());
-        shown.or_else(|| {
-            let file = self.pending.iter().find(|f| f.item.id == id)?;
-            let counts = self.counts.get(id)?;
-            (counts.updated_ms == file.item.updated_ms).then_some(Seen {
-                fingerprint: counts.fingerprint,
-                content: None,
-            })
+        let shown = self.shown().iter().any(|shown| shown == id);
+        let compare = self.compare.as_ref();
+        if compare.is_some_and(|c| shown || c.target.id == id) {
+            return None;
+        }
+        if shown {
+            return self.diffs.get(id)?.seen.clone();
+        }
+        let file = self.pending.iter().find(|f| f.item.id == id)?;
+        let counts = self.counts.get(id)?;
+        (counts.updated_ms == file.item.updated_ms).then_some(Seen {
+            fingerprint: counts.fingerprint,
+            content: None,
         })
     }
 
@@ -658,21 +694,16 @@ impl EditReview {
         vec![Job::Act { target, force }]
     }
 
-    /// Goes ahead after a comparison. An accept is for the disk side it showed, nothing newer.
+    /// Goes ahead after a comparison, for the disk side it showed and nothing newer.
     fn confirm_compared(&mut self) -> Vec<Job> {
-        let accept = |c: &Compare| c.target.act == Act::Accept;
-        if self
-            .compare
-            .as_ref()
-            .is_some_and(|c| accept(c) && c.seen.is_none())
-        {
-            self.status = Some("Not accepted: the comparison is not shown yet".into());
-            return Vec::new();
-        }
-        let Some(compare) = self.compare.take() else {
+        let Some(compare) = self.compare.take_if(|c| c.seen.is_some()) else {
+            if let Some(Compare { target, .. }) = &self.compare {
+                let (act, name) = (target.act.label(), &target.name);
+                self.status = Some(format!("{act} {name}: the comparison is not shown yet"));
+            }
             return Vec::new();
         };
-        let force = !accept(&compare);
+        let force = compare.target.act != Act::Accept;
         self.act(compare.target.act, compare.target.id, force, compare.seen)
     }
 
@@ -692,6 +723,7 @@ impl EditReview {
             diff: None,
             number: 0,
             open: HashSet::new(),
+            original: false,
             seen: None,
             seq,
         });
@@ -705,6 +737,7 @@ impl EditReview {
         vec![Job::Clear {
             archive: self.keep_history,
             include_pending,
+            listed: self.pending.iter().map(|f| f.item.id.clone()).collect(),
         }]
     }
 

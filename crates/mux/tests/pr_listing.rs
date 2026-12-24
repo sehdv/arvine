@@ -1,5 +1,6 @@
 use arvine_mux::git::{
-    parse_pull_requests_json, parse_worktree_porcelain, GitSummary, PullRequestInfo,
+    list_pull_requests, parse_pull_requests_json, parse_worktree_porcelain, GitSummary,
+    PullRequestInfo,
 };
 use arvine_mux::workspace::{WorkspaceId, WorkspaceManager};
 
@@ -89,4 +90,17 @@ fn a_late_result_for_a_directory_the_workspace_left_is_dropped() {
     let w = m.workspace(ws).expect("ws");
     assert!(w.git.is_none() && w.worktrees.is_empty() && w.prs.is_empty());
     assert_eq!((w.prs_error.as_deref(), m.revision()), (None, rev));
+}
+
+#[test]
+fn a_missing_gh_is_named_and_a_missing_directory_is_not_blamed_on_it() {
+    // PATH is for the whole process; nothing else in this file runs a program.
+    std::env::set_var("PATH", "no-such-folder");
+    let dir = tempfile::tempdir().expect("tmp");
+    assert_eq!(
+        list_pull_requests(dir.path()),
+        Err("gh was not found".into())
+    );
+    let gone = list_pull_requests(&dir.path().join("deleted")).expect_err("no directory");
+    assert_ne!(gone, "gh was not found");
 }

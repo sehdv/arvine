@@ -114,7 +114,8 @@ pub struct EditEntry {
     pub(super) rejected_ms: Option<u64>,
     /// Who began an edit that has not finished.
     pub(super) editing: Vec<EditContext>,
-    /// Holds a change made between two edits, not by an agent; rejecting would undo that too.
+    /// Holds content not known to be an agent's, from between edits or a forced call; rejecting
+    /// would undo that too.
     pub(super) outside: bool,
     /// Unix permissions of the file when last seen, for restoring it after a deletion.
     pub(super) mode: Option<u32>,
@@ -139,6 +140,11 @@ impl EditEntry {
     /// False until an edit's result was recorded.
     pub fn agent_version_known(&self) -> bool {
         self.latest.is_some()
+    }
+
+    /// A reject would also undo content that is not known to be the agent's.
+    pub fn outside(&self) -> bool {
+        self.outside
     }
 }
 

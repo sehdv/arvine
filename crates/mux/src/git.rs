@@ -598,7 +598,10 @@ pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
     ]);
     let out = match output_with_timeout(&mut gh, Duration::from_secs(20)) {
         Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // A deleted `cwd` is "not found" too, and is not gh's fault.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && cwd.is_dir() => {
+            return Err("gh was not found".to_string())
+        }
         Err(e) => return Err(format!("failed to run gh: {e}")),
     };
     if !out.status.success() {

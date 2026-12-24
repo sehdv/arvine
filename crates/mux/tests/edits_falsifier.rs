@@ -431,3 +431,63 @@ fn two_panes_in_any_order_with_a_decision_between_lose_nothing() {
         }
     }
 }
+
+#[test]
+fn a_users_change_that_was_accepted_and_reverted_is_not_undone_unasked() {
+    let f = Fixture::new();
+    let path = f.file("a.txt", Some(OLD));
+    f.edit(&path, NEW);
+    fs::write(&path, USER).unwrap();
+    let id = f.pending(&path).unwrap();
+    f.store.accept(&id, None).unwrap();
+    f.store.revert(&id, false).unwrap();
+    assert_eq!(f.store.reject(&id, false), Err(EditError::Conflict));
+    assert_eq!(fs::read(&path).unwrap(), USER);
+}
+
+#[test]
+fn no_way_to_record_a_users_change_lets_a_reject_undo_it_unasked() {
+    type Record = fn(&Fixture, &Path);
+    let cases: [(&str, Record); 4] = [
+        ("accepted after an edit, then reverted", |f, path| {
+            f.edit(path, NEW);
+            fs::write(path, USER).unwrap();
+            let id = f.pending(path).unwrap();
+            f.store.accept(&id, None).unwrap();
+            f.store.revert(&id, false).unwrap();
+        }),
+        ("accepted after a denied edit, then reverted", |f, path| {
+            f.begin(path, 1);
+            fs::write(path, USER).unwrap();
+            let id = f.pending(path).unwrap();
+            f.store.accept(&id, None).unwrap();
+            f.store.revert(&id, false).unwrap();
+        }),
+        ("rejected by force, then re-applied", |f, path| {
+            f.edit(path, NEW);
+            fs::write(path, USER).unwrap();
+            let id = f.pending(path).unwrap();
+            f.store.reject(&id, true).unwrap();
+            f.store.reapply(&id, false).unwrap();
+        }),
+        ("before an edit whose begin was missed", |f, path| {
+            f.edit(path, NEW);
+            fs::write(path, USER).unwrap();
+            fs::write(path, AGENT).unwrap();
+            f.store.finish_edit(&context(1), path).unwrap();
+        }),
+    ];
+    let mut undone = Vec::new();
+    for (case, record) in cases {
+        let f = Fixture::new();
+        let path = f.file("a.txt", Some(OLD));
+        record(&f, &path);
+        let before = fs::read(&path).unwrap();
+        let id = f.pending(&path).expect(case);
+        let refused = f.store.reject(&id, false) == Err(EditError::Conflict);
+        if !refused || fs::read(&path).unwrap() != before {
+            undone.push(case);
+        }
+    }
+    assert!(undone.is_empty(), "undone without asking: {undone:?}");
+}

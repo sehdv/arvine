@@ -2,27 +2,30 @@
 //! shows its files in the same rows. Paths and contents are untrusted and only ever drawn as text.
 
 mod colour;
+mod title;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arvine_mux::file_tree::{FileStatus, TreeFile};
+use arvine_mux::file_tree::TreeFile;
 use arvine_mux::text_diff::{FileDiff, Line, LineEnd, RowAt, TextDiff};
 use gpui::{
     div, font, pattern_slash, point, prelude::*, px, uniform_list, AnyElement, App, Context, Div,
-    Entity, HighlightStyle, MouseButton, Rgba, ScrollEvent, SharedString, Stateful, StyledText,
+    Entity, HighlightStyle, MouseButton, ScrollEvent, SharedString, Stateful, StyledText,
     UniformListScrollHandle, Window,
 };
 
 pub(super) use colour::Colours;
 use colour::{paint, token_colour};
+use title::title;
 
+use super::code_peek_diff::visible;
 use super::edits::{acts, PeekView};
 use super::pr_list::badge;
 use super::tooltips::tip;
 use super::wiring::Wiring;
-use super::{edits_rail, icons, ArvineView};
-use crate::edit_review::{Act, Action, Ask, Diff, EditReview, File, Tab};
+use super::ArvineView;
+use crate::edit_review::{Act, Action, Ask, Diff, EditReview, File, Tab, Target};
 use crate::theme::{Radius, Space, Theme};
 
 /// Height of every row.
@@ -43,7 +46,7 @@ struct Question {
 fn question(ask: &Ask, state: &EditReview) -> Question {
     match ask {
         Ask::Conflict(target) => {
-            let (name, verb) = (&target.name, target.act.label());
+            let (name, verb) = (visible(&target.name), target.act.label());
             // Reject is also refused for an outside change while the file matches the record.
             let (title, differs) = match target.act {
                 Act::Accept => ("This file has changed.", "is no longer what was shown"),
@@ -93,6 +96,17 @@ fn question(ask: &Ask, state: &EditReview) -> Question {
             confirm: "Delete all".into(),
         },
     }
+}
+
+/// Says what the two sides of a comparison are.
+fn comparison(target: &Target, left: &str) -> String {
+    let name = visible(&target.name);
+    format!("{name}: left is {left}, right is what is on disk now.")
+}
+
+/// The status messages as drawn; they name files.
+fn status_lines(review: &EditReview) -> Vec<String> {
+    review.status().iter().map(|s| visible(s)).collect()
 }
 
 /// What the rows are of; scroll positions are kept by it.
@@ -147,7 +161,7 @@ impl Section {
     fn note(&self) -> String {
         match self.diff.as_deref() {
             None => "Loading...".into(),
-            Some(Err(e)) => e.clone(),
+            Some(Err(e)) => visible(e),
             Some(Ok(FileDiff::Binary)) => "Binary file, no text to compare".into(),
             Some(Ok(FileDiff::TooLarge)) => "The file is too large to compare".into(),
             Some(Ok(FileDiff::Text(_))) => "Empty file".into(),
@@ -741,38 +755,6 @@ fn pill(
         }))
 }
 
-/// Type icon, path in the colour of its status, and counts if it has lines.
-fn title<T>(file: &TreeFile<T>, lines: bool, t: Theme) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(Space::sm())
-        .child(icons::file_icon(t, &file.path))
-        .children(title_texts(file, lines, t))
-}
-
-/// The path, both of them if renamed, then the counts.
-fn title_texts<T>(file: &TreeFile<T>, lines: bool, t: Theme) -> Vec<Div> {
-    let path = match &file.status {
-        FileStatus::Renamed { from } => format!("{from} → {}", file.path),
-        _ => file.path.clone(),
-    };
-    let path = div()
-        .min_w(px(0.))
-        .truncate()
-        .font_family(CODE_FONT)
-        .text_color(edits_rail::name_look(&file.status, t).0)
-        .child(path);
-    let mut texts = vec![path];
-    if lines {
-        let count =
-            |colour: Rgba, text: String| div().flex_shrink_0().text_color(colour).child(text);
-        texts.push(count(t.file_added(), format!("+{}", file.added)));
-        texts.push(count(t.file_deleted(), format!("-{}", file.removed)));
-    }
-    texts
-}
-
 /// The row that starts a file in review-all.
 fn head(row: Div, file: &File, lines: bool, t: Theme, cx: &mut Context<ArvineView>) -> Div {
     let id = &file.item.id;
@@ -792,7 +774,7 @@ fn head(row: Div, file: &File, lines: bool, t: Theme, cx: &mut Context<ArvineVie
 
 /// Status lines in one, cut to the room there is; the tooltip has all of it.
 fn status_text(review: &EditReview, t: Theme) -> AnyElement {
-    let status = review.status().join(" · ");
+    let status = status_lines(review).join(" · ");
     let out = div().flex_1().min_w(px(0.));
     if status.is_empty() {
         return out.into_any_element();
@@ -939,7 +921,7 @@ pub(super) fn render(state: &EditReview, t: Theme, cx: &mut Context<ArvineView>)
         .flex_col()
         // A tool line has the status in it.
         .when(state.compare.is_some() || state.shown().is_empty(), |el| {
-            el.children(state.status().into_iter().map(|s| {
+            el.children(status_lines(state).into_iter().map(|s| {
                 let line = div().flex_shrink_0().px(Space::md()).py(Space::xs());
                 line.text_color(t.text_muted()).child(s)
             }))
@@ -960,18 +942,10 @@ pub(super) fn render(state: &EditReview, t: Theme, cx: &mut Context<ArvineView>)
     }
     if let Some(compare) = &state.compare {
         let target = &compare.target;
-        let was = match target.act {
-            Act::Accept => "what was shown",
-            _ => "what this entry recorded",
-        };
-        let said = format!(
-            "{}: left is {was}, right is what is on disk now.",
-            target.name
-        );
         let confirm = format!("{} anyway", target.act.label());
         let (no, yes) = (Action::Cancel, Action::Confirm);
         out = out.child(
-            asking(said)
+            asking(comparison(target, compare.left()))
                 .child(pill(t, "cmp-no", "Close", None, false, no, cx))
                 .child(pill(t, "cmp-yes", confirm, None, false, yes, cx)),
         );
@@ -1199,64 +1173,21 @@ mod tests {
         assert!(Section::default().has_lines());
     }
 
-    #[test]
-    fn the_title_has_the_list_colours_of_its_status_never_struck_through() {
-        let renamed = FileStatus::Renamed { from: "a".into() };
-        for light in [false, true] {
-            let mut t = Theme::from_frosted(false);
-            t.light = light;
-            for status in [
-                FileStatus::Added,
-                FileStatus::Modified,
-                FileStatus::Deleted,
-                renamed.clone(),
-            ] {
-                let file = TreeFile {
-                    repo: "repo".into(),
-                    worktree: "main".into(),
-                    path: "b".into(),
-                    status,
-                    added: 3,
-                    removed: 2,
-                    item: (),
-                };
-                let name = edits_rail::name_look(&file.status, t).0;
-                for (lines, colours) in [
-                    (false, vec![name]),
-                    (true, vec![name, t.file_added(), t.file_deleted()]),
-                ] {
-                    let texts = title_texts(&file, lines, t).into_iter();
-                    let got: Vec<_> = texts
-                        .map(|mut text| {
-                            let style = &text.style().text;
-                            (style.color, style.strikethrough)
-                        })
-                        .collect();
-                    let want: Vec<_> = colours
-                        .into_iter()
-                        .map(|c| (Some(c.into()), None))
-                        .collect();
-                    assert_eq!(got, want, "{:?} light={light} lines={lines}", file.status);
-                }
-            }
-        }
-    }
-
     /// Ten rows and a half.
     const HEIGHT: f32 = 10.5 * ROW;
 
     /// Review-all of new files "0", "1", ... with the given numbers of lines.
-    struct All {
+    pub(super) struct All {
         dir: TempDir,
         store: EditStore,
-        review: EditReview,
+        pub(super) review: EditReview,
         view: DiffView,
         /// Diffs that are not loaded yet.
         waiting: Vec<Job>,
     }
 
     impl All {
-        fn new(lengths: &[usize]) -> Self {
+        pub(super) fn new(lengths: &[usize]) -> Self {
             let dir = tempfile::tempdir().unwrap();
             fs::create_dir_all(dir.path().join("repo/.git")).unwrap();
             let store = EditStore::new(&dir.path().join("home"), Duration::from_secs(2));
@@ -1297,7 +1228,7 @@ mod tests {
             self.view.sync(&self.review);
         }
 
-        fn load(&mut self) {
+        pub(super) fn load(&mut self) {
             for job in std::mem::take(&mut self.waiting) {
                 self.review.finish(run(job, &self.store));
                 self.view.sync(&self.review);
@@ -1481,6 +1412,36 @@ mod tests {
             let q = question(&Ask::Conflict(target.clone()), &all.review);
             assert_eq!(q.title, title);
             assert_eq!(q.text, format!("{} {rest}", target.name));
+        }
+    }
+
+    /// Names with a character that reorders or hides text, and an ordinary one, as drawn.
+    pub(super) const NAMES: [(&str, &str); 3] = [
+        ("bill_\u{202e}fdp.exe", "bill_⟨U+202E⟩fdp.exe"),
+        ("src/a\u{200b}b.rs", "src/a⟨U+200B⟩b.rs"),
+        ("src/main plan.rs", "src/main plan.rs"),
+    ];
+
+    #[test]
+    fn questions_and_messages_mark_names_that_hide_or_reorder_text() {
+        let mut all = All::new(&[3]);
+        all.load();
+        fs::write(all.dir.path().join("repo/0"), "newer\n").unwrap();
+        all.decide(Act::Accept);
+        let Some(Ask::Conflict(mut target)) = all.review.ask.clone() else {
+            panic!("no conflict");
+        };
+        for (name, drawn) in NAMES {
+            target.name = name.into();
+            let asked = question(&Ask::Conflict(target.clone()), &all.review).text;
+            assert!(asked.starts_with(&format!("{drawn} is no ")), "{asked}");
+            let said = comparison(&target, "what was shown");
+            assert!(said.starts_with(&format!("{drawn}: left")), "{said}");
+            all.review.say(format!("Accepted {name}"));
+            assert_eq!(status_lines(&all.review), [format!("Accepted {drawn}")]);
+            let diff = Arc::new(Err(format!("{name}: refused")));
+            let note = Section::single("", "", 1, Some(&diff)).note();
+            assert_eq!(note, format!("{drawn}: refused"));
         }
     }
 }
