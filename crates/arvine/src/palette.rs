@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use arvine_mux::workspace::{clean_workspace_name, PaneId, Workspace, WorkspaceId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,31 +128,61 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
 
     for ws in workspaces {
         for pane in ws.panes.values() {
-            let folder = pane.cwd.file_name().unwrap_or(pane.cwd.as_os_str());
-            let folder = folder.to_string_lossy();
-            let mut subtitle = folder.to_string();
             // The git facts are those of the holder's folder: a pane elsewhere has none.
             let branch = ws
                 .git
                 .as_ref()
                 .map_or(ws.worktree_branch.as_deref(), |g| g.branch.as_deref());
-            if let Some(branch) = branch.filter(|_| pane.cwd == ws.cwd) {
-                subtitle = format!("{subtitle} · {branch}");
-            }
-            // A name the folder does not show, such as one set from the command line.
-            // "workspace" is the stand-in for a missing name.
-            if ws.name != "workspace" && clean_workspace_name(&folder).as_ref() != Some(&ws.name) {
-                subtitle = format!("{subtitle} · {}", ws.name);
-            }
+            let branch = branch.filter(|_| pane.cwd == ws.cwd);
             items.push(PaletteEntry {
                 title: format!("Focus Pane {}: {}", pane.id, pane.label()),
-                subtitle,
+                subtitle: pane_subtitle(ws, &pane.cwd, branch),
                 shortcut: None,
                 action: PaletteAction::FocusPane(ws.id, pane.id),
             });
         }
     }
     items
+}
+
+/// Name the branch of every pane whose folder `branch_of` knows; a known folder without
+/// one (detached) names none, an unknown folder keeps its subtitle.
+pub fn name_branches(
+    mut entries: Vec<PaletteEntry>,
+    workspaces: &[Workspace],
+    branch_of: impl Fn(&Path) -> Option<Option<String>>,
+) -> Vec<PaletteEntry> {
+    for entry in &mut entries {
+        let PaletteAction::FocusPane(ws_id, pane_id) = entry.action else {
+            continue;
+        };
+        let Some(ws) = workspaces.iter().find(|ws| ws.id == ws_id) else {
+            continue;
+        };
+        let Some(pane) = ws.panes.get(&pane_id) else {
+            continue;
+        };
+        if let Some(branch) = branch_of(&pane.cwd) {
+            entry.subtitle = pane_subtitle(ws, &pane.cwd, branch.as_deref());
+        }
+    }
+    entries
+}
+
+/// "folder · branch · other name" of a pane in `cwd`, held by `ws`.
+fn pane_subtitle(ws: &Workspace, cwd: &Path, branch: Option<&str>) -> String {
+    let folder = cwd.file_name().unwrap_or(cwd.as_os_str());
+    let folder = folder.to_string_lossy();
+    let mut subtitle = folder.to_string();
+    if let Some(branch) = branch {
+        subtitle = format!("{subtitle} · {branch}");
+    }
+    // A name the folder does not show, such as one set from the command line.
+    // "workspace" is the stand-in for a missing name.
+    if ws.name != "workspace" && clean_workspace_name(&folder).as_ref() != Some(&ws.name) {
+        subtitle = format!("{subtitle} · {}", ws.name);
+    }
+    subtitle
 }
 
 /// Case-insensitive subsequence fuzzy scorer (higher is better).

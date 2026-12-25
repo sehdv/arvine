@@ -56,7 +56,7 @@ use gpui::{
 
 use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
-use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
+use crate::palette::{build_palette_entries, filter_palette, name_branches, PaletteAction};
 use crate::refresh::git_refresh_due;
 use crate::shortcuts::{is_leader, leader_action, leader_live};
 use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
@@ -821,7 +821,9 @@ impl ArvineView {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                     mgr.workspaces().into_iter().cloned().collect()
                 };
-                let all = build_palette_entries(&workspaces);
+                let all = name_branches(build_palette_entries(&workspaces), &workspaces, |dir| {
+                    self.folder_git(dir).map(|g| g.branch)
+                });
                 let visible_len = filter_palette(&all, &self.palette_query).len();
                 let max_idx = visible_len.saturating_sub(1);
                 self.select_palette(self.palette_selected.saturating_add(1).min(max_idx));
@@ -837,7 +839,9 @@ impl ArvineView {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                     mgr.workspaces().into_iter().cloned().collect()
                 };
-                let all = build_palette_entries(&workspaces);
+                let all = name_branches(build_palette_entries(&workspaces), &workspaces, |dir| {
+                    self.folder_git(dir).map(|g| g.branch)
+                });
                 let matches = filter_palette(&all, &self.palette_query);
                 let idx = self.palette_selected.min(matches.len().saturating_sub(1));
                 if let Some(entry) = matches.get(idx) {

@@ -12,7 +12,7 @@ use super::ring::WsStatus;
 use super::sheen::sheen;
 use crate::gui::tooltips::tip;
 use crate::gui::{feed_view, icons, ArvineView};
-use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
+use crate::palette::{build_palette_entries, filter_palette, name_branches, PaletteAction};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
 
@@ -273,7 +273,9 @@ impl ArvineView {
     pub(super) fn palette_row(&self) -> usize {
         let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         let open: Vec<_> = mgr.workspaces().into_iter().cloned().collect();
-        let all = build_palette_entries(&open);
+        let all = name_branches(build_palette_entries(&open), &open, |dir| {
+            self.folder_git(dir).map(|g| g.branch)
+        });
         let count = filter_palette(&all, &self.palette_query).len();
         self.palette_selected.min(count.saturating_sub(1))
     }
@@ -284,7 +286,9 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let all = build_palette_entries(workspaces);
+        let all = name_branches(build_palette_entries(workspaces), workspaces, |dir| {
+            self.folder_git(dir).map(|g| g.branch)
+        });
         let filtered = filter_palette(&all, &self.palette_query);
         let total_matches = filtered.len();
         let matches: Vec<_> = filtered.into_iter().cloned().collect();
