@@ -107,7 +107,7 @@ fn both_actions_over_selected_whole_and_review_all() {
             if open {
                 f.act(Action::OpenWhole(a.clone()));
                 assert_eq!(f.review.selected.as_ref(), Some(&a), "{what}");
-                assert_eq!(f.review.shown(), [a.clone()], "{what}");
+                assert_eq!(f.review.shown(), std::slice::from_ref(&a), "{what}");
                 assert!(!f.review.review_all, "{what}");
                 assert!(f.review.compare.is_none(), "{what}");
                 assert_eq!(f.review.shows_whole(&a), !back, "{what}");
