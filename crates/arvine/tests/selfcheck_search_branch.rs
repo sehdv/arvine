@@ -92,6 +92,9 @@ fn every_list_of_the_window_names_the_branches() {
     let mut calls = 0;
     for file in std::fs::read_dir(gui).expect("read gui") {
         let path = file.expect("entry").path();
+        if path.is_dir() {
+            continue;
+        }
         let src = std::fs::read_to_string(&path).expect("read source");
         let code = src.split("mod tests {").next().unwrap_or_default();
         let code: String = code.split_whitespace().collect();
@@ -120,7 +123,7 @@ fn each_pane_of_each_holder_takes_its_own_folders_branch() {
     for holder in ["one", "two"] {
         let (ws, first) = mgr.create_workspace(holder, folder(holder));
         for _ in 1..dirs.len() {
-            mgr.split_pane(ws, first, SplitAxis::Vertical)
+            mgr.split_pane(ws, first, SplitAxis::Horizontal)
                 .expect("split");
         }
     }
