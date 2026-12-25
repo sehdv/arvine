@@ -116,13 +116,6 @@ impl PaneRow {
         }
     }
 
-    fn logo_tip(&self) -> String {
-        match self.status.label() {
-            Some(state) => format!("{} · {state}", self.short_name()),
-            None => self.short_name(),
-        }
-    }
-
     fn tooltip(&self) -> String {
         let mut text = format!("{} · {}", self.short_name(), self.place());
         if let Some((added, removed)) = self.changed {
@@ -718,7 +711,6 @@ impl ArvineView {
                     .gap(Space::xs())
                     .children(rows.iter().map(|row| {
                         let (ws_id, pane_id) = (row.ws, row.pane);
-                        let logo_tip = row.logo_tip();
                         let label = self.sidebar_label(pane_id, &row.name);
                         let name = row.name.clone();
                         let editing = self
@@ -781,7 +773,7 @@ impl ArvineView {
                                     sidebar_tile(t).child(pane_mark(t, row.agent)),
                                 )
                                 .id(("row-logo", pane_id))
-                                .tooltip(tip(t, logo_tip)),
+                                .tooltip(tip(t, row.tooltip())),
                             )
                             .child(
                                 div()
@@ -1192,7 +1184,6 @@ mod tests {
             ] {
                 let got = pane_rows(&open, None, |_| status, git);
                 assert_eq!(got[0].name, name, "the row keeps the whole name");
-                assert_eq!(got[0].logo_tip(), format!("{shown}{state}"));
                 assert_eq!(
                     got[0].tooltip(),
                     format!("{shown} · {folder} · {branch} · +4 -5{state}")
@@ -1229,6 +1220,18 @@ mod tests {
             }
             manager.create_workspace(format!("ws{workspaces}"), std::env::temp_dir());
         }
+    }
+
+    #[test]
+    fn a_rows_logo_has_the_compact_tiles_tooltip() {
+        let source: String = include_str!("panels.rs")
+            .split("mod tests")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        let need = r#".id(("row-logo",pane_id)).tooltip(tip(t,row.tooltip())),"#;
+        assert!(source.contains(need), "missing {need}");
     }
 
     /// The caret ends the label, so only the row being renamed keeps its right end in view.
