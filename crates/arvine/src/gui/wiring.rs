@@ -254,7 +254,7 @@ impl ArvineView {
                 mgr.review(id).is_some()
             });
         let (reason, typing) = (state.reason.is_some(), state.typing());
-        let (view, elsewhere) = (self.wiring.edits.view, self.typing_elsewhere());
+        let (view, elsewhere) = (self.wiring.edits.view, self.typing_elsewhere(event));
         if !peek_takes(reason, typing, view, held_shown, elsewhere) {
             return self.edits_key(event, cx);
         }

@@ -170,6 +170,13 @@ enum EditKey {
     Do(Action),
 }
 
+/// The open app menu takes Escape and nothing else. A repeat of the key that closed it, or an
+/// input, is no new key for the input left open.
+fn menu_takes(show_menu: bool, closer: Option<&str>, event: &KeyDownEvent) -> bool {
+    let key = &event.keystroke.key;
+    show_menu && key.eq_ignore_ascii_case("escape") || event.is_held && closer == Some(key.as_str())
+}
+
 /// `view` is None while Code Peek is hidden; `typing`: an input or overlay has the keyboard.
 fn edit_key(
     view: Option<PeekView>,
@@ -371,12 +378,13 @@ impl ArvineView {
         }
     }
 
-    /// True while an input or overlay outside Code Peek has the keyboard.
-    pub(super) fn typing_elsewhere(&self) -> bool {
+    /// True if a comment input must not get this key: an input or overlay outside Code Peek has
+    /// the keyboard, or the key is the app menu's.
+    pub(super) fn typing_elsewhere(&self, event: &KeyDownEvent) -> bool {
         self.show_palette
             || self.rename_edit.is_some()
             || self.worktree_input.is_some()
-            || self.show_menu
+            || menu_takes(self.show_menu, self.wiring.edits.closer.as_deref(), event)
             || self.show_view_settings
             || leader_live(self.leader_armed, Instant::now())
     }
@@ -390,8 +398,14 @@ impl ArvineView {
         if self.key_closes_file_menu(event, cx) {
             return true;
         }
+        // This Escape closes the app menu; its repeats must not cancel the input behind.
+        if menu_takes(self.show_menu, None, event) {
+            self.wiring.edits.closer = Some(event.keystroke.key.clone());
+        }
         let view = self.wiring.tab.shown().then_some(self.wiring.edits.view);
-        let typing = self.wiring.code_peek.reason.is_some() || self.typing_elsewhere();
+        let typing = self.wiring.code_peek.reason.is_some() || self.typing_elsewhere(event);
+        // Accept and reject wait while the app menu is open, whatever the key.
+        let waiting = typing || self.show_menu;
         let edits = &mut self.wiring.edits;
         let commented = comment_input(view, typing, &mut edits.review, &mut edits.closer, event);
         if commented.is_some() {
@@ -400,7 +414,7 @@ impl ArvineView {
         if commented == Some(true) {
             return true;
         }
-        match edit_key(view, typing, &self.wiring.edits.review, event) {
+        match edit_key(view, waiting, &self.wiring.edits.review, event) {
             EditKey::Pass => return false,
             EditKey::Swallow => {}
             EditKey::Do(action) => self.on_edit_action(action, cx),
@@ -603,6 +617,55 @@ mod tests {
             &press("ctrl-enter"),
         );
         assert_eq!(key, EditKey::Do(Action::Act(Act::Accept, id)));
+    }
+
+    #[test]
+    fn the_app_menu_takes_only_escape_from_an_open_input() {
+        // What `typing_elsewhere` gets from the menu decides for both inputs: the edits one here,
+        // the held one through `peek_takes`.
+        for menu in [false, true] {
+            for (keys, typed) in [
+                ("escape", None),
+                ("a", Some("a")),
+                ("enter", None),
+                ("ctrl-enter", None),
+            ] {
+                let mut event = press(keys);
+                event.keystroke.key_char = typed.map(String::from);
+                let kept = menu && keys == "escape";
+                assert_eq!(menu_takes(menu, None, &event), kept, "{menu} {keys}");
+
+                let (_dir, mut edits, id) = commenting();
+                assert_eq!(feed(&mut edits, &typing_press("x", "x")), Some(true));
+                let typing = menu_takes(menu, edits.closer.as_deref(), &event);
+                let view = Some(PeekView::Edits);
+                let got = comment_input(view, typing, &mut edits.review, &mut edits.closer, &event);
+                assert_eq!(got, (!kept).then_some(true), "{menu} {keys}");
+                let want = match keys {
+                    _ if kept => (Some("x".into()), 0),
+                    "escape" => (None, 0),
+                    "a" => (Some("xa".into()), 0),
+                    _ => (None, 1),
+                };
+                assert_eq!(noted(&edits, &id), want, "{menu} {keys}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeats_of_the_escape_that_closed_the_menu_reach_no_input() {
+        let held = |keys| KeyDownEvent {
+            is_held: true,
+            ..press(keys)
+        };
+        for menu in [false, true] {
+            assert!(menu_takes(menu, Some("escape"), &held("escape")));
+            assert!(!menu_takes(menu, Some("escape"), &held("a")));
+            assert!(!menu_takes(menu, None, &held("a")));
+        }
+        // A fresh press is a new key.
+        assert!(!menu_takes(false, Some("escape"), &press("escape")));
+        assert!(!menu_takes(false, None, &held("escape")));
     }
 
     #[test]
