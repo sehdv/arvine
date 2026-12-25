@@ -580,8 +580,8 @@ impl EditReview {
                     if seen.is_none() || slot.seen != seen {
                         let noted = self.comments.get_mut(&entry.id);
                         let noted = noted.filter(|_| archive.is_none());
-                        if let (Some(noted), Ok(FileDiff::Text(text))) = (noted, &diff) {
-                            noted.comments.follow(text);
+                        if let Some(noted) = noted {
+                            follow(&mut noted.comments, &diff);
                         }
                         slot.diff = Some(Arc::new(diff));
                         slot.number = number;
@@ -591,7 +591,11 @@ impl EditReview {
                 }
                 Vec::new()
             }
-            Done::Acted { target, result } => {
+            Done::Acted {
+                target,
+                result,
+                decided,
+            } => {
                 self.busy.remove(&target.id);
                 let (act, name) = (target.act, &target.name);
                 match result {
@@ -602,6 +606,13 @@ impl EditReview {
                         }
                         self.status = Some(said);
                         if matches!(act, Act::Accept | Act::Reject) {
+                            let noted = self.comments.get_mut(&target.id);
+                            if let (Some(noted), Some((wrote, diff))) = (noted, decided) {
+                                if let Some(wrote) = wrote {
+                                    noted.wrote = wrote;
+                                }
+                                follow(&mut noted.comments, &diff);
+                            }
                             self.decided(&target.id, act == Act::Accept);
                         }
                         self.leave(act.tab(), &target.id);
@@ -880,7 +891,7 @@ impl EditReview {
 
     fn act(&mut self, act: Act, id: String, force: bool, seen: Option<Seen>) -> Vec<Job> {
         let file = self.list(act.tab()).iter().find(|f| f.item.id == id);
-        let Some(name) = file.map(|f| f.path.clone()) else {
+        let Some((name, path)) = file.map(|f| (f.path.clone(), f.item.path.clone())) else {
             return Vec::new();
         };
         if act == Act::Accept && !force && seen.is_none() {
@@ -898,7 +909,16 @@ impl EditReview {
             name,
             seen,
         };
-        vec![Job::Act { target, force }]
+        let commented = matches!(act, Act::Accept | Act::Reject)
+            && self.comments(&target.id).is_some_and(|comments| {
+                // An input still open is saved when the file is decided.
+                comments.count() > 0 || comments.draft().is_some()
+            });
+        vec![Job::Act {
+            target,
+            force,
+            commented: commented.then_some(path),
+        }]
     }
 
     /// Goes ahead after a comparison, for the disk side it showed and nothing newer.
@@ -953,6 +973,14 @@ impl EditReview {
             return Vec::new();
         }
         vec![Job::DeleteArchive(id)]
+    }
+}
+
+/// Brings comments up to a diff of their file.
+fn follow(comments: &mut LineComments, diff: &Diff) {
+    match diff {
+        Ok(FileDiff::Text(text)) => comments.follow(text),
+        _ => comments.lose_new_lines(),
     }
 }
 

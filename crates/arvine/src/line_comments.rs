@@ -146,6 +146,15 @@ impl LineComments {
         }
     }
 
+    /// For a diff without lines (binary, too large, unreadable): every line of the new side has
+    /// changed and keeps its number. The original's lines stay.
+    pub fn lose_new_lines(&mut self) {
+        let draft = self.draft.as_mut().map(|(_, comment)| comment);
+        for comment in self.list.iter_mut().chain(draft) {
+            comment.lost |= comment.side == Side::New;
+        }
+    }
+
     /// Removes and returns all comments by line, with the open input saved.
     pub fn take(&mut self) -> Vec<Comment> {
         self.save();
