@@ -20,7 +20,7 @@ use super::pane_io::GuiPaneIo;
 use super::settings_overlay::pending_files;
 use super::ArvineView;
 use crate::edit_review::{run, Act, Action, EditReview, Job, Tab};
-use crate::line_comments::Side;
+use crate::line_comments::{Comment, Side};
 use crate::shortcuts::leader_live;
 use crate::theme::{save_ui_prefs, Theme, UiPrefs};
 
@@ -255,6 +255,13 @@ fn pending_number<'a>(review: &EditReview, held: impl Iterator<Item = &'a Pendin
     review.pending.len() + pending_files(held)
 }
 
+/// The place in the list of the comment of the lowest line, the old side first on one line.
+fn first_comment(comments: &[Comment]) -> Option<usize> {
+    let listed = comments.iter().enumerate();
+    let first = listed.min_by_key(|(_, c)| (c.line, c.side == Side::New));
+    first.map(|(index, _)| index)
+}
+
 pub(super) fn action_button(
     t: Theme,
     id: impl Into<ElementId>,
@@ -342,13 +349,16 @@ impl ArvineView {
         self.edits_changed(cx);
     }
 
-    /// Shows the file whole and opens its first comment.
+    /// Shows the file whole and opens its comment of the lowest line.
     pub(super) fn show_comments(&mut self, id: &str, cx: &mut Context<Self>) {
         // `OpenWhole` on a file already shown whole would go back to the changes.
         if !self.wiring.edits.review.shows_whole(id) {
             self.on_edit_action(Action::OpenWhole(id.into()), cx);
         }
-        self.edit_comment(id, 0, cx);
+        let comments = self.wiring.edits.review.comments(id);
+        if let Some(index) = comments.and_then(|c| first_comment(c.list())) {
+            self.edit_comment(id, index, cx);
+        }
     }
 
     /// Call after every change of the review state, so the rows on screen are never of a diff
@@ -949,5 +959,34 @@ mod tests {
         drive(&mut edits, Action::Reload);
         assert_eq!(edits.review.status().len(), 1);
         assert_eq!(pending_number(&edits.review, [].into_iter()), 0);
+    }
+
+    #[test]
+    fn the_first_comment_is_the_one_of_the_lowest_line() {
+        use Side::{New, Old};
+        // Comments in the order of adding, and the place of the one to open.
+        let cases: [(&[(Side, usize)], Option<usize>); 8] = [
+            (&[], None),
+            (&[(New, 7)], Some(0)),
+            (&[(New, 2), (New, 5), (New, 9)], Some(0)),
+            (&[(New, 9), (New, 5), (New, 2)], Some(2)),
+            (&[(New, 4), (Old, 4)], Some(1)),
+            (&[(Old, 4), (New, 4)], Some(0)),
+            (&[(Old, 8), (New, 3)], Some(1)),
+            (&[(New, 6), (New, 1), (Old, 1), (Old, 5)], Some(2)),
+        ];
+        for (added, want) in cases {
+            let comments: Vec<Comment> = added
+                .iter()
+                .map(|&(side, line)| Comment {
+                    side,
+                    line,
+                    quoted: String::new(),
+                    text: "note".into(),
+                    lost: false,
+                })
+                .collect();
+            assert_eq!(first_comment(&comments), want, "{added:?}");
+        }
     }
 }
