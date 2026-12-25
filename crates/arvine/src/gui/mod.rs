@@ -24,6 +24,7 @@ mod rename;
 mod resize;
 mod ring;
 mod settings_overlay;
+mod settings_rows;
 mod sheen;
 mod terminal_element;
 mod tooltips;
@@ -55,11 +56,11 @@ use gpui::{
 
 use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
-use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
+use crate::palette::{build_palette_entries, filter_palette, name_branches, PaletteAction};
 use crate::refresh::git_refresh_due;
 use crate::shortcuts::{is_leader, leader_action, leader_live};
 use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
-use crate::theme::{load_ui_prefs, save_ui_prefs, Radius, Space, Theme, UiPrefs};
+use crate::theme::{load_ui_prefs, Radius, Space, Theme, UiPrefs};
 
 /// Menubar height in px; matches gui/menu.rs.
 const MENUBAR_PX: f32 = 36.0;
@@ -101,6 +102,8 @@ pub(super) struct ArvineView {
     pub(super) show_sidebar: bool,
     sidebar_hover: bool,
     pub(super) show_view_settings: bool,
+    settings_page: settings_rows::Page,
+    settings_query: String,
     pub(super) dragging_opacity: bool,
     pub(super) sync_input: bool,
     pub(super) zen_mode: bool,
@@ -120,7 +123,7 @@ pub(super) struct ArvineView {
     canvas_scroll: canvas::CanvasScroll,
     pub(super) overview_scroll: gpui::ScrollHandle,
     resize: resize::ResizeState,
-    rename_edit: Option<crate::rename::NameEdit>,
+    rename_edit: Option<(crate::rename::NameEdit, String)>,
     pub(super) focus_handle: FocusHandle,
     last_mux_revision: u64,
     wake: Wake,
@@ -277,6 +280,8 @@ impl ArvineView {
             show_sidebar: false,
             sidebar_hover: false,
             show_view_settings: false,
+            settings_page: settings_rows::Page::Appearance,
+            settings_query: String::new(),
             dragging_opacity: false,
             sync_input: false,
             zen_mode: false,
@@ -456,9 +461,7 @@ impl ArvineView {
                 }
             }
         }
-        if !cwd_reports.is_empty() {
-            cwd::apply_reports(&mut mgr, cwd_reports);
-        }
+        let mut folders_stale = cwd::apply_reports(&mut mgr, cwd_reports);
         if self.last_rss_refresh.elapsed() >= Duration::from_secs(2) {
             self.last_rss_refresh = Instant::now();
             if let Some(bytes) = process_rss_bytes() {
@@ -482,7 +485,7 @@ impl ArvineView {
                 self.git_last = Some((id, now));
                 self.git_focus_gained = false;
                 dirty |= self.pr_diffs.retry_failed();
-                self.refresh_pane_diffs(mgr.workspace(id));
+                folders_stale = true;
                 let bg_mgr = Arc::clone(&self.manager);
                 let git_gen = Arc::clone(&self.git_gen);
                 let gen = git_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -512,6 +515,9 @@ impl ArvineView {
                     }
                 });
             }
+        }
+        if folders_stale {
+            self.refresh_pane_diffs(&mgr);
         }
         dirty
     }
@@ -551,19 +557,6 @@ impl ArvineView {
         cx.notify();
     }
 
-    pub(super) fn cycle_workspace(&mut self, delta: isize) {
-        self.wiring.tab.leave();
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
-        let cur = mgr
-            .active_workspace_id()
-            .and_then(|a| ids.iter().position(|id| *id == a))
-            .unwrap_or(0);
-        if let Some(next) = crate::menu_state::wrap_index(ids.len(), cur, delta) {
-            let _ = mgr.select_workspace(ids[next]);
-        }
-    }
-
     pub(super) fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         self.show_palette = !self.show_palette;
         self.palette_query.clear();
@@ -574,13 +567,6 @@ impl ArvineView {
     fn select_palette(&mut self, row: usize) {
         self.palette_selected = row;
         self.palette_scroll.scroll_to_item(row);
-    }
-
-    pub(super) fn toggle_frosted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.theme.frosted = !self.theme.frosted;
-        window.set_background_appearance(self.theme.window_background());
-        let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
-        cx.notify();
     }
 
     pub(super) fn spawn_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -679,20 +665,6 @@ impl ArvineView {
         }
     }
 
-    pub(super) fn close_workspace_by_id(
-        &mut self,
-        ws_id: WorkspaceId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = mgr.close_workspace(ws_id);
-        drop(mgr);
-        self.poll_dirty_events();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
     pub(super) fn close_pane_or_workspace(
         &mut self,
         ws_id: WorkspaceId,
@@ -743,7 +715,7 @@ impl ArvineView {
         self.palette_query.clear();
         self.palette_selected = 0;
         match action {
-            PaletteAction::NewWorkspace => self.spawn_new_workspace(window, cx),
+            PaletteAction::NewPane => self.spawn_new_workspace(window, cx),
             PaletteAction::NewWorktree => self.spawn_worktree_workspace(window, cx),
             PaletteAction::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
             PaletteAction::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
@@ -780,14 +752,6 @@ impl ArvineView {
                         session.scroll_to_bottom();
                     }
                 }
-                cx.notify();
-            }
-            PaletteAction::FocusWorkspace(ws_id) => {
-                self.wiring.tab.leave();
-                let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = mgr.select_workspace(ws_id);
-                drop(mgr);
-                window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
             PaletteAction::FocusPane(ws_id, pane_id) => {
@@ -857,7 +821,9 @@ impl ArvineView {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                     mgr.workspaces().into_iter().cloned().collect()
                 };
-                let all = build_palette_entries(&workspaces);
+                let all = name_branches(build_palette_entries(&workspaces), &workspaces, |dir| {
+                    self.folder_git(dir).map(|g| g.branch)
+                });
                 let visible_len = filter_palette(&all, &self.palette_query).len();
                 let max_idx = visible_len.saturating_sub(1);
                 self.select_palette(self.palette_selected.saturating_add(1).min(max_idx));
@@ -873,7 +839,9 @@ impl ArvineView {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                     mgr.workspaces().into_iter().cloned().collect()
                 };
-                let all = build_palette_entries(&workspaces);
+                let all = name_branches(build_palette_entries(&workspaces), &workspaces, |dir| {
+                    self.folder_git(dir).map(|g| g.branch)
+                });
                 let matches = filter_palette(&all, &self.palette_query);
                 let idx = self.palette_selected.min(matches.len().saturating_sub(1));
                 if let Some(entry) = matches.get(idx) {
@@ -908,7 +876,8 @@ impl ArvineView {
         if self.approval_key(event, window, cx) {
             return; // a pending agent launch captures every key
         }
-        if self.peek_key(event, window, cx) {
+        // Behind the settings window a half-typed reason or name waits, and gets no keys.
+        if !self.show_view_settings && self.peek_key(event, window, cx) {
             return; // the deny reason never reaches the terminal
         }
         let armed = leader_live(self.leader_armed, Instant::now());
@@ -926,7 +895,7 @@ impl ArvineView {
             self.handle_palette_key(event, window, cx);
             return;
         }
-        if self.rename_key(event, window, cx) {
+        if !self.show_view_settings && self.rename_key(event, window, cx) {
             return;
         }
         if self.worktree_input_key(event, window, cx) {
@@ -944,10 +913,7 @@ impl ArvineView {
 
             if self.show_view_settings {
                 self.show_view_settings = false;
-                if self.dragging_opacity {
-                    self.dragging_opacity = false;
-                    let _ = save_ui_prefs(&self.home, &self.theme.to_prefs());
-                }
+                self.end_dragging_opacity();
                 cx.notify();
                 return;
             }
@@ -966,7 +932,11 @@ impl ArvineView {
         let ks = &event.keystroke;
         let m = ks.modifiers;
         let leader = is_leader(&ks.key, m.control, m.shift, m.alt);
-        if armed && self.leader_armed.is_some() {
+        let armed = armed && self.leader_armed.is_some();
+        if self.show_view_settings && self.settings_key(ks, armed, cx) {
+            return; // typing goes to the search, never to a pane
+        }
+        if armed {
             self.leader_armed = None;
             if leader {
                 self.mouse.selection = None;
@@ -1106,7 +1076,7 @@ impl ArvineView {
                                 None => "shell",
                             };
                             (
-                                p.title.clone(),
+                                p.label().to_string(),
                                 agent.to_string(),
                                 p.notification.is_some(),
                                 p.alive,
@@ -1148,12 +1118,10 @@ impl ArvineView {
 
                 let terminal = self.terminal_element(pid, snap, is_focused);
 
-                div()
-                    .flex_1()
+                resize::node_box(node)
+                    .flex_grow(1.)
                     .flex()
                     .flex_col()
-                    .min_w(px(380.))
-                    .min_h(px(crate::resize::MIN_H_PX))
                     .bg(t.bg_pane())
                     .border_1()
                     .border_color(border_color)
@@ -1209,7 +1177,7 @@ impl ArvineView {
                 self.render_divided(
                     ws_id,
                     path,
-                    (*axis, *ratio),
+                    (node, *axis, *ratio),
                     (first, second),
                     (first_el, second_el),
                     cx,
@@ -1275,7 +1243,7 @@ impl Render for ArvineView {
                 .justify_center()
                 .gap(Space::md())
                 .text_color(t.text_muted())
-                .child("No active workspace.")
+                .child("No open panes.")
                 .child(
                     div()
                         .px(Space::md())
@@ -1292,7 +1260,7 @@ impl Render for ArvineView {
                         .items_center()
                         .gap(Space::xs())
                         .child(icons::icon(icons::PLUS, 14., t.icon()))
-                        .child("New workspace"),
+                        .child("New pane"),
                 )
                 .child(format!(
                     "or press {}",
@@ -1403,20 +1371,14 @@ impl Render for ArvineView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
-                    if this.dragging_opacity {
-                        this.dragging_opacity = false;
-                        let _ = save_ui_prefs(&this.home, &this.theme.to_prefs());
-                    }
+                    this.end_dragging_opacity();
                     this.end_divider_drag();
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
-                    if this.dragging_opacity {
-                        this.dragging_opacity = false;
-                        let _ = save_ui_prefs(&this.home, &this.theme.to_prefs());
-                    }
+                    this.end_dragging_opacity();
                     this.end_divider_drag();
                 }),
             )

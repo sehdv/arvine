@@ -5,10 +5,16 @@ use std::path::{Path, PathBuf};
 use arvine_mux::workspace::{PaneId, WorkspaceId, WorkspaceManager};
 
 /// Apply cwd reports gathered during one poll. Invalid or repeated paths are ignored by the manager.
-pub fn apply_reports(mgr: &mut WorkspaceManager, reports: Vec<(WorkspaceId, PaneId, String)>) {
+/// True if any pane's folder changed.
+pub fn apply_reports(
+    mgr: &mut WorkspaceManager,
+    reports: Vec<(WorkspaceId, PaneId, String)>,
+) -> bool {
+    let mut moved = false;
     for (ws, pane, path) in reports {
-        mgr.set_pane_cwd(ws, pane, PathBuf::from(path));
+        moved |= mgr.set_pane_cwd(ws, pane, PathBuf::from(path));
     }
+    moved
 }
 
 /// Directory a (re)spawned pane starts in: the live cwd, else its creation directory.

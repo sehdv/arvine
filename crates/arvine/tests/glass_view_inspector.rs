@@ -208,15 +208,11 @@ fn view_settings_popover_dismisses_on_outside_click_and_respects_escape_z_order(
 #[test]
 fn expanded_sidebar_scroll_container_has_min_h_zero() {
     let src = read("src/gui/panels.rs");
-    let scroll_section = between(
-        &src,
-        ".id(\"sidebar-scroll\")",
-        ".children(workspaces.iter()",
-    );
+    let scroll_section = between(&src, ".id(\"sidebar-scroll\")", ".children(rows.iter()");
     assert!(
         scroll_section.contains(".min_h(px(0.))"),
         "expanded sidebar's `sidebar-scroll` flex child must set `.min_h(px(0.))` \
-         (matching `compact-sidebar-scroll`) so it can shrink and scroll when many workspaces exist"
+         (matching `compact-sidebar-scroll`) so it can shrink and scroll when many panes exist"
     );
 }
 

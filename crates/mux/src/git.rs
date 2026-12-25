@@ -339,6 +339,7 @@ pub fn worktree_status(path: &Path) -> Result<WorktreeStatus, String> {
             "-l1000",
             "--no-ext-diff",
             "--no-relative",
+            "--",
         ],
     )?;
     for line in numstat.lines() {
@@ -664,15 +665,35 @@ pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
     })
 }
 
-/// The line totals of [`inspect_git`] without building the unified diff.
-/// `None` outside a repository, on a git error, or when both are zero.
-pub fn diff_counts(cwd: &Path) -> Option<(usize, usize)> {
-    let has_head = run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok();
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderGit {
+    pub branch: Option<String>,
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
+/// The branch and line totals of [`inspect_git`], without building the unified diff.
+/// `None` outside a repository or on a git error.
+pub fn folder_git(cwd: &Path) -> Option<FolderGit> {
+    // `--verify` also keeps a file called HEAD from making the argument ambiguous.
+    let head = run_git(
+        cwd,
+        &["rev-parse", "--verify", "--symbolic-full-name", "HEAD"],
+    );
+    let has_head = head.is_ok();
+    let branch = match head {
+        // A detached HEAD prints "HEAD", which has no such prefix.
+        Ok(name) if !name.is_empty() => name.strip_prefix("refs/heads/").map(str::to_string),
+        // Nothing printed (another ref is called HEAD too), no commit yet (the branch still
+        // has a name), or no repository.
+        _ => Some(run_git(cwd, &["branch", "--show-current"]).ok()?).filter(|b| !b.is_empty()),
+    };
     let files = parse_numstat(&run_diff(cwd, has_head, &["--numstat", "-z"]).ok()?);
-    let counts = files.iter().fold((0, 0), |(ins, del), f| {
-        (ins + f.insertions, del + f.deletions)
-    });
-    (counts != (0, 0)).then_some(counts)
+    Some(FolderGit {
+        branch,
+        insertions: files.iter().map(|f| f.insertions).sum(),
+        deletions: files.iter().map(|f| f.deletions).sum(),
+    })
 }
 
 fn run_diff(cwd: &Path, has_head: bool, format: &[&str]) -> Result<String, String> {
@@ -683,6 +704,8 @@ fn run_diff(cwd: &Path, has_head: bool, format: &[&str]) -> Result<String, Strin
     args.extend(["--no-color", "--no-ext-diff", "--no-relative"]);
     args.extend(["--no-textconv", "--submodule=short", "-l1000"]);
     args.extend(format);
+    // Ends the revisions, so a file called HEAD is not ambiguous.
+    args.push("--");
     run_git(cwd, &args)
 }
 
@@ -717,36 +740,155 @@ fn parse_numstat(numstat: &str) -> Vec<FileDiffStat> {
 mod tests {
     use super::*;
 
+    fn repo_git(root: &Path, args: &[&str]) {
+        run_git(root, args).expect("git");
+    }
+
+    fn put(root: &Path, name: &str, text: &str) {
+        std::fs::write(root.join(name), text).expect("write");
+    }
+
+    fn init(root: &Path, branch: &str) {
+        repo_git(root, &["init", "-q"]);
+        repo_git(
+            root,
+            &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+        );
+        repo_git(root, &["config", "user.email", "t@example.com"]);
+        repo_git(root, &["config", "user.name", "t"]);
+        repo_git(root, &["config", "core.autocrlf", "false"]);
+    }
+
+    fn commit_all(root: &Path) {
+        repo_git(root, &["add", "."]);
+        repo_git(root, &["commit", "-qm", "c"]);
+    }
+
+    /// Asserts the whole result, and that [`inspect_git`] says the same.
+    fn check(dir: &Path, branch: Option<&str>, counts: (usize, usize), case: &str) {
+        let expected = FolderGit {
+            branch: branch.map(str::to_string),
+            insertions: counts.0,
+            deletions: counts.1,
+        };
+        assert_eq!(folder_git(dir), Some(expected), "{case}");
+        let full = inspect_git(dir).expect("inspect");
+        assert_eq!(full.branch.as_deref(), branch, "{case}");
+        assert_eq!((full.insertions, full.deletions), counts, "{case}");
+    }
+
     #[test]
-    fn diff_counts_equal_inspect_git_from_a_subfolder() {
+    fn selfcheck_folder_git_equals_inspect_git() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        let git = |args: &[&str]| run_git(root, args).expect("git");
-        let put = |name: &str, text: &str| std::fs::write(root.join(name), text).expect("write");
-        assert_eq!(diff_counts(root), None, "not a repository");
+        let root = &dir.path().join("repo");
+        std::fs::create_dir(root).expect("mkdir");
+        assert_eq!(folder_git(root), None, "not a repository");
+        assert_eq!(folder_git(&root.join("gone")), None, "no such folder");
 
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "t@example.com"]);
-        git(&["config", "user.name", "t"]);
-        put("staged", "a\n");
-        git(&["add", "."]);
-        assert_eq!(diff_counts(root), Some((1, 0)), "no commit yet");
-        put("unstaged", "b\n");
-        put("deleted", "c\nd\n");
-        git(&["add", "."]);
-        git(&["commit", "-qm", "init"]);
-        assert_eq!(diff_counts(root), None, "clean tree");
+        let name = "feat/ü-名/x";
+        init(root, name);
+        check(root, Some(name), (0, 0), "empty repository");
+        put(root, "staged", "a\n");
+        repo_git(root, &["add", "."]);
+        check(root, Some(name), (1, 0), "no commit yet");
+        put(root, "unstaged", "b\n");
+        put(root, "deleted", "c\nd\n");
+        commit_all(root);
+        check(root, Some(name), (0, 0), "clean tree");
 
-        put("staged", "a\nmore\n");
-        git(&["add", "staged"]);
-        put("unstaged", "changed\nagain\n");
+        put(root, "staged", "a\nmore\n");
+        repo_git(root, &["add", "staged"]);
+        put(root, "unstaged", "changed\nagain\n");
         std::fs::remove_file(root.join("deleted")).expect("remove");
         let sub = root.join("sub");
         std::fs::create_dir(&sub).expect("mkdir");
+        check(root, Some(name), (3, 3), "changes");
+        check(&sub, Some(name), (3, 3), "sub folder");
+        repo_git(root, &["tag", name]);
+        check(root, Some(name), (3, 3), "a tag with the branch's name");
 
-        let full = inspect_git(&sub).expect("inspect");
-        assert_eq!((full.insertions, full.deletions), (3, 3));
-        assert_eq!(diff_counts(&sub), Some((3, 3)));
+        let linked = dir.path().join("linked");
+        let path = linked.to_string_lossy();
+        repo_git(root, &["worktree", "add", "-q", "-b", "other", &path]);
+        check(&linked, Some("other"), (0, 0), "linked worktree");
+        put(&linked, "staged", "z\n");
+        check(&linked, Some("other"), (1, 1), "changed linked worktree");
+
+        repo_git(root, &["checkout", "-q", "--detach"]);
+        check(root, None, (3, 3), "detached");
+        repo_git(
+            root,
+            &["symbolic-ref", "HEAD", &format!("refs/tags/{name}")],
+        );
+        assert_eq!(
+            folder_git(root).and_then(|g| g.branch),
+            None,
+            "HEAD on a tag"
+        );
+    }
+
+    /// Runs itself again as a child, so that `GIT_TRACE` sees this one call only.
+    #[test]
+    fn selfcheck_folder_git_runs_two_git_processes() {
+        if let Some(repo) = std::env::var_os("SELFCHECK_FOLDER_GIT") {
+            folder_git(Path::new(&repo)).expect("folder git");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = &dir.path().join("repo");
+        std::fs::create_dir(root).expect("mkdir");
+        init(root, "main");
+        put(root, "f", "a\n");
+        commit_all(root);
+        for state in ["on a branch", "detached"] {
+            let trace = dir.path().join(state);
+            let status = Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "git::tests::selfcheck_folder_git_runs_two_git_processes",
+                ])
+                .env("SELFCHECK_FOLDER_GIT", root)
+                .env("GIT_TRACE", &trace)
+                .status()
+                .expect("child test");
+            assert!(status.success(), "{state}");
+            let log = std::fs::read_to_string(&trace).expect("trace");
+            assert_eq!(
+                log.matches("trace: built-in: git").count(),
+                2,
+                "{state}: {log}"
+            );
+            repo_git(root, &["checkout", "-q", "--detach"]);
+        }
+    }
+
+    #[test]
+    fn a_file_or_ref_called_head_changes_neither_branch_nor_counts() {
+        let strays = [None, Some("refs/heads/HEAD"), Some("refs/tags/HEAD")];
+        for stray in strays {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            init(root, "main");
+            put(root, "HEAD", "a\n");
+            repo_git(root, &["add", "."]);
+            check(root, Some("main"), (1, 0), "no commit yet");
+            commit_all(root);
+            if let Some(name) = stray {
+                // Written as a file: some git versions refuse to make such a ref.
+                let sha = run_git(root, &["rev-parse", "--verify", "HEAD"]).expect("head");
+                put(&root.join(".git"), name, &sha);
+            }
+            put(root, "HEAD", "a\nb\n");
+            for (detached, branch) in [(false, Some("main")), (true, None)] {
+                if detached {
+                    repo_git(root, &["checkout", "-q", "--detach"]);
+                }
+                let case = format!("{stray:?}, detached: {detached}");
+                check(root, branch, (1, 0), &case);
+                let status = worktree_status(root).expect("status");
+                assert_eq!((status.insertions, status.deletions), (1, 0), "{case}");
+            }
+        }
     }
 
     fn shell(script: &str) -> Command {

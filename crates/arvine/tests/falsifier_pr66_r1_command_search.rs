@@ -15,10 +15,7 @@ fn open(count: usize) -> Vec<Workspace> {
 }
 
 fn is_target(entry: &PaletteEntry) -> bool {
-    matches!(
-        entry.action,
-        PaletteAction::FocusWorkspace(_) | PaletteAction::FocusPane(..)
-    )
+    matches!(entry.action, PaletteAction::FocusPane(..))
 }
 
 #[test]
@@ -28,7 +25,7 @@ fn keeps_every_match_for_any_number_of_open_workspaces() {
     for count in [0, 1, 5, 6, 7, 12, 13, 40, 130] {
         let workspaces = open(count);
         let entries = build_palette_entries(&workspaces);
-        assert_eq!(entries.len(), commands + 2 * count, "{count} workspaces");
+        assert_eq!(entries.len(), commands + count, "{count} workspaces");
         for blank in ["", " ", "   "] {
             let shown: Vec<_> = filter_palette(&entries, blank)
                 .into_iter()
@@ -37,10 +34,10 @@ fn keeps_every_match_for_any_number_of_open_workspaces() {
             assert_eq!(shown, entries, "{count} workspaces, query {blank:?}");
             cases += 1;
         }
-        // The name is in the workspace's title and in its pane's subtitle, in no command.
+        // The name is in the pane's subtitle, in no command.
         for query in ["qxj-", "QXJ-", " qxj- "] {
             let shown = filter_palette(&entries, query);
-            assert_eq!(shown.len(), 2 * count, "{count} workspaces, {query:?}");
+            assert_eq!(shown.len(), count, "{count} workspaces, {query:?}");
             for entry in entries.iter().filter(|e| is_target(e)) {
                 let hits = shown.iter().filter(|e| e.action == entry.action).count();
                 assert_eq!(hits, 1, "{query:?} must list {:?} once", entry.action);
@@ -57,7 +54,7 @@ fn keeps_the_commands_before_every_workspace_and_pane() {
     for count in [0, 1, 13, 40] {
         let entries = build_palette_entries(&open(count));
         let first = entries.iter().position(is_target).unwrap_or(entries.len());
-        assert_eq!(entries.len() - first, 2 * count, "{count} workspaces");
+        assert_eq!(entries.len() - first, count, "{count} workspaces");
         assert!(entries[first..].iter().all(is_target), "{count} workspaces");
     }
 }

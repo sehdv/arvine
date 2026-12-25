@@ -1,15 +1,18 @@
+use std::path::Path;
+
 use arvine_mux::flatten_line;
-use arvine_mux::workspace::{Workspace, WorkspaceId};
+use arvine_mux::git::FolderGit;
+use arvine_mux::workspace::{AgentKind, PaneId, PaneState, SplitNode, Workspace, WorkspaceId};
 use gpui::{
     canvas, div, point, prelude::*, px, turns, Context, Div, MouseButton, MouseDownEvent,
-    PathBuilder, Transformation,
+    PathBuilder, Transformation, Window,
 };
 
+use super::ring::WsStatus;
 use super::sheen::sheen;
-use crate::gui::canvas::agent_breakdown;
 use crate::gui::tooltips::tip;
 use crate::gui::{feed_view, icons, ArvineView};
-use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
+use crate::palette::{build_palette_entries, filter_palette, name_branches, PaletteAction};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
 
@@ -78,29 +81,114 @@ pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement
     .into_any_element()
 }
 
-/// Two-letter uppercase monogram derived from a workspace name (e.g. "hyperglass-gpui" -> "HG").
-pub(super) fn workspace_initials(name: &str) -> String {
-    let words: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut out = String::with_capacity(2);
-    if words.len() >= 2 {
-        if let Some(c) = words[0].chars().next() {
-            out.push(c.to_ascii_uppercase());
-        }
-        if let Some(c) = words[1].chars().next() {
-            out.push(c.to_ascii_uppercase());
-        }
-    } else if let Some(first) = words.first() {
-        for c in first.chars().take(2) {
-            out.push(c.to_ascii_uppercase());
+/// The most characters of a pane's name in a tooltip, before the "…".
+const TIP_NAME_CHARS: usize = 48;
+
+/// What one pane's row or tile in the sidebar shows.
+struct PaneRow {
+    ws: WorkspaceId,
+    pane: PaneId,
+    agent: Option<AgentKind>,
+    name: String,
+    folder: String,
+    branch: Option<String>,
+    changed: Option<(usize, usize)>,
+    unread: bool,
+    status: WsStatus,
+    marked: bool,
+}
+
+impl PaneRow {
+    /// "folder · branch"; the folder alone without a branch.
+    fn place(&self) -> String {
+        match &self.branch {
+            Some(branch) => format!("{} · {branch}", self.folder),
+            None => self.folder.clone(),
         }
     }
-    if out.is_empty() {
-        "WS".to_string()
-    } else {
-        out
+
+    /// The name as the tooltips show it: a program's title can be kilobytes long, and the
+    /// rest of the tooltip has to stay readable.
+    fn short_name(&self) -> String {
+        match self.name.char_indices().nth(TIP_NAME_CHARS) {
+            Some((end, _)) => format!("{}…", &self.name[..end]),
+            None => self.name.clone(),
+        }
+    }
+
+    fn tooltip(&self) -> String {
+        let mut text = format!("{} · {}", self.short_name(), self.place());
+        if let Some((added, removed)) = self.changed {
+            text.push_str(&format!(" · +{added} -{removed}"));
+        }
+        if let Some(state) = self.status.label() {
+            text.push_str(&format!(" · {state}"));
+        }
+        text
+    }
+}
+
+pub(super) fn leaves(node: &SplitNode, out: &mut Vec<PaneId>) {
+    match node {
+        SplitNode::Leaf(pane) => out.push(*pane),
+        SplitNode::Split { first, second, .. } => {
+            leaves(first, out);
+            leaves(second, out);
+        }
+    }
+}
+
+/// Every pane of every workspace, in the order of the workspaces and of their split trees.
+/// The marked row is the focused pane of `lit`.
+fn pane_rows(
+    workspaces: &[Workspace],
+    lit: Option<WorkspaceId>,
+    status: impl Fn(&PaneState) -> WsStatus,
+    git: impl Fn(&Path) -> Option<FolderGit>,
+) -> Vec<PaneRow> {
+    let mut rows = Vec::new();
+    for ws in workspaces {
+        let mut order = Vec::new();
+        leaves(&ws.layout, &mut order);
+        for pane in order.iter().filter_map(|id| ws.panes.get(id)) {
+            let found = git(&pane.cwd);
+            let changed = found.as_ref().map(|g| (g.insertions, g.deletions));
+            let folder = pane.cwd.file_name().unwrap_or(pane.cwd.as_os_str());
+            rows.push(PaneRow {
+                ws: ws.id,
+                pane: pane.id,
+                agent: pane.agent,
+                name: flatten_line(pane.label()),
+                folder: flatten_line(&folder.to_string_lossy()),
+                branch: found.and_then(|g| g.branch),
+                changed: changed.filter(|&lines| lines != (0, 0)),
+                unread: pane.notification.is_some(),
+                status: status(pane),
+                marked: lit == Some(ws.id) && ws.active_pane == pane.id,
+            });
+        }
+    }
+    rows
+}
+
+/// The app has no agent logos: an agent shows two letters, any other pane an icon.
+fn agent_letters(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude => "Cl",
+        AgentKind::Codex => "Cx",
+        AgentKind::Agy => "Ag",
+    }
+}
+
+fn pane_mark(t: Theme, agent: Option<AgentKind>) -> gpui::AnyElement {
+    match agent {
+        Some(agent) => div()
+            .font_family("Consolas")
+            .text_size(px(10.))
+            .text_color(t.text_secondary())
+            .child(agent_letters(agent))
+            .into_any_element(),
+        None => icons::icon(icons::SOLID, 13., t.icon()).into_any_element(),
     }
 }
 
@@ -123,8 +211,8 @@ pub(super) fn sidebar_card(t: Theme, lit: bool) -> Div {
         .text_color(t.text_primary())
 }
 
-fn workspaces_label(count: usize) -> String {
-    format!("Workspaces\u{2002}{count}")
+fn panes_label(count: usize) -> String {
+    format!("Panes\u{2002}{count}")
 }
 
 /// The 24px logo tile on a sidebar card.
@@ -146,7 +234,7 @@ fn palette_heading(
     action: &PaletteAction,
 ) -> Option<&'static str> {
     let group = |action: &PaletteAction| match action {
-        PaletteAction::FocusWorkspace(_) | PaletteAction::FocusPane(..) => "Workspaces and panes",
+        PaletteAction::FocusPane(..) => "Panes",
         _ => "Commands",
     };
     let heading = group(action);
@@ -155,7 +243,7 @@ fn palette_heading(
 
 fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
     let path = match action {
-        PaletteAction::NewWorkspace => icons::PLUS,
+        PaletteAction::NewPane => icons::PLUS,
         PaletteAction::NewWorktree => icons::BRANCH,
         PaletteAction::SplitRight => icons::SPLIT_RIGHT,
         PaletteAction::SplitDown => icons::SPLIT_DOWN,
@@ -170,7 +258,6 @@ fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
         PaletteAction::CopyBuffer => icons::FILE_TEXT,
         PaletteAction::ScrollBottom => icons::ARROW_RIGHT,
         PaletteAction::ClosePane => icons::CLOSE,
-        PaletteAction::FocusWorkspace(_) => icons::SIDEBAR,
         PaletteAction::FocusPane(..) => icons::SOLID,
     };
     let glyph = icons::icon(path, 15., color);
@@ -186,7 +273,9 @@ impl ArvineView {
     pub(super) fn palette_row(&self) -> usize {
         let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         let open: Vec<_> = mgr.workspaces().into_iter().cloned().collect();
-        let all = build_palette_entries(&open);
+        let all = name_branches(build_palette_entries(&open), &open, |dir| {
+            self.folder_git(dir).map(|g| g.branch)
+        });
         let count = filter_palette(&all, &self.palette_query).len();
         self.palette_selected.min(count.saturating_sub(1))
     }
@@ -197,13 +286,15 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let all = build_palette_entries(workspaces);
+        let all = name_branches(build_palette_entries(workspaces), workspaces, |dir| {
+            self.folder_git(dir).map(|g| g.branch)
+        });
         let filtered = filter_palette(&all, &self.palette_query);
         let total_matches = filtered.len();
         let matches: Vec<_> = filtered.into_iter().cloned().collect();
         let selected = self.palette_selected.min(matches.len().saturating_sub(1));
         let query_display = if self.palette_query.is_empty() {
-            "Type a command, workspace, or pane...".to_string()
+            "Type a command or pane...".to_string()
         } else {
             format!("{}█", self.palette_query)
         };
@@ -338,7 +429,7 @@ impl ArvineView {
                                         .justify_center()
                                         .text_xs()
                                         .text_color(t.text_muted())
-                                        .child("No matching commands, workspaces, or panes"),
+                                        .child("No matching commands or panes"),
                                 )
                             })
                             .children(matches.into_iter().enumerate().map(|(idx, entry)| {
@@ -504,9 +595,11 @@ impl ArvineView {
                         .flex_col()
                         .gap(Space::xs())
                         .child(div().text_color(t.text_primary()).child("Nothing here yet"))
-                        .child(div().text_color(t.text_muted()).child(
-                            "Agent tool hooks and workspace activity appear here automatically.",
-                        ))
+                        .child(
+                            div().text_color(t.text_muted()).child(
+                                "Agent tool hooks and pane activity appear here automatically.",
+                            ),
+                        )
                         .child(
                             div()
                                 .mt(px(2.))
@@ -526,6 +619,40 @@ impl ArvineView {
             .into_any_element()
     }
 
+    /// The rows, and whether any review waits, also one whose pane is closed.
+    fn sidebar_rows(
+        &self,
+        workspaces: &[Workspace],
+        lit: Option<WorkspaceId>,
+    ) -> (Vec<PaneRow>, bool) {
+        let in_review = self.panes_in_review();
+        let rows = pane_rows(
+            workspaces,
+            lit,
+            |pane| self.pane_status_of(pane, &in_review),
+            |dir| self.folder_git(dir),
+        );
+        (rows, !in_review.is_empty())
+    }
+
+    /// A click on a row or tile: its workspace and pane become the focused ones, in view.
+    pub(super) fn show_pane(
+        &mut self,
+        ws: WorkspaceId,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = mgr.focus_pane(ws, pane);
+        drop(mgr);
+        self.wiring.tab.leave();
+        self.rename_edit = None;
+        self.reveal_again();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     pub(super) fn render_sidebar(
         &self,
         workspaces: &[Workspace],
@@ -533,7 +660,7 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let in_review = self.workspaces_in_review();
+        let (rows, waiting) = self.sidebar_rows(workspaces, active_ws_id);
         div()
             .w(px(236.))
             .flex_shrink_0()
@@ -555,7 +682,7 @@ impl ArvineView {
                     .justify_between()
                     .text_xs()
                     .text_color(t.text_muted())
-                    .child(workspaces_label(workspaces.len()))
+                    .child(panes_label(rows.len()))
                     .child(
                         div()
                             .id("ws-new")
@@ -566,10 +693,7 @@ impl ArvineView {
                             .hover(|s| s.bg(t.bg_card_active()))
                             .tooltip(tip(
                                 t,
-                                crate::shortcuts::tip(
-                                    "New workspace",
-                                    Some(AppShortcut::NewWorkspace),
-                                ),
+                                crate::shortcuts::tip("New pane", Some(AppShortcut::NewWorkspace)),
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -589,55 +713,79 @@ impl ArvineView {
                     .flex()
                     .flex_col()
                     .gap(Space::xs())
-                    .children(workspaces.iter().map(|ws| {
-                        let ws_id = ws.id;
-                        let ws_name = ws.name.clone();
-                        let is_active = Some(ws_id) == active_ws_id;
-                        let status = self.status_of(ws, &in_review);
-                        let logo_tip = match status.label() {
-                            Some(state) => format!("{} · {state}", ws.name),
-                            None => ws.name.clone(),
-                        };
-                        let editing = matches!(&self.rename_edit, Some(e) if e.ws == ws_id);
-                        let label = self.sidebar_label(ws_id, &ws.name);
-                        sidebar_card(t, is_active)
+                    .children(rows.iter().map(|row| {
+                        let (ws_id, pane_id) = (row.ws, row.pane);
+                        let label = self.sidebar_label(pane_id, &row.name);
+                        let name = row.name.clone();
+                        let editing = self
+                            .rename_edit
+                            .as_ref()
+                            .is_some_and(|(e, _)| e.ws == pane_id);
+                        let number = div()
+                            .flex()
+                            .items_center()
+                            .gap(Space::xs())
+                            .group_hover("pane-row", |s| s.invisible())
+                            .map(|el| match row.changed {
+                                _ if row.unread => {
+                                    el.child(icons::icon(icons::DOT, 12., t.text_primary()))
+                                }
+                                Some((added, removed)) => el
+                                    .child(
+                                        div().text_color(t.diff_add()).child(format!("+{added}")),
+                                    )
+                                    .child(
+                                        div().text_color(t.diff_del()).child(format!("-{removed}")),
+                                    ),
+                                None => el,
+                            });
+                        let close = div()
+                            .id(("row-close", pane_id))
+                            .absolute()
+                            .right(px(0.))
+                            .px(px(3.))
+                            .invisible()
+                            .group_hover("pane-row", |s| s.visible())
+                            .cursor_pointer()
+                            .tooltip(tip(t, "Close pane".to_string()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    let mut mgr =
-                                        this.manager.lock().unwrap_or_else(|e| e.into_inner());
-                                    let _ = mgr.select_workspace(ws_id);
-                                    drop(mgr);
-                                    this.wiring.tab.leave();
-                                    this.rename_edit = None;
-                                    if ev.click_count >= 2 {
-                                        this.begin_rename(ws_id, &ws_name);
+                                    // The next row moves under the pointer after a close.
+                                    if ev.click_count > 1 {
+                                        return cx.stop_propagation();
                                     }
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
+                                    cx.stop_propagation();
+                                    this.close_pane_or_workspace(ws_id, pane_id, window, cx);
                                 }),
+                            )
+                            .child(icons::icon(icons::CLOSE, 12., t.icon()));
+                        sidebar_card(t, row.marked)
+                            .group("pane-row")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.show_pane(ws_id, pane_id, window, cx);
+                                    if ev.click_count >= 2 {
+                                        this.begin_rename(pane_id, &name);
+                                    }
+                                }),
+                            )
+                            .child(
+                                self.ring(
+                                    row.status,
+                                    sidebar_tile(t).child(pane_mark(t, row.agent)),
+                                )
+                                .id(("row-logo", pane_id))
+                                .tooltip(tip(t, row.tooltip())),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .overflow_hidden()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .child(
-                                        self.ring(
-                                            status,
-                                            sidebar_tile(t)
-                                                .font_family("Consolas")
-                                                .text_size(px(10.))
-                                                .text_color(t.text_secondary())
-                                                .child(workspace_initials(&ws.name)),
-                                        )
-                                        .id(("ws-logo", ws_id))
-                                        .tooltip(tip(t, logo_tip)),
-                                    )
-                                    .child(div().flex_1().min_w(px(0.)).map(|el| {
+                                    .flex_col()
+                                    .child(div().map(|el| {
                                         if editing {
                                             // Right-aligned overflow keeps the caret in view.
                                             el.flex()
@@ -648,27 +796,30 @@ impl ArvineView {
                                         } else {
                                             el.truncate().child(label)
                                         }
-                                    })),
+                                    }))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(t.text_muted())
+                                            .child(row.place()),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .id(("ws-close", ws_id))
+                                    .relative()
                                     .flex_shrink_0()
-                                    .px(px(3.))
-                                    .text_color(t.text_muted())
-                                    .cursor_pointer()
-                                    .tooltip(tip(t, "Close workspace".to_string()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.close_workspace_by_id(ws_id, window, cx);
-                                        }),
-                                    )
-                                    .child(icons::icon(icons::CLOSE, 12., t.icon())),
+                                    .min_w(px(18.))
+                                    // A clean pane has no number; the close button still
+                                    // needs a centred place.
+                                    .h(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(number)
+                                    .child(close),
                             )
                     }))
-                    .children(self.render_peek_entry(false, cx)),
+                    .children(self.render_sidebar_entry(false, waiting, cx)),
             )
             .into_any_element()
     }
@@ -680,7 +831,7 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let in_review = self.workspaces_in_review();
+        let (rows, waiting) = self.sidebar_rows(workspaces, active_ws_id);
         div()
             .w(px(48.))
             .flex_shrink_0()
@@ -704,39 +855,14 @@ impl ArvineView {
                     .flex_col()
                     .items_center()
                     .gap(px(6.))
-                    .children(workspaces.iter().map(|ws| {
-                        let ws_id = ws.id;
-                        let is_active = Some(ws_id) == active_ws_id;
-                        let status = self.status_of(ws, &in_review);
-                        let initials = workspace_initials(&ws.name);
-                        let branch = ws
-                            .git
-                            .as_ref()
-                            .and_then(|g| g.branch.clone())
-                            .or_else(|| ws.worktree_branch.clone());
-                        let mut tip_text = ws.name.clone();
-                        if let Some(b) = branch {
-                            tip_text.push_str(&format!(" · {b}"));
-                        }
-                        if let Some(g) = ws.git.as_ref() {
-                            if g.insertions > 0 || g.deletions > 0 {
-                                tip_text
-                                    .push_str(&format!(" (+{} -{})", g.insertions, g.deletions));
-                            }
-                        }
-                        if let Some(agents) = agent_breakdown(ws) {
-                            tip_text.push_str(&format!(" · {agents}"));
-                        }
-                        if let Some(state) = status.label() {
-                            tip_text.push_str(&format!(" · {state}"));
-                        }
-
+                    .children(rows.iter().map(|row| {
+                        let (ws_id, pane_id) = (row.ws, row.pane);
                         let tile = div()
-                            .id(("ws-compact", ws_id))
+                            .id(("pane-compact", pane_id))
                             .size(px(32.))
                             .flex_shrink_0()
                             .rounded(Radius::sm())
-                            .bg(if is_active {
+                            .bg(if row.marked {
                                 t.bg_card_active()
                             } else {
                                 t.bg_card()
@@ -744,42 +870,331 @@ impl ArvineView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .font_family("Consolas")
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if is_active {
-                                t.text_primary()
-                            } else {
-                                t.text_secondary()
-                            })
                             .cursor_pointer()
-                            .tooltip(tip(t, tip_text))
+                            .tooltip(tip(t, row.tooltip()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
-                                    let mut mgr =
-                                        this.manager.lock().unwrap_or_else(|e| e.into_inner());
-                                    let _ = mgr.select_workspace(ws_id);
-                                    drop(mgr);
-                                    this.wiring.tab.leave();
-                                    this.rename_edit = None;
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
+                                    this.show_pane(ws_id, pane_id, window, cx)
                                 }),
                             )
-                            .child(initials);
-                        self.ring(status, tile)
+                            .child(pane_mark(t, row.agent));
+                        self.ring(row.status, tile)
                     }))
-                    .children(self.render_peek_entry(true, cx)),
+                    .children(self.render_sidebar_entry(true, waiting, cx)),
             )
             .into_any_element()
+    }
+
+    /// The Code Peek entry. While a review waits it is there also if Code Peek was never opened,
+    /// in the review colour, and leads to that review: its pane may be closed, so no row does.
+    fn render_sidebar_entry(
+        &self,
+        compact: bool,
+        waiting: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !waiting {
+            return self.render_peek_entry(compact, cx);
+        }
+        let t = self.theme;
+        let shown = self.wiring.tab.shown();
+        let entry = if compact {
+            div()
+                .id("peek-tab")
+                .size(px(32.))
+                .flex_shrink_0()
+                .rounded(Radius::sm())
+                .bg(if shown {
+                    t.bg_card_active()
+                } else {
+                    t.bg_card()
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(tip(t, "Code Peek: a review waits".to_string()))
+                .child(icons::code_peek(20.))
+        } else {
+            sidebar_card(t, shown)
+                .id("peek-tab")
+                .gap(px(10.))
+                .child(sidebar_tile(t).child(icons::code_peek(16.)))
+                .child("Code Peek")
+        };
+        let entry = entry.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.rename_edit = None;
+                // Else a pull request's file picked earlier would show instead of the review.
+                this.wiring.pr_list.deselect();
+                this.open_held(cx);
+            }),
+        );
+        Some(self.ring(WsStatus::Review, entry).into_any_element())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{palette_heading, workspace_initials, workspaces_label};
+    use std::path::{Path, PathBuf};
+
+    use arvine_mux::git::FolderGit;
+    use arvine_mux::workspace::{
+        AgentKind, PaneId, SplitAxis, Workspace, WorkspaceId, WorkspaceManager,
+    };
+
+    use super::{agent_letters, palette_heading, pane_rows, panes_label, PaneRow, WsStatus};
     use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
+
+    fn open(mgr: &WorkspaceManager) -> Vec<Workspace> {
+        mgr.workspaces().into_iter().cloned().collect()
+    }
+
+    fn rows(workspaces: &[Workspace], lit: Option<WorkspaceId>) -> Vec<PaneRow> {
+        pane_rows(workspaces, lit, |_| WsStatus::Idle, |_| None)
+    }
+
+    fn ids(rows: &[PaneRow]) -> Vec<(WorkspaceId, PaneId)> {
+        rows.iter().map(|r| (r.ws, r.pane)).collect()
+    }
+
+    #[test]
+    fn rows_follow_the_workspaces_and_their_split_trees() {
+        let mut mgr = WorkspaceManager::new();
+        assert!(rows(&open(&mgr), None).is_empty(), "no panes");
+
+        let (one, a) = mgr.create_workspace("one", PathBuf::from("x"));
+        assert_eq!(ids(&rows(&open(&mgr), Some(one))), [(one, a)]);
+
+        let b = mgr
+            .split_pane(one, a, SplitAxis::Horizontal)
+            .expect("split");
+        // Splitting `a` again puts `c` under it: before `b`, though made after it.
+        let c = mgr.split_pane(one, a, SplitAxis::Vertical).expect("split");
+        let (two, mut last) = mgr.create_workspace("two", PathBuf::from("x"));
+        let mut want = vec![(one, a), (one, c), (one, b), (two, last)];
+        for _ in 0..16 {
+            last = mgr
+                .split_pane(two, last, SplitAxis::Horizontal)
+                .expect("split");
+            want.push((two, last));
+        }
+        assert_eq!(want.len(), 20);
+        assert_eq!(ids(&rows(&open(&mgr), Some(two))), want);
+    }
+
+    #[test]
+    fn only_the_focused_pane_of_the_lit_workspace_is_marked() {
+        let mut mgr = WorkspaceManager::new();
+        let (one, a) = mgr.create_workspace("one", PathBuf::from("x"));
+        let b = mgr
+            .split_pane(one, a, SplitAxis::Horizontal)
+            .expect("split");
+        let (two, c) = mgr.create_workspace("two", PathBuf::from("x"));
+        mgr.focus_pane(one, b).expect("focus");
+        // No workspace is lit while Code Peek is shown.
+        for (lit, want) in [(Some(one), vec![b]), (Some(two), vec![c]), (None, vec![])] {
+            let marked: Vec<_> = rows(&open(&mgr), lit)
+                .iter()
+                .filter(|r| r.marked)
+                .map(|r| r.pane)
+                .collect();
+            assert_eq!(marked, want, "lit {lit:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_names_the_folder_the_branch_and_the_changed_lines() {
+        let found = |branch: Option<&str>, insertions, deletions| {
+            Some(FolderGit {
+                branch: branch.map(str::to_string),
+                insertions,
+                deletions,
+            })
+        };
+        let long = "n".repeat(500);
+        let root = Path::new("/");
+        let nested = Path::new("top").join("repo");
+        let unicode = Path::new("top").join("проект 🦀");
+        // (folder, its git data, place, changed lines)
+        let table = [
+            (nested.as_path(), None, "repo", None),
+            (&nested, found(Some("main"), 0, 0), "repo · main", None),
+            (
+                &nested,
+                found(Some("a/b"), 3, 0),
+                "repo · a/b",
+                Some((3, 0)),
+            ),
+            (&nested, found(None, 0, 2), "repo", Some((0, 2))),
+            (
+                &unicode,
+                found(Some("ветка"), 1, 1),
+                "проект 🦀 · ветка",
+                Some((1, 1)),
+            ),
+            (root, None, "/", None),
+        ];
+        for name in ["pane", long.as_str(), "名前 🚀"] {
+            for (dir, git, place, changed) in &table {
+                let mut mgr = WorkspaceManager::new();
+                let (ws, a) = mgr.create_workspace("w", dir.to_path_buf());
+                // The same folder twice gives two rows that say the same.
+                mgr.split_pane(ws, a, SplitAxis::Horizontal).expect("split");
+                let mut open = open(&mgr);
+                for pane in open[0].panes.values_mut() {
+                    pane.name = Some(name.to_string());
+                }
+                let got = pane_rows(
+                    &open,
+                    None,
+                    |_| WsStatus::Idle,
+                    |asked| git.clone().filter(|_| asked == *dir),
+                );
+                assert_eq!(got.len(), 2);
+                for row in got {
+                    assert_eq!(row.name, name);
+                    assert_eq!(row.place(), *place);
+                    assert_eq!(row.changed, *changed, "{place}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn names_stay_on_one_line_and_each_pane_has_its_own_notice_and_status() {
+        let mut mgr = WorkspaceManager::new();
+        let (ws, a) = mgr.create_workspace("w", PathBuf::from("x"));
+        let b = mgr.split_pane(ws, a, SplitAxis::Horizontal).expect("split");
+        mgr.notify_pane_as(ws, b, None, "done".into(), None)
+            .expect("notify");
+        let mut open = open(&mgr);
+        let pane = open[0].panes.get_mut(&a).expect("pane");
+        pane.title = "two\nlines".into();
+        pane.agent = Some(AgentKind::Codex);
+        let got = pane_rows(
+            &open,
+            None,
+            |p| {
+                if p.id == a {
+                    WsStatus::Working
+                } else {
+                    WsStatus::Idle
+                }
+            },
+            |_| None,
+        );
+        assert_eq!(got[0].name, "two lines");
+        assert_eq!(got[0].agent, Some(AgentKind::Codex));
+        assert_eq!((got[0].unread, got[0].status), (false, WsStatus::Working));
+        assert_eq!(got[0].tooltip(), "two lines · x · working");
+        assert_eq!((got[1].unread, got[1].status), (true, WsStatus::Idle));
+    }
+
+    #[test]
+    fn each_pane_gets_the_data_of_its_own_folder_and_a_one_line_name() {
+        let breaks = ["\n", "\r", "\t", "\u{85}", "\u{2028}", "\u{2029}", "\x1b"];
+        let dirs = ["top/a", "top/b", "other/a"];
+        let mut mgr = WorkspaceManager::new();
+        let (ws, mut last) = mgr.create_workspace("w", PathBuf::from("x"));
+        for _ in 1..dirs.len() {
+            last = mgr
+                .split_pane(ws, last, SplitAxis::Horizontal)
+                .expect("split");
+        }
+        for cut in breaks {
+            let mut open = open(&mgr);
+            for (pane, dir) in open[0].panes.values_mut().zip(dirs) {
+                pane.cwd = PathBuf::from(dir);
+                pane.title = format!("{cut}two{cut}{cut}words{cut}");
+            }
+            let got = pane_rows(
+                &open,
+                None,
+                |_| WsStatus::Idle,
+                |dir| {
+                    Some(FolderGit {
+                        branch: Some(dir.to_string_lossy().into_owned()),
+                        insertions: dir.to_string_lossy().len(),
+                        deletions: 0,
+                    })
+                },
+            );
+            let places: Vec<_> = got.iter().map(PaneRow::place).collect();
+            assert_eq!(places, ["a · top/a", "b · top/b", "a · other/a"]);
+            let lines: Vec<_> = got.iter().map(|r| r.changed).collect();
+            assert_eq!(lines, dirs.map(|d| Some((d.len(), 0))));
+            for row in got {
+                assert_eq!(row.name, " two  words ", "{cut:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tooltip_has_the_changed_lines_and_each_agent_its_letters() {
+        let mut mgr = WorkspaceManager::new();
+        mgr.create_workspace("w", PathBuf::from("x"));
+        let git = FolderGit {
+            branch: Some("main".into()),
+            insertions: 4,
+            deletions: 5,
+        };
+        let got = pane_rows(
+            &open(&mgr),
+            None,
+            |_| WsStatus::NeedsInput,
+            |_| Some(git.clone()),
+        );
+        let want = format!("{} · x · main · +4 -5 · needs input", got[0].name);
+        assert_eq!(got[0].tooltip(), want);
+        let agents = [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy];
+        assert_eq!(agents.map(agent_letters), ["Cl", "Cx", "Ag"]);
+    }
+
+    #[test]
+    fn tooltips_shorten_a_long_name_and_keep_the_rest_whole() {
+        let folder = "f".repeat(100);
+        let branch = "b".repeat(100);
+        let at_limit = "é".repeat(48);
+        // (name, the name as a tooltip shows it)
+        let table = [
+            ("pane".to_string(), "pane".to_string()),
+            ("n".repeat(48), "n".repeat(48)),
+            ("n".repeat(49), format!("{}…", "n".repeat(48))),
+            ("n".repeat(1000), format!("{}…", "n".repeat(48))),
+            (at_limit.clone(), at_limit.clone()),
+            (format!("{at_limit}é"), format!("{at_limit}…")),
+            ("🚀".repeat(1000), format!("{}…", "🚀".repeat(48))),
+        ];
+        for (name, shown) in table {
+            let mut mgr = WorkspaceManager::new();
+            mgr.create_workspace("w", PathBuf::from(&folder));
+            let mut open = open(&mgr);
+            for pane in open[0].panes.values_mut() {
+                pane.name = Some(name.clone());
+            }
+            let git = |_: &Path| {
+                Some(FolderGit {
+                    branch: Some(branch.clone()),
+                    insertions: 4,
+                    deletions: 5,
+                })
+            };
+            for (status, state) in [
+                (WsStatus::Idle, ""),
+                (WsStatus::NeedsInput, " · needs input"),
+            ] {
+                let got = pane_rows(&open, None, |_| status, git);
+                assert_eq!(got[0].name, name, "the row keeps the whole name");
+                assert_eq!(
+                    got[0].tooltip(),
+                    format!("{shown} · {folder} · {branch} · +4 -5{state}")
+                );
+            }
+        }
+    }
 
     #[test]
     fn built_lists_of_any_size_get_one_heading_per_group() {
@@ -788,11 +1203,9 @@ mod tests {
             let open: Vec<_> = manager.workspaces().into_iter().cloned().collect();
             assert_eq!(open.len(), workspaces);
             let entries = build_palette_entries(&open);
-            for query in ["", " ", "pane", "Switch", "zzzz"] {
+            for query in ["", " ", "pane", "Focus", "zzzz"] {
                 let shown = filter_palette(&entries, query);
-                let first_target = shown.iter().position(|e| {
-                    e.title.starts_with("Switch Workspace") || e.title.starts_with("Focus Pane")
-                });
+                let first_target = shown.iter().position(|e| e.title.starts_with("Focus Pane"));
                 let mut previous = None;
                 let got: Vec<_> = shown
                     .iter()
@@ -805,13 +1218,45 @@ mod tests {
                 let mut want = Vec::new();
                 if query.is_empty() {
                     want.push(("Commands", shown[0].title.as_str()));
-                    want.extend(
-                        first_target.map(|i| ("Workspaces and panes", shown[i].title.as_str())),
-                    );
+                    want.extend(first_target.map(|i| ("Panes", shown[i].title.as_str())));
                 }
                 assert_eq!(got, want, "{workspaces} workspaces, query {query:?}");
             }
             manager.create_workspace(format!("ws{workspaces}"), std::env::temp_dir());
+        }
+    }
+
+    #[test]
+    fn a_rows_logo_has_the_compact_tiles_tooltip() {
+        let source: String = include_str!("panels.rs")
+            .split("mod tests")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        let need = r#".id(("row-logo",pane_id)).tooltip(tip(t,row.tooltip())),"#;
+        assert!(source.contains(need), "missing {need}");
+    }
+
+    /// The caret ends the label, so only the row being renamed keeps its right end in view.
+    #[test]
+    fn only_the_renamed_row_shows_the_end_of_its_name() {
+        let source: String = include_str!("panels.rs")
+            .split("mod tests")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        for need in [
+            "letediting=self.rename_edit.as_ref().is_some_and(|(e,_)|e.ws==pane_id);",
+            ".child(div().map(|el|{ifediting{",
+            "el.flex().justify_end().overflow_hidden().whitespace_nowrap()\
+             .child(div().flex_shrink_0().mr_auto().child(label))",
+            "}else{el.truncate().child(label)}})).child(div().truncate()\
+             .text_color(t.text_muted()).child(row.place()),)",
+        ] {
+            let need: String = need.split_whitespace().collect();
+            assert!(source.contains(&need), "missing {need}");
         }
     }
 
@@ -837,18 +1282,17 @@ mod tests {
 
     #[test]
     fn a_heading_opens_each_group_of_the_unsearched_list() {
-        let workspace = PaletteAction::FocusWorkspace(1);
+        let other = PaletteAction::FocusPane(2, 3);
         let pane = PaletteAction::FocusPane(1, 2);
-        let (new, close) = (PaletteAction::NewWorkspace, PaletteAction::ClosePane);
-        let (cmds, targets) = (Some("Commands"), Some("Workspaces and panes"));
+        let (new, close) = (PaletteAction::NewPane, PaletteAction::ClosePane);
+        let (cmds, targets) = (Some("Commands"), Some("Panes"));
         for (previous, action, heading) in [
             (None, &new, cmds),
             (Some(&new), &close, None),
-            (Some(&close), &workspace, targets),
             (Some(&close), &pane, targets),
-            (Some(&workspace), &pane, None),
-            (Some(&pane), &workspace, None),
-            (None, &workspace, targets),
+            (Some(&other), &pane, None),
+            (Some(&pane), &other, None),
+            (None, &other, targets),
         ] {
             assert_eq!(palette_heading("", previous, action), heading, "{action:?}");
             for query in ["a", " ", "split"] {
@@ -869,22 +1313,35 @@ mod tests {
         }
     }
 
+    /// The first click moves the next row under the pointer, so a repeated one closes nothing.
     #[test]
-    fn workspaces_label_shows_the_count() {
-        for count in [0, 1, 12] {
-            assert_eq!(
-                workspaces_label(count),
-                format!("Workspaces\u{2002}{count}")
-            );
-        }
+    fn a_rows_close_button_closes_on_a_first_click_only() {
+        let source: String = include_str!("panels.rs")
+            .split("mod tests")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or_default())
+            .flat_map(str::split_whitespace)
+            .collect();
+        let button = source
+            .split_once("(\"row-close\",pane_id)")
+            .and_then(|(_, rest)| rest.split_once("icons::CLOSE"))
+            .map(|(button, _)| button)
+            .unwrap_or_default();
+        // A repeated click is still swallowed, or it would reach the row and focus its pane.
+        let guarded = "cx.listener(move|this,ev:&MouseDownEvent,window,cx|{\
+            ifev.click_count>1{returncx.stop_propagation();}\
+            cx.stop_propagation();\
+            this.close_pane_or_workspace(ws_id,pane_id,window,cx);}";
+        assert!(button.contains(guarded), "{button}");
+        assert_eq!(button.matches("close_pane_or_workspace(").count(), 1);
     }
 
     #[test]
-    fn workspace_initials_derives_two_letter_monograms() {
-        assert_eq!(workspace_initials("hyperglass-gpui"), "HG");
-        assert_eq!(workspace_initials("arvine"), "AR");
-        assert_eq!(workspace_initials("workspace-2"), "W2");
-        assert_eq!(workspace_initials("api_worker/main"), "AW");
-        assert_eq!(workspace_initials("---"), "WS");
+    fn panes_label_shows_the_count() {
+        for count in [0, 1, 12] {
+            assert_eq!(panes_label(count), format!("Panes\u{2002}{count}"));
+        }
     }
 }

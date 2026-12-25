@@ -33,7 +33,7 @@ pub fn accepts_input(shown_for: Duration) -> bool {
 pub fn overlay_lines(req: &ApprovalRequest, pending: usize) -> Vec<String> {
     let mut lines = vec![
         req.command.clone(),
-        format!("from workspace {} pane {}", req.workspace, req.pane),
+        format!("from pane {}", req.pane),
         "Enter / A: allow once    S: allow for this session    Esc / D: deny".to_string(),
     ];
     if pending > 1 {
@@ -175,10 +175,19 @@ mod tests {
     fn lines_show_command_origin_and_queue() {
         let one = overlay_lines(&req(1), 1);
         assert_eq!(one[0], "claude --model haiku");
-        assert!(one[1].starts_with("from workspace "));
+        assert_eq!(one[1], "from pane 0");
         assert!(one[2].contains("Enter") && one[2].contains("Esc"));
         assert_eq!(one.len(), 3);
         let three = overlay_lines(&req(1), 3);
         assert_eq!(three.last().map(String::as_str), Some("2 more waiting"));
+        let other = ApprovalRequest {
+            workspace: 3,
+            pane: 7,
+            ..req(1)
+        };
+        for (pending, len) in [(1, 3), (2, 4)] {
+            let lines = overlay_lines(&other, pending);
+            assert_eq!((lines[1].as_str(), lines.len()), ("from pane 7", len));
+        }
     }
 }

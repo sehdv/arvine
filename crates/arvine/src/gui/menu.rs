@@ -1,14 +1,15 @@
+use arvine_mux::flatten_line;
 use arvine_mux::review::ReviewMode;
-use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
+use arvine_mux::workspace::{AgentKind, PaneId, SplitAxis, Workspace, WorkspaceId};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
 use super::sheen::{scroll_sheen, sheen};
 use crate::gui::icons;
 use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Section};
-use crate::gui::panels::render_arvine_mark;
+use crate::gui::panels::{leaves, render_arvine_mark};
 use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
-use crate::gui::ArvineView;
-use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
+use crate::gui::{focused_pane, ArvineView};
+use crate::menu_state::{crumb_parts, menu_after, wrap_index, MenuEvent};
 use crate::shortcuts::{label as chord_label, long_label};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{GlassStyle, Radius, Space};
@@ -35,14 +36,14 @@ enum MenuItem {
 
 type Row = (MenuItem, &'static str, &'static str, Option<AppShortcut>);
 
-const SECTIONS: [(&str, &[Row]); 4] = [
+const SECTIONS: [(&str, &[Row]); 3] = [
     (
-        "WORKSPACE",
+        "PANES",
         &[
             (
                 MenuItem::NewWorkspace,
                 icons::PLUS,
-                "New Workspace",
+                "New Pane",
                 Some(AppShortcut::NewWorkspace),
             ),
             (
@@ -51,11 +52,6 @@ const SECTIONS: [(&str, &[Row]); 4] = [
                 "New Git Worktree",
                 None,
             ),
-        ],
-    ),
-    (
-        "PANES",
-        &[
             (
                 MenuItem::SplitRight,
                 icons::SPLIT_RIGHT,
@@ -114,7 +110,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
             (
                 MenuItem::Barn,
                 icons::BARN,
-                "Workspace Barn",
+                "Barn",
                 Some(AppShortcut::ToggleBarn),
             ),
             (
@@ -133,12 +129,45 @@ const SECTIONS: [(&str, &[Row]); 4] = [
 
 const MENU_TOP: f32 = 40.;
 
+/// Every pane in the order of the sidebar list (`pane_rows` in panels.rs).
+fn list_order(workspaces: &[&Workspace]) -> Vec<(WorkspaceId, PaneId)> {
+    let mut order = Vec::new();
+    for ws in workspaces {
+        let mut panes = Vec::new();
+        leaves(&ws.layout, &mut panes);
+        panes.retain(|pane| ws.panes.contains_key(pane));
+        order.extend(panes.into_iter().map(|pane| (ws.id, pane)));
+    }
+    order
+}
+
+/// The pane `delta` rows from the focused one, wrapping; none with fewer than two panes.
+fn step_pane(
+    order: &[(WorkspaceId, PaneId)],
+    focused: Option<(WorkspaceId, PaneId)>,
+    delta: isize,
+) -> Option<(WorkspaceId, PaneId)> {
+    let cur = order.iter().position(|p| Some(*p) == focused).unwrap_or(0);
+    wrap_index(order.len(), cur, delta).map(|next| order[next])
+}
+
 /// Tallest the menu can be and still leave a small gap above the window's bottom edge.
 fn menu_max_height(viewport_h: f32) -> f32 {
     (viewport_h - MENU_TOP - 8.).max(0.)
 }
 
 impl ArvineView {
+    /// Previous (-1) and Next (1): what a click on that row of the list does (`show_pane`).
+    fn cycle_pane(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+        let order = list_order(&mgr.workspaces());
+        let next = step_pane(&order, focused_pane(&mgr), delta);
+        drop(mgr);
+        if let Some((ws, pane)) = next {
+            self.show_pane(ws, pane, window, cx);
+        }
+    }
+
     fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
             MenuItem::NewWorkspace => self.spawn_new_workspace(window, cx),
@@ -163,7 +192,7 @@ impl ArvineView {
                 cx.notify();
                 return;
             }
-            MenuItem::ViewSettings => self.show_view_settings = !self.show_view_settings,
+            MenuItem::ViewSettings => self.toggle_view_settings(cx),
             MenuItem::Zen => self.toggle_zen_mode(),
             MenuItem::CodePeek => self.open_peek(cx),
             MenuItem::Barn => self.open_overview_section(Section::Barn, cx),
@@ -228,23 +257,25 @@ impl ArvineView {
                 .tooltip(tip_shortcut(t, label, shortcut))
                 .child(icons::icon(path, 14., t.icon()))
         };
-        let (crumb, agent) = match active_ws {
-            Some(w) => {
-                let branch = w
-                    .git
-                    .as_ref()
-                    .and_then(|g| g.branch.as_deref())
-                    .or(w.worktree_branch.as_deref())
-                    .unwrap_or("local");
-                let agent = match w.panes.get(&w.active_pane).and_then(|p| p.agent) {
+        // The focused pane's folder and branch, as its row in the list shows them.
+        let focused = active_ws.and_then(|w| w.panes.get(&w.active_pane));
+        let (crumb, agent) = match focused {
+            Some(pane) => {
+                let folder = pane.cwd.file_name().unwrap_or(pane.cwd.as_os_str());
+                let folder = flatten_line(&folder.to_string_lossy());
+                let crumb = match self.folder_git(&pane.cwd).and_then(|g| g.branch) {
+                    Some(branch) => crumb_parts(&folder, &branch),
+                    None => (folder, String::new()),
+                };
+                let agent = match pane.agent {
                     Some(AgentKind::Claude) => Some("claude"),
                     Some(AgentKind::Codex) => Some("codex"),
                     Some(AgentKind::Agy) => Some("agy"),
                     None => None,
                 };
-                (crumb_parts(&w.name, branch), agent)
+                (crumb, agent)
             }
-            None => (("no workspace".to_string(), String::new()), None),
+            None => Default::default(),
         };
         let badge = |label: &'static str| {
             div()
@@ -331,29 +362,17 @@ impl ArvineView {
                         ),
                     )
                     .child(
-                        icon(
-                            icons::ARROW_LEFT,
-                            false,
-                            "tb-prev",
-                            "Previous Workspace",
-                            None,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.cycle_workspace(-1);
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        icon(icons::ARROW_RIGHT, false, "tb-next", "Next Workspace", None)
+                        icon(icons::ARROW_LEFT, false, "tb-prev", "Previous Pane", None)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.cycle_workspace(1);
-                                    cx.notify();
-                                }),
+                                cx.listener(|this, _, window, cx| this.cycle_pane(-1, window, cx)),
+                            ),
+                    )
+                    .child(
+                        icon(icons::ARROW_RIGHT, false, "tb-next", "Next Pane", None)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| this.cycle_pane(1, window, cx)),
                             ),
                     )
                     .child(
@@ -801,11 +820,54 @@ pub(super) fn beside_row(flyout: impl IntoElement) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arvine_mux::workspace::WorkspaceManager;
 
     #[test]
     fn menu_height_stays_inside_the_window() {
         assert_eq!(menu_max_height(600.), 552.);
         assert!(MENU_TOP + menu_max_height(600.) < 600.);
         assert_eq!(menu_max_height(20.), 0.);
+    }
+
+    #[test]
+    fn a_step_goes_to_the_neighbour_in_the_list_and_wraps() {
+        // Two holders: (1, 10) and (1, 11), then (2, 20).
+        let all = [(1, 10), (1, 11), (2, 20)];
+        let cases = [
+            (&all[..0], None, 1, None),
+            (&all[..0], Some((1, 10)), -1, None),
+            (&all[..1], Some((1, 10)), 1, None),
+            (&all[..1], Some((1, 10)), -1, None),
+            (&all[..], Some((1, 10)), 1, Some((1, 11))),
+            (&all[..], Some((1, 11)), 1, Some((2, 20))),
+            (&all[..], Some((2, 20)), -1, Some((1, 11))),
+            (&all[..], Some((2, 20)), 1, Some((1, 10))),
+            (&all[..], Some((1, 10)), -1, Some((2, 20))),
+            // A focused pane that is gone, or none, counts from the first row.
+            (&all[..], Some((9, 99)), 1, Some((1, 11))),
+            (&all[..], None, -1, Some((2, 20))),
+        ];
+        for (order, focused, delta, want) in cases {
+            assert_eq!(
+                step_pane(order, focused, delta),
+                want,
+                "{order:?} {focused:?} {delta}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_list_order_follows_the_holders_and_their_split_trees() {
+        let mut mgr = WorkspaceManager::new();
+        assert!(list_order(&mgr.workspaces()).is_empty());
+        let (a, first) = mgr.create_workspace("a", "a".into());
+        let (b, other) = mgr.create_workspace("b", "b".into());
+        // The second split of the first pane lands between it and the first split.
+        let older = mgr.split_pane(a, first, SplitAxis::Horizontal).unwrap();
+        let newer = mgr.split_pane(a, first, SplitAxis::Vertical).unwrap();
+        assert_eq!(
+            list_order(&mgr.workspaces()),
+            [(a, first), (a, newer), (a, older), (b, other)]
+        );
     }
 }
