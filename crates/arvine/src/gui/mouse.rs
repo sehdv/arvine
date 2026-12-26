@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
 use arvine_pty::ScreenSnapshot;
@@ -28,23 +29,26 @@ pub(super) struct MouseState {
     pub bounds: Grids,
     /// Link under the pointer: pane, row and char index.
     hover: Option<(PaneId, usize, usize)>,
+    /// When a selection was last copied, or the copy key repeated after it.
+    copied: Option<Instant>,
 }
 
 impl MouseState {
     /// The pane whose picture must not be replaced: the one with the selection, caret included.
     /// A selection whose picture is gone, hidden or of another size ends here, so its rows can
-    /// never point into a newer picture.
+    /// never point into a newer picture. So does a finished one that covers no visible character.
     pub fn held(
         &mut self,
         shown: &[PaneId],
         pictures: &BTreeMap<PaneId, (u64, Arc<ScreenSnapshot>)>,
         sizes: &BTreeMap<PaneId, (u16, u16)>,
     ) -> Option<PaneId> {
-        let (pid, _) = self.selection?;
+        let (pid, sel) = self.selection?;
         let fits = shown.contains(&pid)
-            && pictures
-                .get(&pid)
-                .is_some_and(|(_, s)| sizes.get(&pid).is_none_or(|&size| size == (s.cols, s.rows)));
+            && pictures.get(&pid).is_some_and(|(_, s)| {
+                sizes.get(&pid).is_none_or(|&size| size == (s.cols, s.rows))
+                    && (self.dragging || covers_text(sel, &s.lines))
+            });
         if !fits {
             self.selection = None;
             self.dragging = false;
@@ -60,7 +64,19 @@ impl MouseState {
         self.dragging = false;
         let (pid, sel) = self.selection.take()?;
         let (_, snap) = pictures.get(&pid)?;
-        Some(sel.extract(&snap.lines, &snap.wrapped)).filter(|text| !text.is_empty())
+        Some(sel.extract(&snap.lines, &snap.wrapped))
+            .filter(|text| !text.is_empty())
+            .inspect(|_| self.copied = Some(Instant::now()))
+    }
+
+    /// True right after a selection was copied: a repeated or held copy key must not replace
+    /// that text with the whole buffer. Each repeat starts the two seconds anew.
+    fn copied_again(&mut self, now: Instant) -> bool {
+        let again = self
+            .copied
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(2));
+        self.copied = again.then_some(now);
+        again
     }
 
     /// A drag whose release never arrived: the pointer moves without the left button.
@@ -98,6 +114,14 @@ impl MouseState {
             .map(|l| (l.start, l.end));
         (sel.is_some() || link.is_some()).then(|| highlight_segments(line, sel, link, t))
     }
+}
+
+/// True when the highlight of `sel` holds a character that is not whitespace.
+fn covers_text(sel: Selection, lines: &[String]) -> bool {
+    lines.iter().enumerate().any(|(row, line)| {
+        sel.row_span(row, line.chars().count())
+            .is_some_and(|(a, b)| line.chars().take(b).skip(a).any(|c| !c.is_whitespace()))
+    })
 }
 
 /// Attach every mouse handler a terminal pane needs to its scroll area.
@@ -265,9 +289,9 @@ impl ArvineView {
     }
 
     pub(super) fn mouse_up_left(&mut self, cx: &mut Context<Self>) {
-        if self.mouse.release() {
-            cx.notify();
-        }
+        self.mouse.release();
+        // The next render lets a pane with a mark over no text go.
+        cx.notify();
     }
 
     fn link_at_pos(&self, pid: PaneId, pos: Pos) -> Option<crate::links::Link> {
@@ -312,7 +336,8 @@ impl ArvineView {
 
     /// Ctrl+Shift+C: the selection if there is one, otherwise the whole buffer as before.
     pub(super) fn copy_selection_or_buffer(&mut self, cx: &mut Context<Self>) {
-        if !self.copy_selection(cx) {
+        let repeat = self.mouse.copied_again(Instant::now());
+        if !self.copy_selection(cx) && !repeat {
             self.copy_active_buffer(cx);
         }
     }
@@ -514,6 +539,66 @@ mod tests {
     }
 
     #[test]
+    fn only_a_copy_that_gave_text_is_remembered() {
+        let pictures = pictures(&["marked text", "      "]);
+        // name, selection, remembered
+        let cases = [
+            ("mark", Some((1, row_mark(0, 5))), true),
+            ("mark of blanks", Some((1, row_mark(1, 3))), false),
+            ("no selection", None, false),
+            ("no picture", Some((2, row_mark(0, 5))), false),
+        ];
+        for (name, selection, remembered) in cases {
+            let mut mouse = MouseState {
+                selection,
+                ..MouseState::default()
+            };
+            mouse.take_copy(&pictures);
+            assert_eq!(mouse.copied.is_some(), remembered, "{name}");
+            assert_eq!(mouse.copied_again(Instant::now()), remembered, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_copy_key_repeats_for_two_seconds_after_a_copied_selection() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        // name, copied, pressed at, repeat
+        let cases = [
+            ("nothing copied", None, 0, false),
+            ("same moment", Some(0), 0, true),
+            ("shortly after", Some(0), 1900, true),
+            ("last moment", Some(0), 1999, true),
+            ("two seconds later", Some(0), 2000, false),
+            ("much later", Some(0), 60_000, false),
+        ];
+        for (name, copied, pressed, repeat) in cases {
+            let mut mouse = MouseState {
+                copied: copied.map(at),
+                ..MouseState::default()
+            };
+            assert_eq!(mouse.copied_again(at(pressed)), repeat, "{name}");
+            assert_eq!(mouse.copied, repeat.then(|| at(pressed)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_held_copy_key_never_gets_through() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut mouse = MouseState {
+            copied: Some(base),
+            ..MouseState::default()
+        };
+        for ms in (500..=10_000).step_by(30) {
+            assert!(mouse.copied_again(at(ms)), "held for {ms} ms");
+        }
+        // The last press of the loop was at 9980 ms.
+        assert!(!mouse.copied_again(at(11_980)));
+        assert!(!mouse.copied_again(at(11_981)));
+    }
+
+    #[test]
     fn a_move_without_the_left_button_ends_a_drag_as_a_release_does() {
         let mark = Some((1, row_mark(0, 5)));
         let caret = Some((1, Selection::caret(Pos { row: 0, col: 2 })));
@@ -543,6 +628,76 @@ mod tests {
             }
             assert_eq!(mouse.selection, after, "{name}");
             assert_eq!(mouse.dragging, dragging && !missed, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_finished_mark_without_visible_text_holds_nothing() {
+        let rows = ["ab cd", "", "   ", "日本 語", "", "  ", "end"];
+        let span = |(row, col): (usize, usize), (to_row, to_col): (usize, usize)| {
+            Selection::span(
+                Pos { row, col },
+                Pos {
+                    row: to_row,
+                    col: to_col,
+                },
+            )
+        };
+        // name, rows of the picture, selection, covers text
+        let cases: [(&str, &[&str], Selection, bool); 14] = [
+            ("word", &rows, span((0, 0), (0, 1)), true),
+            ("one character", &rows, span((0, 4), (0, 4)), true),
+            ("blank between words", &rows, span((0, 2), (0, 2)), false),
+            ("blank and the next word", &rows, span((0, 2), (0, 3)), true),
+            ("empty row", &rows, span((1, 0), (1, 0)), false),
+            ("right of a row's end", &rows, span((0, 5), (0, 40)), false),
+            (
+                "only the last row has text",
+                &rows,
+                span((4, 0), (6, 0)),
+                true,
+            ),
+            (
+                "dragged upwards onto text",
+                &rows,
+                span((2, 1), (0, 4)),
+                true,
+            ),
+            ("several blank rows", &rows, span((4, 0), (5, 1)), false),
+            (
+                "every row of an empty picture",
+                &[],
+                span((0, 0), (23, 79)),
+                false,
+            ),
+            ("wide character", &rows, span((3, 1), (3, 1)), true),
+            ("last wide character", &rows, span((3, 3), (3, 3)), true),
+            (
+                "blank between wide characters",
+                &rows,
+                span((3, 2), (3, 2)),
+                false,
+            ),
+            (
+                "caret on text",
+                &rows,
+                Selection::caret(Pos { row: 0, col: 0 }),
+                false,
+            ),
+        ];
+        for (name, rows, sel, text) in cases {
+            for dragging in [true, false] {
+                let mut mouse = MouseState {
+                    selection: Some((1, sel)),
+                    dragging,
+                    ..MouseState::default()
+                };
+                let holds = dragging || text;
+                let held = mouse.held(&[1], &pictures(rows), &BTreeMap::new());
+                assert_eq!(held, holds.then_some(1), "{name}, dragging {dragging}");
+                assert_eq!(mouse.selection, holds.then_some((1, sel)), "{name}");
+                assert_eq!(mouse.dragging, dragging, "{name}");
+            }
         }
     }
 
