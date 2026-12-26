@@ -671,6 +671,7 @@ impl ArvineView {
                 }
             }
         }
+        self.mouse.selection = None;
         cx.notify();
     }
 
@@ -778,21 +779,7 @@ impl ArvineView {
             }
             PaletteAction::NextUnread => self.jump_next_unread(window, cx),
             PaletteAction::CopyBuffer => self.run_shortcut(AppShortcut::CopyBuffer, window, cx),
-            PaletteAction::ScrollBottom => {
-                let active_pane = {
-                    let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                    mgr.active_workspace_id()
-                        .and_then(|id| mgr.workspace(id))
-                        .map(|w| w.active_pane)
-                };
-                if let Some(pid) = active_pane {
-                    let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(session) = ptys.get(&pid) {
-                        session.scroll_to_bottom();
-                    }
-                }
-                cx.notify();
-            }
+            PaletteAction::ScrollBottom => self.scroll_active_pty(false, usize::MAX, cx),
             PaletteAction::FocusWorkspace(ws_id) => {
                 self.wiring.tab.leave();
                 let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
