@@ -177,7 +177,8 @@ fn a_conflict_keeps_the_comments_until_the_forced_act() {
     }
     let sent = f.review.take_messages();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].text, text("a", REJECTED));
+    let changed = text("a", REJECTED).replace("`new`", "`new` (changed since)");
+    assert_eq!(sent[0].text, changed);
 }
 
 #[test]

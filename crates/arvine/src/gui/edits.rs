@@ -964,8 +964,9 @@ mod tests {
     #[test]
     fn the_first_comment_is_the_one_of_the_lowest_line() {
         use Side::{New, Old};
+        type Case = (&'static [(Side, usize)], Option<usize>);
         // Comments in the order of adding, and the place of the one to open.
-        let cases: [(&[(Side, usize)], Option<usize>); 8] = [
+        let cases: [Case; 8] = [
             (&[], None),
             (&[(New, 7)], Some(0)),
             (&[(New, 2), (New, 5), (New, 9)], Some(0)),
