@@ -91,17 +91,9 @@ fn items(root: &Path, path: &Path, pane: bool, os: Os) -> Vec<(Item, bool)> {
     items
 }
 
-/// What the button that opens a file does.
-pub(in crate::gui) fn open_label(os: Os) -> &'static str {
-    match has_editor(os) {
-        true => label(Item::Open, os),
-        false => label(Item::Reveal, os),
-    }
-}
-
 fn label(item: Item, os: Os) -> &'static str {
     match (item, os) {
-        (Item::Open, _) => "Open File",
+        (Item::Open, _) => "Open in Editor",
         (Item::Reveal, Os::Windows) => "Reveal in Explorer",
         (Item::Reveal, Os::MacOs) => "Reveal in Finder",
         (Item::Reveal, Os::Linux) => "Show in file manager",
@@ -160,11 +152,6 @@ impl ArvineView {
         }
         cx.notify();
         event.keystroke.key.eq_ignore_ascii_case("escape")
-    }
-
-    pub(in crate::gui) fn open_file(&mut self, root: &Path, path: &Path, cx: &mut Context<Self>) {
-        let result = open_text(cx, root, path);
-        self.say_file(path, result, cx);
     }
 
     /// Shows why an action on a file failed; one that worked clears the last message.
@@ -329,28 +316,15 @@ mod tests {
     fn a_system_without_an_editor_only_offers_the_file_manager() {
         let (_dir, root) = repo();
         let file = root.join("src").join("a.rs");
-        for (os, first, button) in [
-            (
-                Os::Windows,
-                vec!["Open File", "Reveal in Explorer"],
-                "Open File",
-            ),
-            (
-                Os::MacOs,
-                vec!["Open File", "Reveal in Finder"],
-                "Open File",
-            ),
-            (
-                Os::Linux,
-                vec!["Show in file manager"],
-                "Show in file manager",
-            ),
+        for (os, first) in [
+            (Os::Windows, vec!["Open in Editor", "Reveal in Explorer"]),
+            (Os::MacOs, vec!["Open in Editor", "Reveal in Finder"]),
+            (Os::Linux, vec!["Show in file manager"]),
         ] {
             let items = items(&root, &file, true, os).into_iter();
             let labels: Vec<_> = items.map(|(item, _)| label(item, os)).collect();
             let rest = vec!["Copy Path", "Add to agent chat"];
             assert_eq!(labels, [first, rest].concat());
-            assert_eq!(open_label(os), button);
         }
     }
 

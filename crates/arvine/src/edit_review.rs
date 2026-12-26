@@ -7,10 +7,13 @@ mod jobs;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use arvine_mux::edits::{Archive, Cleared, EditEntry, EditError, Fingerprint};
+use arvine_mux::edits::{Archive, Cleared, EditContext, EditEntry, EditError, Fingerprint, Wrote};
 use arvine_mux::file_tree::{tree_rows, FileStatus, NodeKind, TreeFile, TreeRow};
-use arvine_mux::text_diff::{FileDiff, RowAt};
+use arvine_mux::text_diff::FileDiff;
+
+use crate::line_comments::{message, LineComments, Side};
 
 pub(crate) use jobs::root_names;
 pub use jobs::{run, Done, Job, Loaded, Seen};
@@ -20,6 +23,28 @@ pub type Diff = Result<FileDiff, String>;
 
 /// Busy key of a clear and of deleting all archives; entry and archive ids never look like it.
 const SESSION: &str = "session";
+
+/// Why a message has no pane.
+const BEFORE_START: &str = "edited before arvine was last started";
+const NOT_PENDING: &str = "the change is no longer waiting for review";
+
+/// Comments on a file, to be pasted into a pane or kept as unsent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// The file, as the tree names it.
+    pub name: String,
+    pub text: String,
+    /// The pane that wrote the file, or why there is none.
+    pub to: Result<EditContext, &'static str>,
+}
+
+/// The comments of an entry, with what a message needs once the entry is gone.
+#[derive(Debug)]
+struct Noted {
+    name: String,
+    wrote: Option<Wrote>,
+    comments: LineComments,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -78,8 +103,11 @@ pub enum Action {
     ToggleFolder(String),
     /// Opens or closes a fold of an entry's diff, or of the comparison while one is shown.
     ToggleFold(String, usize),
-    /// Opens all folds of the same diff, or closes them if all are open.
+    /// Shows an entry's whole file, or its changes only; open folds stay.
     ToggleWhole(String),
+    /// Selects a file, leaves review-all and a comparison and shows it whole at its first
+    /// change; back to changes only if [`EditReview::shows_whole`] it already.
+    OpenWhole(String),
     ToggleReviewAll,
     Act(Act, String),
     /// Conflict warning: show the entry against the disk.
@@ -192,6 +220,10 @@ pub struct EditReview {
     pub closed: HashSet<String>,
     /// Open folds by entry id.
     pub open_folds: HashMap<String, HashSet<usize>>,
+    /// Ids shown as the whole file.
+    whole: HashSet<String>,
+    /// The file the view has yet to scroll to its first change.
+    scroll: Option<String>,
     pub ask: Option<Ask>,
     pub compare: Option<Compare>,
     pub auto_advance: bool,
@@ -202,6 +234,12 @@ pub struct EditReview {
     /// Diffs of the files on screen.
     diffs: HashMap<String, Slot>,
     counts: HashMap<String, Counts>,
+    /// Line comments by entry id.
+    comments: HashMap<String, Noted>,
+    /// Messages not yet taken for delivery.
+    messages: Vec<Message>,
+    /// A writer from before this may name a pane of an earlier run.
+    started_ms: u64,
     /// What an action is running on.
     busy: HashSet<String>,
     seq: u64,
@@ -214,8 +252,143 @@ impl EditReview {
         Self {
             auto_advance,
             keep_history,
+            // The clock of the store's entries. Without one, no pane is trusted.
+            started_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(u64::MAX, |d| d.as_millis() as u64),
             ..Self::default()
         }
+    }
+
+    /// Takes another time than now as the start of this app.
+    pub fn started_at(mut self, ms: u64) -> Self {
+        self.started_ms = ms;
+        self
+    }
+
+    pub fn comments(&self, id: &str) -> Option<&LineComments> {
+        self.comments.get(id).map(|noted| &noted.comments)
+    }
+
+    /// Saved comments of an entry.
+    pub fn comment_count(&self, id: &str) -> usize {
+        self.comments(id).map_or(0, LineComments::count)
+    }
+
+    /// Opens the input of a line of a pending file.
+    pub fn start_comment(&mut self, id: &str, side: Side, line: usize, quoted: &str) {
+        let Some(file) = self.pending.iter().find(|f| f.item.id == id) else {
+            return;
+        };
+        let noted = Noted {
+            name: file.path.clone(),
+            wrote: file.item.wrote.clone(),
+            comments: LineComments::default(),
+        };
+        self.save_inputs_but(id);
+        let noted = self.comments.entry(id.into()).or_insert(noted);
+        noted.comments.start(side, line, quoted);
+    }
+
+    /// Opens a saved comment.
+    pub fn edit_comment(&mut self, id: &str, index: usize) {
+        self.save_inputs_but(id);
+        if let Some(noted) = self.comments.get_mut(id) {
+            noted.comments.edit(index);
+        }
+    }
+
+    /// True while a comment input owns the keyboard; feeds it one key.
+    pub fn comment_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+    ) -> bool {
+        let mut all = self.comments.values_mut();
+        all.any(|noted| noted.comments.key(key, key_char, ctrl, alt))
+    }
+
+    /// The file whose comment input is open and on screen: a pending file drawn whole.
+    pub fn draft_of(&self) -> Option<&str> {
+        let mut all = self.comments.iter();
+        let (id, _) = all.find(|(_, noted)| noted.comments.draft().is_some())?;
+        let drawn = self.tab == Tab::Pending
+            && self.compare.is_none()
+            && self.is_whole(id)
+            && self.shown().contains(id);
+        drawn.then_some(id.as_str())
+    }
+
+    /// Saves an input that is no longer on screen, so that it takes no keys. Call it before
+    /// [`EditReview::comment_key`].
+    pub fn close_hidden_input(&mut self) {
+        if self.draft_of().is_none() {
+            for noted in self.comments.values_mut() {
+                noted.comments.save();
+            }
+        }
+    }
+
+    /// The messages decisions and vanished files have left since the last call.
+    pub fn take_messages(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.messages)
+    }
+
+    /// Only one input is open at a time.
+    fn save_inputs_but(&mut self, id: &str) {
+        for (other, noted) in &mut self.comments {
+            if other != id {
+                noted.comments.save();
+            }
+        }
+    }
+
+    /// Takes the comments of a file that was accepted or rejected.
+    fn decided(&mut self, id: &str, accepted: bool) {
+        let Some(mut noted) = self.comments.remove(id) else {
+            return;
+        };
+        let Some(text) = message(&noted.name, accepted, &noted.comments.take()) else {
+            return;
+        };
+        let to = match noted.wrote {
+            Some(wrote) if wrote.ms >= self.started_ms => Ok(wrote.context),
+            _ => Err(BEFORE_START),
+        };
+        self.messages.push(Message {
+            name: noted.name,
+            text,
+            to,
+        });
+    }
+
+    /// Brings the comments up to the loaded list. Those of a file that is no longer pending
+    /// become unsent messages, also when its entry could no longer be read.
+    fn check_commented(&mut self) {
+        let (pending, messages) = (&self.pending, &mut self.messages);
+        self.comments.retain(|id, noted| {
+            if let Some(file) = pending.iter().find(|f| f.item.id == *id) {
+                noted.name.clone_from(&file.path);
+                noted.wrote.clone_from(&file.item.wrote);
+                return true;
+            }
+            // No decision was made here, so the header must not claim one.
+            if let Some(text) = message(&noted.name, true, &noted.comments.take()) {
+                let text = text.replacen(
+                    " was accepted. Comments:",
+                    " is no longer under review. Comments:",
+                    1,
+                );
+                messages.push(Message {
+                    name: noted.name.clone(),
+                    text,
+                    to: Err(NOT_PENDING),
+                });
+            }
+            false
+        });
     }
 
     /// Files of the shown tab; for History, those of the open archive.
@@ -245,6 +418,22 @@ impl EditReview {
     pub fn loaded_diff(&self, id: &str) -> Option<(u64, &Arc<Diff>)> {
         let slot = self.diffs.get(id)?;
         Some((slot.number, slot.diff.as_ref()?))
+    }
+
+    pub fn is_whole(&self, id: &str) -> bool {
+        self.whole.contains(id)
+    }
+
+    /// The file is on screen as the whole file: selected, whole, and neither review-all nor a
+    /// comparison is shown.
+    pub fn shows_whole(&self, id: &str) -> bool {
+        let selected = self.selected.as_deref() == Some(id);
+        selected && self.is_whole(id) && !self.review_all && self.compare.is_none()
+    }
+
+    /// True once after `OpenWhole` showed this file whole: scroll to its first change.
+    pub fn take_scroll(&mut self, id: &str) -> bool {
+        self.scroll.take_if(|asked| asked == id).is_some()
     }
 
     /// Some entries could not be read, so an empty list does not mean that nothing is left.
@@ -293,28 +482,26 @@ impl EditReview {
                 Vec::new()
             }
             Action::ToggleWhole(id) => {
-                let diff = match &self.compare {
-                    Some(compare) => compare.diff.as_deref(),
-                    None => self.diff(&id),
-                };
-                let Some(Ok(FileDiff::Text(text))) = diff else {
-                    return Vec::new();
-                };
-                let folds = text.layout(&HashSet::new());
-                let folds: HashSet<usize> = folds
-                    .into_iter()
-                    .filter_map(|row| match row {
-                        RowAt::Fold { id, .. } => Some(id),
-                        RowAt::Pair(_) => None,
-                    })
-                    .collect();
-                let open = self.open(id);
-                *open = if folds.is_subset(open) {
-                    HashSet::new()
-                } else {
-                    folds
-                };
+                self.scroll.take_if(|asked| *asked == id);
+                toggle(&mut self.whole, id);
                 Vec::new()
+            }
+            Action::OpenWhole(id) => {
+                if !self.files().iter().any(|f| f.item.id == id) {
+                    return Vec::new();
+                }
+                let back = self.shows_whole(&id);
+                self.compare = None;
+                self.review_all = false;
+                self.selected = Some(id.clone());
+                if back {
+                    self.whole.remove(&id);
+                    self.scroll = None;
+                } else {
+                    self.whole.insert(id.clone());
+                    self.scroll = Some(id);
+                }
+                self.load_diffs(false)
             }
             Action::ToggleReviewAll => {
                 if self.review_all {
@@ -391,6 +578,11 @@ impl EditReview {
                 if let Some(slot) = slot.filter(|s| s.updated_ms == Some(entry.updated_ms)) {
                     // Read again and still the same: what is drawn, coloured and seen stays.
                     if seen.is_none() || slot.seen != seen {
+                        let noted = self.comments.get_mut(&entry.id);
+                        let noted = noted.filter(|_| archive.is_none());
+                        if let Some(noted) = noted {
+                            follow(&mut noted.comments, &diff);
+                        }
                         slot.diff = Some(Arc::new(diff));
                         slot.number = number;
                         slot.seen = seen;
@@ -399,7 +591,11 @@ impl EditReview {
                 }
                 Vec::new()
             }
-            Done::Acted { target, result } => {
+            Done::Acted {
+                target,
+                result,
+                decided,
+            } => {
                 self.busy.remove(&target.id);
                 let (act, name) = (target.act, &target.name);
                 match result {
@@ -409,6 +605,16 @@ impl EditReview {
                             said += &format!(". The replaced content is at {}", kept.display());
                         }
                         self.status = Some(said);
+                        if matches!(act, Act::Accept | Act::Reject) {
+                            let noted = self.comments.get_mut(&target.id);
+                            if let (Some(noted), Some((wrote, diff))) = (noted, decided) {
+                                if let Some(wrote) = wrote {
+                                    noted.wrote = wrote;
+                                }
+                                follow(&mut noted.comments, &diff);
+                            }
+                            self.decided(&target.id, act == Act::Accept);
+                        }
                         self.leave(act.tab(), &target.id);
                     }
                     Err(EditError::Conflict) => {
@@ -537,6 +743,10 @@ impl EditReview {
     /// failed or that read the disk.
     fn load_diffs(&mut self, again: bool) -> Vec<Job> {
         let shown = self.shown();
+        // A scroll still waiting is dropped once another file is selected.
+        let (selected, all) = (&self.selected, self.review_all);
+        self.scroll
+            .take_if(|asked| all || selected.as_deref() != Some(asked.as_str()));
         self.diffs.retain(|id, _| shown.contains(id));
         let archive = self.archive.as_ref().map(|a| a.id.clone());
         let files = self.list(self.tab).iter();
@@ -561,7 +771,7 @@ impl EditReview {
             }
             jobs.push(Job::Diff {
                 archive: archive.clone(),
-                entry,
+                entry: Box::new(entry),
                 live: slot.live,
             });
         }
@@ -593,6 +803,14 @@ impl EditReview {
         self.skipped = loaded.skipped;
         self.counts = loaded.counts;
         self.drop_missing();
+        self.check_commented();
+        // Only here, as a file that is acted on is on no list until the next load.
+        let archived = self.archive.as_ref().and_then(|a| a.files.as_deref());
+        let lists = [&self.pending, &self.accepted, &self.rejected];
+        let files = lists.into_iter().flatten();
+        let files = files.chain(archived.into_iter().flatten());
+        let listed: HashSet<&String> = files.map(|f| &f.item.id).collect();
+        self.whole.retain(|id| listed.contains(id));
         if let (Some((order, Some(was))), None) = (before, &self.selected) {
             let now = tree_order(&self.pending);
             let mut after = order.iter().skip_while(|id| **id != was);
@@ -673,7 +891,7 @@ impl EditReview {
 
     fn act(&mut self, act: Act, id: String, force: bool, seen: Option<Seen>) -> Vec<Job> {
         let file = self.list(act.tab()).iter().find(|f| f.item.id == id);
-        let Some(name) = file.map(|f| f.path.clone()) else {
+        let Some((name, path)) = file.map(|f| (f.path.clone(), f.item.path.clone())) else {
             return Vec::new();
         };
         if act == Act::Accept && !force && seen.is_none() {
@@ -691,7 +909,13 @@ impl EditReview {
             name,
             seen,
         };
-        vec![Job::Act { target, force }]
+        // Also without a comment yet: the first one can be written while the job runs.
+        let commented = matches!(act, Act::Accept | Act::Reject).then_some(path);
+        vec![Job::Act {
+            target,
+            force,
+            commented,
+        }]
     }
 
     /// Goes ahead after a comparison, for the disk side it showed and nothing newer.
@@ -746,6 +970,14 @@ impl EditReview {
             return Vec::new();
         }
         vec![Job::DeleteArchive(id)]
+    }
+}
+
+/// Brings comments up to a diff of their file.
+fn follow(comments: &mut LineComments, diff: &Diff) {
+    match diff {
+        Ok(FileDiff::Text(text)) => comments.follow(text),
+        _ => comments.lose_new_lines(),
     }
 }
 

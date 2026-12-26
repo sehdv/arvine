@@ -16,11 +16,13 @@ impl GuiPaneIo {
     fn failure(&self, pane: PaneId) -> Option<String> {
         self.failures.lock().ok()?.get(&pane).cloned()
     }
-}
 
-impl PaneIo for GuiPaneIo {
-    fn send(&self, pane: PaneId, text: &str, enter: bool) -> Result<(), String> {
-        let ptys = self.ptys.lock().map_err(|e| e.to_string())?;
+    /// The pane's session while its program runs, else why it cannot take input.
+    fn live<'a>(
+        &self,
+        ptys: &'a BTreeMap<PaneId, PtySession>,
+        pane: PaneId,
+    ) -> Result<&'a PtySession, String> {
         let Some(s) = ptys.get(&pane) else {
             return Err(if self.failure(pane).is_some() {
                 format!("pane {pane} has ended")
@@ -31,6 +33,38 @@ impl PaneIo for GuiPaneIo {
         if s.exit_code().is_some() {
             return Err(format!("pane {pane} has ended"));
         }
+        Ok(s)
+    }
+
+    /// Puts `text` into the pane's input without submitting it.
+    pub fn paste(&self, pane: PaneId, text: &str) -> Result<(), String> {
+        let ptys = self.ptys.lock().map_err(|e| e.to_string())?;
+        let s = self.live(&ptys, pane)?;
+        s.write_input(&message_bytes(text, s.bracketed_paste()))
+    }
+}
+
+/// The bytes of a pasted message. No control character gets through but the line breaks of a
+/// bracketed paste, so nothing acts as a key and the text cannot close the paste early.
+fn message_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let text = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', " ");
+    let mut text: String = text
+        .chars()
+        .filter(|&c| c == '\n' || !c.is_control())
+        .collect();
+    if !bracketed {
+        text = text.trim_end_matches('\n').replace('\n', " | ");
+    }
+    crate::paste::paste_bytes(&text, bracketed)
+}
+
+impl PaneIo for GuiPaneIo {
+    fn send(&self, pane: PaneId, text: &str, enter: bool) -> Result<(), String> {
+        let ptys = self.ptys.lock().map_err(|e| e.to_string())?;
+        let s = self.live(&ptys, pane)?;
         let mut bytes = text.as_bytes().to_vec();
         if enter {
             bytes.push(b'\r');
@@ -156,6 +190,57 @@ mod tests {
         assert!(!t.alive);
         let e = io.send(1, "x", true).unwrap_err();
         assert!(e.contains("ended"), "{e}");
+        let e = io.paste(1, "x").unwrap_err();
+        assert!(e.contains("ended"), "{e}");
+    }
+
+    #[test]
+    fn message_bytes_in_both_modes() {
+        // (text, one line without bracketed paste, body inside the paste markers)
+        let cases = [
+            ("", "", ""),
+            ("plain", "plain", "plain"),
+            ("a\nb", "a | b", "a\nb"),
+            ("a\rb", "a | b", "a\nb"),
+            ("a\r\nb", "a | b", "a\nb"),
+            ("a\n\nb", "a |  | b", "a\n\nb"),
+            ("a\n\r\n\r", "a", "a\n\n\n"),
+            ("\r\n", "", "\n"),
+            ("\tif x:\ty", " if x: y", " if x: y"),
+            ("a\x1b[Ab\x03\x04\x7f\u{9b}c\0", "a[Abc", "a[Abc"),
+            (
+                "a\x1b[201~\rrm -rf x",
+                "a[201~ | rm -rf x",
+                "a[201~\nrm -rf x",
+            ),
+            ("a\u{9b}201~b", "a201~b", "a201~b"),
+            ("\x1b[2\x1b[201~01~", "[2[201~01~", "[2[201~01~"),
+            (
+                "h\u{e9} \u{4e16}\u{1f600}\nz",
+                "h\u{e9} \u{4e16}\u{1f600} | z",
+                "h\u{e9} \u{4e16}\u{1f600}\nz",
+            ),
+        ];
+        for (text, line, body) in cases {
+            assert_eq!(message_bytes(text, false), line.as_bytes(), "{text:?}");
+            let wrapped = format!("\x1b[200~{body}\x1b[201~");
+            assert_eq!(message_bytes(text, true), wrapped.as_bytes(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn paste_reaches_a_live_pane_without_submitting() {
+        // The program ends on Enter, so it is still running only if none arrived.
+        let io = io_with(if cfg!(windows) {
+            "set /p x=ready"
+        } else {
+            "printf ready; read x"
+        });
+        wait_for(&io, |t| t.lines.iter().any(|l| l.contains("ready")));
+        io.paste(1, "hello\r\nworld\n").unwrap();
+        let t = wait_for(&io, |t| t.lines.iter().any(|l| l.contains("hello | world")));
+        assert!(t.lines.iter().any(|l| l.contains("hello | world")), "{t:?}");
+        assert!(t.alive, "{t:?}");
     }
 
     #[test]
@@ -166,6 +251,7 @@ mod tests {
         };
         assert!(io.tail(9, 5).is_err());
         assert!(io.send(9, "x", false).unwrap_err().contains("no terminal"));
+        assert!(io.paste(9, "x").unwrap_err().contains("no terminal"));
     }
 
     fn failed_io(why: &str) -> GuiPaneIo {
@@ -187,6 +273,7 @@ mod tests {
         assert!(t.lines[0].contains("cannot start"), "{t:?}");
         assert!(!t.lines[0].contains("abcdefghijklmnop1234"), "{t:?}");
         assert!(io.send(3, "x", true).unwrap_err().contains("ended"));
+        assert!(io.paste(3, "x").unwrap_err().contains("ended"));
         assert!(io.tail(4, 5).unwrap_err().contains("no terminal"));
     }
 

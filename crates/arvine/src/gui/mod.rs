@@ -3,6 +3,7 @@ mod canvas;
 mod code_peek;
 mod code_peek_diff;
 mod code_peek_view;
+mod comment_messages;
 pub mod cwd;
 mod diff_view;
 mod edits;
@@ -28,6 +29,7 @@ mod settings_rows;
 mod sheen;
 mod terminal_element;
 mod tooltips;
+pub mod whole_file;
 mod wiring;
 mod worktrees_view;
 

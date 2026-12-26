@@ -1,7 +1,7 @@
 //! The Code Peek workspace: held reviews on the left, the selected file's old and new side on the
 //! right. Paths and contents are untrusted and only ever drawn as text.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -20,11 +20,14 @@ use super::panels::{sidebar_card, sidebar_tile};
 use super::sheen::sheen;
 use super::tooltips::tip;
 use super::ArvineView;
-use super::{edits_diff, edits_rail, icons, pr_list};
+use super::{comment_messages, edits_diff, edits_rail, icons, pr_list, whole_file};
 use crate::edit_review::root_names;
+use crate::line_comments::{Comment, Side};
 use crate::theme::{Radius, Space, Theme};
 
 const RAIL_W_PX: f32 = 384.0;
+/// Width of the line number cell of one side.
+const NUMBER_PX: f32 = 40.;
 
 pub(super) fn button(
     t: Theme,
@@ -96,7 +99,12 @@ fn view_switch(shown: PeekView, t: Theme, cx: &mut Context<ArvineView>) -> gpui:
         .child(switch)
 }
 
-fn side(t: Theme, cell: Option<&Cell>, tint: (gpui::Rgba, gpui::Rgba)) -> gpui::Div {
+fn side(
+    t: Theme,
+    cell: Option<&Cell>,
+    tint: (gpui::Rgba, gpui::Rgba),
+    comment: Option<Stateful<Div>>,
+) -> gpui::Div {
     let (bg, fg) = match cell {
         Some(c) if c.changed => tint,
         _ => (rgba(0x00000000), t.text_secondary()),
@@ -110,9 +118,10 @@ fn side(t: Theme, cell: Option<&Cell>, tint: (gpui::Rgba, gpui::Rgba)) -> gpui::
         .child(
             div()
                 .flex_shrink_0()
-                .w(px(40.))
+                .w(px(NUMBER_PX))
                 .text_color(t.text_muted())
-                .children(cell.map(|c| c.line.to_string())),
+                .children(cell.map(|c| c.line.to_string()))
+                .when_some(comment, |el, button| el.relative().child(button)),
         )
         // No `whitespace_nowrap`: long lines wrap, and the row grows for both sides.
         .child(
@@ -124,12 +133,112 @@ fn side(t: Theme, cell: Option<&Cell>, tint: (gpui::Rgba, gpui::Rgba)) -> gpui::
         )
 }
 
-pub(super) fn row(t: Theme, (old, new): &Row) -> gpui::Div {
+/// A row of the comparison, with the comment buttons of its old and new side.
+fn row(
+    t: Theme,
+    (old, new): &Row,
+    (on_old, on_new): (Option<Stateful<Div>>, Option<Stateful<Div>>),
+) -> gpui::Div {
+    let del = (t.diff_del_bg(), t.diff_del());
+    let add = (t.diff_add_bg(), t.diff_add());
     div()
+        .group(whole_file::ROW_GROUP)
         .flex()
         .gap(Space::sm())
-        .child(side(t, old.as_ref(), (t.diff_del_bg(), t.diff_del())))
-        .child(side(t, new.as_ref(), (t.diff_add_bg(), t.diff_add())))
+        .child(side(t, old.as_ref(), del, on_old))
+        .child(side(t, new.as_ref(), add, on_new))
+}
+
+/// The button that opens a comment on the line of a cell of row `at`.
+fn comment_button(
+    t: Theme,
+    at: usize,
+    side: Side,
+    cell: &Cell,
+    cx: &mut Context<ArvineView>,
+) -> Stateful<Div> {
+    let press = act(Action::Comment {
+        side,
+        line: cell.line as usize,
+        quoted: cell.text.clone(),
+    });
+    // At the right end of the number cell: the numbers start at the left.
+    whole_file::plus_button(t, format!("peek-comment-{at}-{side:?}"))
+        .left(px(NUMBER_PX - whole_file::BUTTON))
+        .top(px(1.))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, _, window, cx| {
+                cx.stop_propagation();
+                press(view, window, cx);
+            }),
+        )
+}
+
+/// A comment, or the input when it has no place in the list, under its row or above them all.
+fn comment_box(
+    t: Theme,
+    (comment, saved): (&Comment, Option<usize>),
+    lost: bool,
+    cx: &mut Context<ArvineView>,
+) -> Stateful<Div> {
+    let mark = if lost { "line changed: " } else { "" };
+    let caret = if saved.is_none() { "|" } else { "" };
+    let text = format!("{mark}{}{caret}", visible(&comment.text));
+    let empty = saved.is_none() && comment.text.is_empty();
+    let id = saved.map_or("peek-draft".to_string(), |i| format!("peek-note-{i}"));
+    let body = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .px(Space::sm())
+        .child(div().min_w(px(0.)).child(text))
+        .when(empty, |el| {
+            let hint = div().min_w(px(0.)).text_color(t.text_muted());
+            el.child(hint.child(whole_file::HINT))
+        });
+    let out = whole_file::note_shell(t, id.into(), NUMBER_PX).child(body);
+    let Some(index) = saved else {
+        return out;
+    };
+    let press = act(Action::EditComment(index));
+    out.cursor_pointer().on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |view, _, window, cx| {
+            cx.stop_propagation();
+            press(view, window, cx);
+        }),
+    )
+}
+
+/// Which comments stand above all rows, because their line has none, and which under each row.
+/// Both are indices into `shown`, in its order. Without comments both are empty.
+fn place(rows: &[Row], shown: &[(&Comment, Option<usize>)]) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let (mut top, mut under) = (Vec::new(), Vec::new());
+    if shown.is_empty() {
+        return (top, under);
+    }
+    let mut lines: HashMap<(bool, usize), Vec<usize>> = HashMap::new();
+    for (i, (comment, _)) in shown.iter().enumerate() {
+        if comment.lost {
+            top.push(i);
+        } else {
+            let line = (comment.side == Side::New, comment.line);
+            lines.entry(line).or_default().push(i);
+        }
+    }
+    under.extend(rows.iter().map(|(old, new)| {
+        // The old side of an unchanged line takes no comment.
+        let old = old.as_ref().filter(|c| c.changed);
+        let old = old.and_then(|c| lines.remove(&(false, c.line as usize)));
+        let new = new
+            .as_ref()
+            .and_then(|c| lines.remove(&(true, c.line as usize)));
+        old.into_iter().chain(new).flatten().collect()
+    }));
+    top.extend(lines.into_values().flatten());
+    top.sort_unstable();
+    (top, under)
 }
 
 /// What the loaded diff says about a held file.
@@ -321,7 +430,8 @@ impl RenderOnce for HeldTree {
                         held_look(file, t),
                         t,
                     );
-                    let el = held_row(cells, i, &entry.path, verdict, t, cx);
+                    let count = state.comments(&entry.path).map_or(0, |c| c.count());
+                    let el = held_row(cells, i, &entry.path, verdict, count, t, cx);
                     return el.children(held_letter(file, t));
                 }
                 let (folders, key) = (folders.clone(), row.key.clone());
@@ -338,12 +448,19 @@ impl RenderOnce for HeldTree {
     }
 }
 
-/// Adds the verdict given and the buttons to a file's cells.
+/// The tooltip of a held file's comment count; a file without comments has none.
+fn held_tip(count: usize) -> Option<String> {
+    let s = if count == 1 { "" } else { "s" };
+    (count > 0).then(|| format!("{count} comment{s}, sent with your verdict"))
+}
+
+/// Adds the comment count, the verdict given and the buttons to a file's cells.
 fn held_row(
     cells: Stateful<Div>,
     i: usize,
     path: &str,
     verdict: Option<&FileVerdict>,
+    comments: usize,
     t: Theme,
     cx: &mut Context<ArvineView>,
 ) -> Stateful<Div> {
@@ -362,7 +479,10 @@ fn held_row(
     let deny = edits_rail::button_glyph(icons::LIST_CLOSE, t);
     let deny = button(t, ("peek-no", i), deny, act(Action::Deny(path.into())), cx);
     let select = act(Action::Select(path.into()));
+    let id = format!("held-{i}");
+    let comments = held_tip(comments).map(|text| edits_rail::comment_badge(t, &id, comments, text));
     cells
+        .children(comments)
         .children(mark)
         .child(
             div()
@@ -552,12 +672,34 @@ fn compare(
         }
         Some(Ok(loaded)) => loaded,
     };
+    let comments = state.selected.as_deref().and_then(|p| state.comments(p));
+    let shown = comments.map(whole_file::shown).unwrap_or_default();
     let file = state.selected.as_ref().and_then(|p| loaded.files.get(p));
     let Some(file) = file else {
-        return body.child(note(
-            "No preview: the diff has no change for this path".into(),
-        ));
+        let lost = shown.iter().map(|&c| comment_box(t, c, true, cx));
+        let text = "No preview: the diff has no change for this path";
+        return body
+            .child(note(text.into()))
+            .children(lost.collect::<Vec<_>>());
     };
+    let (top, under) = place(&file.rows, &shown);
+    let mut lines: Vec<AnyElement> = Vec::new();
+    for i in top {
+        lines.push(comment_box(t, shown[i], true, cx).into_any_element());
+    }
+    for (at, cells) in file.rows.iter().enumerate() {
+        let (old, new) = cells;
+        let old = old.as_ref().filter(|c| c.changed);
+        let buttons = (
+            old.map(|c| comment_button(t, at, Side::Old, c, cx)),
+            new.as_ref()
+                .map(|c| comment_button(t, at, Side::New, c, cx)),
+        );
+        lines.push(row(t, cells, buttons).into_any_element());
+        for &i in under.get(at).into_iter().flatten() {
+            lines.push(comment_box(t, shown[i], false, cx).into_any_element());
+        }
+    }
     body.when(loaded.partial, |el| {
         el.child(note(
             "Partial context: the PR is not available locally, so only the lines around each \
@@ -569,7 +711,7 @@ fn compare(
         el.child(note("Binary file, no text to compare".into()))
     })
     .children(file.notes.iter().map(|n| note(n.clone())))
-    .children(file.rows.iter().map(|r| row(t, r)))
+    .children(lines)
     .when(file.hidden > 0, |el| {
         el.child(note(format!("{} more rows not shown", file.hidden)))
     })
@@ -683,6 +825,9 @@ impl ArvineView {
                 if pr_file {
                     return el.child(edits_diff::Pane(cx.entity()));
                 }
+                // The pull request's pane has its own; here they stay after the review is gone.
+                let messages = &self.wiring.edits.messages;
+                let el = el.children(comment_messages::render(messages, t, cx));
                 let Some(review) = shown else {
                     let text = "Only the files a pull request changes are listed.";
                     return el.child(edits_diff::nothing("Pick a file", text, t));
@@ -1015,6 +1160,108 @@ mod tests {
         for listed in ["(interactive)", "(no file list)", "a"] {
             let loaded = diff(vec![stand_in()]);
             assert_eq!(unlisted(&review(1, &[listed]), &loaded), None, "{listed}");
+        }
+    }
+
+    #[test]
+    fn a_comment_stands_under_the_row_of_its_side_and_line_or_on_top() {
+        let cell = |line, changed| {
+            Some(Cell {
+                line,
+                text: String::new(),
+                changed,
+                cut: false,
+            })
+        };
+        // A changed pair, an unchanged one with other numbers, a removed and an added line.
+        let rows: Vec<Row> = vec![
+            (cell(1, true), cell(1, true)),
+            (cell(2, false), cell(3, false)),
+            (cell(4, true), None),
+            (None, cell(5, true)),
+        ];
+        let comment = |side, line, lost| Comment {
+            side,
+            line,
+            quoted: String::new(),
+            text: "c".into(),
+            lost,
+        };
+        let old = |line| comment(Side::Old, line, false);
+        let new = |line| comment(Side::New, line, false);
+        type Under<'a> = [&'a [usize]; 4];
+        let table: [(Vec<Comment>, &[usize], Under); 7] = [
+            (vec![old(1)], &[], [&[0], &[], &[], &[]]),
+            (vec![new(1)], &[], [&[0], &[], &[], &[]]),
+            // Equal numbers on both sides: both under the one row, the old one first.
+            (vec![old(1), new(1)], &[], [&[0, 1], &[], &[], &[]]),
+            (vec![new(3), old(4), new(5)], &[], [&[], &[0], &[1], &[2]]),
+            // The other side's number, and the old side of an unchanged line, are no row.
+            (
+                vec![old(2), new(2), old(5), new(4)],
+                &[0, 1, 2, 3],
+                [&[]; 4],
+            ),
+            // Hidden rows, and a line that changed although its number has a row.
+            (
+                vec![comment(Side::New, 1, true), new(5), new(900)],
+                &[0, 2],
+                [&[], &[], &[], &[1]],
+            ),
+            // Two on one line: the saved one and the input.
+            (vec![new(5), new(5)], &[], [&[], &[], &[], &[0, 1]]),
+        ];
+        for (comments, top, under) in table {
+            let shown: Vec<_> = comments.iter().map(|c| (c, None)).collect();
+            let (got_top, got_under) = place(&rows, &shown);
+            assert_eq!(got_top, top, "{comments:?}");
+            assert_eq!(got_under, under, "{comments:?}");
+            // Without rows every comment is on top.
+            let all: Vec<usize> = (0..comments.len()).collect();
+            assert_eq!(place(&[], &shown).0, all, "{comments:?}");
+        }
+        assert_eq!(place(&rows, &[]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_comparison_row_grows_with_its_text_with_and_without_comment_buttons() {
+        let t = Theme::from_frosted(false);
+        let cell = || {
+            Some(Cell {
+                line: 1,
+                text: "long ".repeat(100),
+                changed: true,
+                cut: false,
+            })
+        };
+        let button = |id| Some(div().id(id));
+        let lines: [Row; 4] = [
+            (cell(), cell()),
+            (cell(), None),
+            (None, cell()),
+            (None, None),
+        ];
+        for cells in &lines {
+            for buttons in [(None, None), (button("old"), button("new"))] {
+                let mut drawn = row(t, cells, buttons);
+                let style = drawn.style();
+                assert_eq!(style.display, Some(gpui::Display::Flex), "{cells:?}");
+                // Side by side, and as high as the taller side.
+                assert_eq!(style.flex_direction, None, "{cells:?}");
+                assert_eq!(style.size.height, None, "{cells:?}");
+                assert_eq!(style.max_size.height, None, "{cells:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_file_counts_its_comments_in_the_tooltip() {
+        for (count, want) in [
+            (0, None),
+            (1, Some("1 comment, sent with your verdict")),
+            (2, Some("2 comments, sent with your verdict")),
+        ] {
+            assert_eq!(held_tip(count).as_deref(), want, "{count}");
         }
     }
 

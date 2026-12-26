@@ -1,0 +1,303 @@
+//! Comment messages above the diff: the ones that could not be pasted, and the last pasted one.
+//! Names and reasons are untrusted and only ever drawn as text.
+
+use arvine_mux::workspace::PaneId;
+use gpui::{div, prelude::*, ClipboardItem, Context, Div, MouseButton, Stateful};
+
+use super::code_peek_diff::visible;
+use super::ArvineView;
+use crate::edit_review::Message;
+use crate::theme::{Radius, Space, Theme};
+
+/// Most unsent messages listed; the rest are counted and move up as these are dismissed.
+const SHOWN: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unsent {
+    name: String,
+    text: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sent {
+    name: String,
+    text: String,
+    pane: PaneId,
+}
+
+/// The line a message is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Unsent(usize),
+    Sent,
+}
+
+/// Comment messages still on screen. An unsent one leaves only by its Dismiss.
+#[derive(Debug, Default)]
+pub(super) struct Messages {
+    /// Oldest first.
+    unsent: Vec<Unsent>,
+    sent: Option<Sent>,
+}
+
+impl Messages {
+    /// Pastes each message into the pane that wrote its file, and keeps what became of it.
+    pub(super) fn deliver(
+        &mut self,
+        new: Vec<Message>,
+        mut paste: impl FnMut(PaneId, &str) -> Result<(), String>,
+    ) {
+        for Message { name, text, to } in new {
+            let pasted = match to {
+                Ok(context) => paste(context.pane, &text).map(|()| context.pane),
+                Err(why) => Err(why.to_string()),
+            };
+            match pasted {
+                Ok(pane) => self.sent = Some(Sent { name, text, pane }),
+                Err(reason) => self.unsent.push(Unsent { name, text, reason }),
+            }
+        }
+    }
+
+    fn dismiss_unsent(&mut self, index: usize) {
+        if index < self.unsent.len() {
+            self.unsent.remove(index);
+        }
+    }
+
+    fn dismiss_sent(&mut self) {
+        self.sent = None;
+    }
+
+    /// Each line with a message: what it says and the text its Copy takes.
+    fn lines(&self) -> Vec<(Which, String, &str)> {
+        let unsent = self.unsent.iter().take(SHOWN).enumerate().map(|(i, m)| {
+            let (name, reason) = (visible(&m.name), visible(&m.reason));
+            let says = format!("Comments on {name} were not sent: {reason}");
+            (Which::Unsent(i), says, m.text.as_str())
+        });
+        let sent = self.sent.iter().map(|m| {
+            let (name, pane) = (visible(&m.name), m.pane);
+            let says =
+                format!("Comments on {name} are in pane {pane}. Press Enter there to send them.");
+            (Which::Sent, says, m.text.as_str())
+        });
+        unsent.chain(sent).collect()
+    }
+
+    /// How many unsent messages have no line of their own.
+    fn more(&self) -> usize {
+        self.unsent.len().saturating_sub(SHOWN)
+    }
+}
+
+/// The messages as lines above the diff, or nothing.
+pub(super) fn render(messages: &Messages, t: Theme, cx: &mut Context<ArvineView>) -> Option<Div> {
+    let mut rows = Vec::new();
+    let mut more = messages.more();
+    for (which, says, text) in messages.lines() {
+        // The count belongs under the unsent lines, above the sent one.
+        if which == Which::Sent && more > 0 {
+            rows.push(line(t).child(format!("and {more} more")));
+            more = 0;
+        }
+        let (copy_id, dismiss_id) = match which {
+            Which::Unsent(i) => (("unsent-copy", i), ("unsent-dismiss", i)),
+            Which::Sent => (("sent-copy", 0), ("sent-dismiss", 0)),
+        };
+        let text = text.to_string();
+        let copy = pill(t, copy_id, "Copy", cx, move |_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        });
+        let dismiss = pill(t, dismiss_id, "Dismiss", cx, move |view, cx| {
+            let messages = &mut view.wiring.edits.messages;
+            match which {
+                Which::Unsent(i) => messages.dismiss_unsent(i),
+                Which::Sent => messages.dismiss_sent(),
+            }
+            cx.notify();
+        });
+        let says = div().flex_1().min_w_0().child(says);
+        rows.push(line(t).child(says).child(copy).child(dismiss));
+    }
+    if more > 0 {
+        rows.push(line(t).child(format!("and {more} more")));
+    }
+    (!rows.is_empty()).then(|| div().flex_shrink_0().flex().flex_col().children(rows))
+}
+
+/// One line, spaced like the tool line.
+fn line(t: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(Space::sm())
+        .px(Space::md())
+        .py(Space::sm())
+        .border_b_1()
+        .border_color(t.border())
+}
+
+/// A small button. The second click of a double click does nothing: a dismissed line's neighbour
+/// moves under the pointer.
+fn pill(
+    t: Theme,
+    id: (&'static str, usize),
+    label: &'static str,
+    cx: &mut Context<ArvineView>,
+    press: impl Fn(&mut ArvineView, &mut Context<ArvineView>) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(Space::md())
+        .rounded(Radius::pill())
+        .border_1()
+        .border_color(t.border())
+        .bg(t.bg_card())
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.bg_card_active()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count <= 1 {
+                    press(view, cx);
+                }
+            }),
+        )
+        .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use arvine_mux::edits::EditContext;
+
+    use super::*;
+
+    type To = Result<PaneId, &'static str>;
+
+    fn message(name: &str, to: To) -> Message {
+        Message {
+            name: name.into(),
+            text: format!("text of {name}\n- line 1: \u{1b}é"),
+            to: to.map(|pane| EditContext {
+                agent: "agent".into(),
+                workspace: 1,
+                pane,
+            }),
+        }
+    }
+
+    /// Delivers to panes of which the ones in `dead` refuse, and returns what was pasted.
+    fn deliver(
+        messages: &mut Messages,
+        to: &[(&str, To)],
+        dead: &[PaneId],
+    ) -> Vec<(PaneId, String)> {
+        let mut pasted = Vec::new();
+        let new = to.iter().map(|&(name, to)| message(name, to)).collect();
+        messages.deliver(new, |pane, text| {
+            pasted.push((pane, text.to_string()));
+            if dead.contains(&pane) {
+                Err(format!("pane {pane} has ended"))
+            } else {
+                Ok(())
+            }
+        });
+        pasted
+    }
+
+    fn unsent(messages: &Messages) -> Vec<(&str, &str)> {
+        let all = messages.unsent.iter();
+        all.map(|m| (m.name.as_str(), m.reason.as_str())).collect()
+    }
+
+    fn sent(messages: &Messages) -> Option<(&str, PaneId)> {
+        messages.sent.as_ref().map(|m| (m.name.as_str(), m.pane))
+    }
+
+    #[test]
+    fn each_target_ends_up_sent_or_unsent_with_its_reason() {
+        type Case<'a> = (
+            &'a [(&'a str, To)],
+            &'a [PaneId],
+            &'a [(&'a str, &'a str)],
+            Option<(&'a str, PaneId)>,
+        );
+        let cases: [Case; 6] = [
+            (&[], &[], &[], None),
+            (&[("a", Ok(2))], &[], &[], Some(("a", 2))),
+            (&[("a", Ok(2))], &[2], &[("a", "pane 2 has ended")], None),
+            (&[("a", Err("gone"))], &[], &[("a", "gone")], None),
+            (&[("a", Ok(2)), ("b", Ok(3))], &[], &[], Some(("b", 3))),
+            (
+                &[("a", Err("gone")), ("b", Ok(2)), ("c", Ok(3)), ("d", Ok(4))],
+                &[3],
+                &[("a", "gone"), ("c", "pane 3 has ended")],
+                Some(("d", 4)),
+            ),
+        ];
+        for (to, dead, want_unsent, want_sent) in cases {
+            let mut messages = Messages::default();
+            let pasted = deliver(&mut messages, to, dead);
+            let want_pasted: Vec<_> = to
+                .iter()
+                .filter_map(|&(name, to)| Some((to.ok()?, message(name, to).text)))
+                .collect();
+            assert_eq!(pasted, want_pasted, "{to:?}");
+            assert_eq!(unsent(&messages), want_unsent, "{to:?}");
+            assert_eq!(sent(&messages), want_sent, "{to:?}");
+            for (_, _, text) in messages.lines() {
+                assert!(text.starts_with("text of ") && text.ends_with("\u{1b}é"));
+            }
+        }
+    }
+
+    #[test]
+    fn unsent_messages_stay_until_dismissed() {
+        let mut messages = Messages::default();
+        deliver(&mut messages, &[("a", Err("x")), ("b", Err("y"))], &[]);
+        deliver(&mut messages, &[("c", Ok(1)), ("d", Err("z"))], &[]);
+        deliver(&mut messages, &[("e", Ok(2))], &[]);
+        assert_eq!(unsent(&messages), [("a", "x"), ("b", "y"), ("d", "z")]);
+        assert_eq!(sent(&messages), Some(("e", 2)));
+
+        messages.dismiss_unsent(1);
+        assert_eq!(unsent(&messages), [("a", "x"), ("d", "z")]);
+        messages.dismiss_unsent(2);
+        assert_eq!(unsent(&messages), [("a", "x"), ("d", "z")]);
+        assert_eq!(sent(&messages), Some(("e", 2)));
+        messages.dismiss_sent();
+        assert_eq!(sent(&messages), None);
+        assert_eq!(unsent(&messages), [("a", "x"), ("d", "z")]);
+    }
+
+    #[test]
+    fn three_unsent_are_listed_and_the_rest_counted() {
+        for count in [0, 1, 3, 4, 9] {
+            let mut messages = Messages::default();
+            deliver(&mut messages, &vec![("a", Err("x")); count], &[]);
+            assert_eq!(messages.lines().len(), count.min(3), "{count}");
+            assert_eq!(messages.more(), count.saturating_sub(3), "{count}");
+            deliver(&mut messages, &[("s", Ok(1))], &[]);
+            assert_eq!(messages.lines().len(), count.min(3) + 1, "{count}");
+        }
+    }
+
+    #[test]
+    fn lines_mark_text_that_hides_or_reorders() {
+        let mut messages = Messages::default();
+        let to = [("a\u{202e}\nb", Err("no\u{200b}pe")), ("s\u{202e}", Ok(7))];
+        deliver(&mut messages, &to, &[]);
+        let says: Vec<_> = messages.lines().into_iter().map(|l| l.1).collect();
+        assert_eq!(
+            says,
+            [
+                "Comments on a⟨U+202E⟩⟨U+000A⟩b were not sent: no⟨U+200B⟩pe",
+                "Comments on s⟨U+202E⟩ are in pane 7. Press Enter there to send them.",
+            ]
+        );
+    }
+}
