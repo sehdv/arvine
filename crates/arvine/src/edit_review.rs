@@ -909,15 +909,12 @@ impl EditReview {
             name,
             seen,
         };
-        let commented = matches!(act, Act::Accept | Act::Reject)
-            && self.comments(&target.id).is_some_and(|comments| {
-                // An input still open is saved when the file is decided.
-                comments.count() > 0 || comments.draft().is_some()
-            });
+        // Also without a comment yet: the first one can be written while the job runs.
+        let commented = matches!(act, Act::Accept | Act::Reject).then_some(path);
         vec![Job::Act {
             target,
             force,
-            commented: commented.then_some(path),
+            commented,
         }]
     }
 

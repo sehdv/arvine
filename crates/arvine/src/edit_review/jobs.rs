@@ -49,7 +49,8 @@ pub enum Job {
         target: Target,
         /// Go ahead whatever is on disk; after a comparison, only if it is still what that showed.
         force: bool,
-        /// The path of a file with comments: also read what their message needs.
+        /// The path of a file being accepted or rejected: also read what a message about its
+        /// comments needs, as one can be written while this runs.
         commented: Option<PathBuf>,
     },
     Compare {
