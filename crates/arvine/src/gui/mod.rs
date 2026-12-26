@@ -337,6 +337,7 @@ impl ArvineView {
         for (ws, pid) in exited {
             ptys.remove(&pid);
             self.last_pty_gens.remove(&pid);
+            self.last_pty_sizes.remove(&pid);
             self.cached_snapshots.remove(&pid);
             let _ = mgr.clear_pane_launch(ws, pid);
             dirty = true;
