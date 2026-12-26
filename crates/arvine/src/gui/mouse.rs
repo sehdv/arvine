@@ -1,6 +1,10 @@
 //! Mouse input glue for terminal panes. Pure logic lives in the sibling modules.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
+use arvine_pty::ScreenSnapshot;
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful, Window,
@@ -27,6 +31,27 @@ pub(super) struct MouseState {
 }
 
 impl MouseState {
+    /// The pane whose picture must not be replaced: the one with the selection, caret included.
+    /// A selection whose picture is gone, hidden or of another size ends here, so its rows can
+    /// never point into a newer picture.
+    pub fn held(
+        &mut self,
+        shown: &[PaneId],
+        pictures: &BTreeMap<PaneId, (u64, Arc<ScreenSnapshot>)>,
+        sizes: &BTreeMap<PaneId, (u16, u16)>,
+    ) -> Option<PaneId> {
+        let (pid, _) = self.selection?;
+        let fits = shown.contains(&pid)
+            && pictures
+                .get(&pid)
+                .is_some_and(|(_, s)| sizes.get(&pid).is_none_or(|&size| size == (s.cols, s.rows)));
+        if !fits {
+            self.selection = None;
+            self.dragging = false;
+        }
+        fits.then_some(pid)
+    }
+
     /// Highlighted row when it holds the selection or the hovered link.
     pub fn row_highlight(
         &self,
@@ -403,5 +428,78 @@ impl ArvineView {
                 .child(panel)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture of pane 1 or 2, always 80x24.
+    fn picture(pid: PaneId) -> (PaneId, (u64, Arc<ScreenSnapshot>)) {
+        let snap = ScreenSnapshot {
+            cols: 80,
+            rows: 24,
+            lines: Vec::new(),
+            styled_lines: Vec::new(),
+            wrapped: Vec::new(),
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            scrollback_offset: 0,
+            alive: true,
+        };
+        (pid, (0, Arc::new(snap)))
+    }
+
+    #[test]
+    fn only_a_selection_on_a_shown_picture_of_the_right_size_holds() {
+        let at = Pos { row: 3, col: 4 };
+        let caret = Some(Selection::caret(at));
+        let marked = Some(Selection::span(Pos { row: 0, col: 0 }, at));
+        let fit = Some((80, 24));
+        // name, selection in pane 1, shown, pictured, size of pane 1, holds
+        type Case<'a> = (
+            &'a str,
+            Option<Selection>,
+            &'a [PaneId],
+            &'a [PaneId],
+            Option<(u16, u16)>,
+            bool,
+        );
+        let cases: [Case; 10] = [
+            ("no selection", None, &[1], &[1], fit, false),
+            ("caret", caret, &[1], &[1], fit, true),
+            ("marked text", marked, &[1], &[1], fit, true),
+            ("pane not shown", marked, &[2], &[1, 2], fit, false),
+            ("no picture", marked, &[1], &[2], fit, false),
+            ("other cols", marked, &[1], &[1], Some((81, 24)), false),
+            ("other rows", caret, &[1], &[1], Some((80, 23)), false),
+            ("no size entry", marked, &[1], &[1], None, true),
+            (
+                "another pane shown too",
+                marked,
+                &[2, 1],
+                &[1, 2],
+                fit,
+                true,
+            ),
+            ("nothing shown", caret, &[], &[], fit, false),
+        ];
+        for (name, sel, shown, pictured, size, holds) in cases {
+            let mut mouse = MouseState {
+                selection: sel.map(|s| (1, s)),
+                dragging: true,
+                ..MouseState::default()
+            };
+            let pictures = pictured.iter().map(|&p| picture(p)).collect();
+            let sizes = size.map(|s| (1, s)).into_iter().collect();
+            let held = mouse.held(shown, &pictures, &sizes);
+            assert_eq!(held, holds.then_some(1), "{name}");
+            let kept = sel.filter(|_| holds).map(|s| (1, s));
+            assert_eq!(mouse.selection, kept, "{name}");
+            // Without a selection there is nothing to end.
+            assert_eq!(mouse.dragging, holds || sel.is_none(), "{name}");
+        }
     }
 }

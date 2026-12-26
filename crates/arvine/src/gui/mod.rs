@@ -517,8 +517,13 @@ impl ArvineView {
     fn refresh_active_snapshots(&mut self, active_pane_ids: &[PaneId]) {
         self.cached_snapshots
             .retain(|pid, _| active_pane_ids.contains(pid));
+        let held = self.mouse.held(
+            active_pane_ids,
+            &self.cached_snapshots,
+            &self.last_pty_sizes,
+        );
         let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
-        for &pid in active_pane_ids {
+        for &pid in active_pane_ids.iter().filter(|p| held != Some(**p)) {
             if let Some(session) = ptys.get(&pid) {
                 let g = session.generation();
                 let up_to_date = self
