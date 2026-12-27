@@ -11,6 +11,29 @@ use crate::logo::{blink, look_around, next_move, Eye, BODY, REST};
 const FRAME: Duration = Duration::from_millis(33);
 /// Time at rest before a blink.
 const REST_TIME: Duration = Duration::from_secs(10);
+/// Time the eye takes to reach the shape of a new mood.
+const GLIDE: Duration = Duration::from_millis(180);
+/// No difference between two shapes.
+const STILL: Eye = Eye {
+    x: 0.0,
+    y: 0.0,
+    w: 0.0,
+    h: 0.0,
+};
+/// The shape at rest while a pane is zoomed.
+const ZOOMED: Eye = Eye {
+    x: 113.0,
+    y: 84.0,
+    w: 30.0,
+    h: 42.0,
+};
+/// The shape at rest in zen mode.
+const ZEN: Eye = Eye {
+    x: 88.0,
+    y: 76.0,
+    w: 80.0,
+    h: 56.0,
+};
 
 /// What the eye does now.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -40,6 +63,90 @@ pub fn step(playing: Playing, since: Duration) -> (Eye, Option<Duration>) {
     }
 }
 
+/// `old` minus `new`, field by field.
+pub fn offset(old: Eye, new: Eye) -> Eye {
+    Eye {
+        x: old.x - new.x,
+        y: old.y - new.y,
+        w: old.w - new.w,
+        h: old.h - new.h,
+    }
+}
+
+/// What a mood adds to every shape; zoomed wins over zen.
+pub fn mood(zoomed: bool, zen: bool) -> Eye {
+    if zoomed {
+        offset(ZOOMED, REST)
+    } else if zen {
+        offset(ZEN, REST)
+    } else {
+        STILL
+    }
+}
+
+/// The eye to draw: `eye` in `mood`, plus what is left of `glide` after `since`,
+/// kept inside the letter.
+pub fn drawn(eye: Eye, mood: Eye, glide: Eye, since: Duration) -> Eye {
+    let left = (1.0 - since.as_secs_f32() / GLIDE.as_secs_f32())
+        .max(0.0)
+        .powi(3);
+    let add = |eye: f32, mood: f32, glide: f32| eye + mood + glide * left;
+    let w = add(eye.w, mood.w, glide.w).clamp(8.0, 152.0);
+    let h = add(eye.h, mood.h, glide.h).clamp(8.0, 102.0);
+    Eye {
+        x: add(eye.x, mood.x, glide.x).clamp(52.0, 204.0 - w),
+        y: add(eye.y, mood.y, glide.y).clamp(52.0, 154.0 - h),
+        w,
+        h,
+    }
+}
+
+/// The eye on screen and how it gets from one mood to the next.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Pose {
+    mood: Option<Eye>,
+    shown: Option<Eye>,
+    /// The difference that fades out, and when it began to.
+    glide: Option<(Eye, Instant)>,
+}
+
+impl Pose {
+    /// The eye last drawn.
+    pub fn eye(&self) -> Eye {
+        self.shown.unwrap_or(REST)
+    }
+
+    /// Draws `eye` in `mood` at `now`; true when a glide begins. An `inactive`
+    /// window gets the new shape at once.
+    pub fn draw(&mut self, eye: Eye, mood: Eye, inactive: bool, now: Instant) -> bool {
+        let changed = self.mood.replace(mood).unwrap_or(STILL) != mood;
+        if inactive {
+            self.glide = None;
+        } else if changed {
+            self.glide_from(self.eye(), drawn(eye, mood, STILL, GLIDE), now);
+        }
+        let (glide, since) = self.glide.map_or((STILL, GLIDE), |(glide, start)| {
+            (glide, now.saturating_duration_since(start))
+        });
+        self.shown = Some(drawn(eye, mood, glide, since));
+        changed && !inactive
+    }
+
+    /// Makes the eye glide from `old` to `new` instead of jumping.
+    pub fn glide_from(&mut self, old: Eye, new: Eye, now: Instant) {
+        self.glide = Some((offset(old, new), now));
+    }
+
+    /// Time until the glide needs another redraw; `None` when it is over.
+    pub fn wait(&self, now: Instant) -> Option<Duration> {
+        let (_, start) = self.glide?;
+        GLIDE
+            .checked_sub(now.saturating_duration_since(start))
+            .filter(|left| !left.is_zero())
+            .map(|left| left.min(FRAME))
+    }
+}
+
 /// A point of the 256 grid on the 16 px canvas, which the letter fills.
 pub fn point((x, y): (f32, f32)) -> (f32, f32) {
     ((x - 40.0) / 11.0, (y - 40.0) / 11.0)
@@ -52,6 +159,8 @@ pub(super) struct EyeMark {
     since: Option<Instant>,
     inactive: bool,
     task: Option<Task<()>>,
+    pose: Pose,
+    glide_task: Option<Task<()>>,
 }
 
 impl EyeMark {
@@ -59,9 +168,9 @@ impl EyeMark {
         self.since.map_or(Duration::ZERO, |since| since.elapsed())
     }
 
-    /// The eye to draw now.
+    /// The eye to draw now, as `eye_settle` left it.
     pub(super) fn eye(&self) -> Eye {
-        step(self.playing, self.elapsed()).0
+        self.pose.eye()
     }
 
     /// Goes on to what follows if `playing` is over; returns the next wait.
@@ -100,8 +209,36 @@ impl ArvineView {
         } else {
             self.eye.playing = Playing::Rest;
             self.eye.task = None;
+            self.eye.glide_task = None;
             cx.notify();
         }
+    }
+
+    /// Brings the eye up to date before a render: its animation and the mood.
+    pub(super) fn eye_settle(&mut self, cx: &mut Context<Self>) {
+        let mood = mood(self.zoomed_pane.is_some(), self.zen_mode);
+        let eye = step(self.eye.playing, self.eye.elapsed()).0;
+        if self
+            .eye
+            .pose
+            .draw(eye, mood, self.eye.inactive, Instant::now())
+        {
+            self.eye_glide(cx);
+        }
+    }
+
+    /// Redraws until the glide is over.
+    fn eye_glide(&mut self, cx: &mut Context<Self>) {
+        // Assigning drops, and so cancels, the glide task that ran before.
+        self.eye.glide_task = Some(cx.spawn(async move |view, cx| {
+            while let Ok(Some(wait)) = view.update(cx, |this, _| this.eye.pose.wait(Instant::now()))
+            {
+                cx.background_executor().timer(wait).await;
+                if view.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     fn play_eye(&mut self, playing: Playing, cx: &mut Context<Self>) {

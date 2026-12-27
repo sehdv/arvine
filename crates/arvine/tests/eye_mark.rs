@@ -1,6 +1,6 @@
-use arvine::gui::eye_mark::{point, step, Playing};
+use arvine::gui::eye_mark::{drawn, mood, offset, point, step, Playing, Pose};
 use arvine::logo::{blink, look_around, next_move, Eye, REST};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(33);
 
@@ -56,4 +56,190 @@ fn the_letter_box_fills_the_16_px_canvas() {
     assert_eq!(point((40.0, 40.0)), (0.0, 0.0));
     assert_eq!(point((216.0, 216.0)), (16.0, 16.0));
     assert_eq!(point((128.0, 62.0)), (8.0, 2.0));
+}
+
+const ALL: [Playing; 3] = [Playing::Rest, Playing::LookAround, Playing::Blink];
+const GLIDE: u64 = 180;
+
+fn shape(x: f32, y: f32, w: f32, h: f32) -> Eye {
+    Eye { x, y, w, h }
+}
+
+/// (zoomed, zen) and the eye each mood rests with.
+fn moods() -> [(bool, bool, Eye); 4] {
+    let zoomed = shape(113.0, 84.0, 30.0, 42.0);
+    [
+        (false, false, REST),
+        (true, false, zoomed),
+        (false, true, shape(88.0, 76.0, 80.0, 56.0)),
+        (true, true, zoomed),
+    ]
+}
+
+/// The eye with no glide left.
+fn settled(eye: Eye, mood: Eye) -> Eye {
+    drawn(eye, mood, offset(REST, REST), ms(GLIDE))
+}
+
+fn fields(eye: Eye) -> [f32; 4] {
+    [eye.x, eye.y, eye.w, eye.h]
+}
+
+fn assert_near(got: Eye, want: Eye, within: f32, what: &str) {
+    for (got_at, want_at) in fields(got).into_iter().zip(fields(want)) {
+        assert!(
+            (got_at - want_at).abs() <= within,
+            "{what}: {got:?} != {want:?}"
+        );
+    }
+}
+
+fn assert_inside(eye: Eye, what: &str) {
+    let Eye { x, y, w, h } = eye;
+    let inside = x >= 52.0 && x + w <= 204.0 && y >= 52.0 && y + h <= 154.0;
+    assert!(inside && w >= 8.0 && h >= 8.0, "{what}: {eye:?}");
+}
+
+#[test]
+fn every_mood_keeps_the_animations_inside_and_ends_at_its_shape() {
+    for (zoomed, zen, rests) in moods() {
+        let mood = mood(zoomed, zen);
+        for playing in ALL {
+            for at in 0..10_100 {
+                let (eye, wait) = step(playing, ms(at));
+                let got = settled(eye, mood);
+                let what = format!("{playing:?} at {at}, zoomed {zoomed}, zen {zen}");
+                assert_inside(got, &what);
+                // Unclamped: the mood is the same difference on every shape.
+                assert_near(offset(got, eye), offset(rests, REST), 1e-3, &what);
+                if wait.is_none() {
+                    assert_eq!(got, rests, "{what}");
+                }
+                if !zoomed && !zen {
+                    assert_eq!(got, eye, "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn any_input_is_drawn_inside_the_letter() {
+    let values = [-1e9, -300.0, 0.0, 1.0, 8.0, 60.0, 154.0, 300.0, 1e9];
+    for a in values {
+        for b in values {
+            for eye in [shape(a, b, a, b), shape(a, b, b, a)] {
+                for at in [0, 90, GLIDE] {
+                    let got = drawn(eye, offset(REST, REST), eye, ms(at));
+                    assert_inside(got, &format!("{eye:?} at {at}"));
+                }
+            }
+        }
+    }
+}
+
+/// A pose resting in `mood` with no glide left, and the time it is then.
+fn resting(mood: Eye) -> (Pose, Instant) {
+    let start = Instant::now();
+    let mut pose = Pose::default();
+    assert!(!pose.draw(REST, mood, true, start));
+    (pose, start + ms(1_000))
+}
+
+#[test]
+fn a_mood_change_glides_from_the_eye_on_screen() {
+    for (a_zoomed, a_zen, from) in moods() {
+        for (b_zoomed, b_zen, to) in moods() {
+            let what = format!("{from:?} to {to:?}");
+            let (a, b) = (mood(a_zoomed, a_zen), mood(b_zoomed, b_zen));
+            let (mut pose, start) = resting(a);
+            assert_eq!(pose.draw(REST, b, false, start), a != b, "{what}");
+            assert_near(pose.eye(), from, 1e-3, &what);
+            let mut last = pose.eye();
+            for at in 1..=GLIDE {
+                assert!(!pose.draw(REST, b, false, start + ms(at)), "{what}");
+                assert_near(pose.eye(), last, 3.0, &what);
+                last = pose.eye();
+            }
+            assert_eq!(last, to, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_glide_stays_smooth_while_the_eye_moves_under_it() {
+    for playing in [Playing::LookAround, Playing::Blink] {
+        for begin in (0..7_400).step_by(37) {
+            for (zoomed, zen, _) in moods() {
+                let mood = mood(zoomed, zen);
+                let (mut pose, start) = resting(offset(REST, REST));
+                let eye = |at: u64| step(playing, ms(begin + at)).0;
+                pose.draw(eye(0), offset(REST, REST), false, start);
+                pose.draw(eye(0), mood, false, start);
+                assert_near(pose.eye(), eye(0), 1e-3, "start");
+                for at in 1..=GLIDE {
+                    pose.draw(eye(at), mood, false, start + ms(at));
+                    assert_inside(pose.eye(), &format!("{playing:?} {begin} + {at}"));
+                }
+                assert_eq!(pose.eye(), settled(eye(GLIDE), mood));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_second_change_during_a_glide_does_not_jump() {
+    for first in [1, 90, 179] {
+        for (a_zoomed, a_zen, _) in moods() {
+            for (b_zoomed, b_zen, to) in moods() {
+                let (a, b) = (mood(a_zoomed, a_zen), mood(b_zoomed, b_zen));
+                let (mut pose, start) = resting(mood(false, false));
+                pose.draw(REST, a, false, start);
+                let change = start + ms(first);
+                pose.draw(REST, a, false, change);
+                let shown = pose.eye();
+                pose.draw(REST, b, false, change);
+                assert_near(pose.eye(), shown, 1e-3, "second change");
+                pose.draw(REST, b, false, change + ms(GLIDE));
+                assert_eq!(pose.eye(), to);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_glide_asks_for_few_redraws_and_then_none() {
+    for late in [0, 1, 16, 40, 500] {
+        let (mut pose, start) = resting(mood(false, false));
+        assert_eq!(pose.wait(start), None);
+        pose.draw(REST, mood(true, false), false, start);
+        // The redraw of the change itself.
+        let (mut redraws, mut now) = (1, start);
+        while let Some(wait) = pose.wait(now) {
+            assert!(!wait.is_zero() && wait <= FRAME);
+            now += wait + ms(late);
+            pose.draw(REST, mood(true, false), false, now);
+            redraws += 1;
+            assert!(redraws <= 7, "{late} ms late");
+        }
+        if late == 0 {
+            assert_eq!(redraws, 7);
+        }
+        assert_eq!(pose.eye(), moods()[1].2);
+    }
+}
+
+#[test]
+fn an_inactive_window_shows_the_new_shape_at_once() {
+    for (zoomed, zen, to) in moods() {
+        let (mut pose, start) = resting(mood(false, false));
+        assert!(!pose.draw(REST, mood(zoomed, zen), true, start));
+        assert_eq!((pose.eye(), pose.wait(start)), (to, None));
+
+        // Going inactive ends a glide half way.
+        let (mut pose, start) = resting(mood(false, false));
+        pose.draw(REST, mood(zoomed, zen), false, start);
+        pose.draw(REST, mood(zoomed, zen), true, start + ms(90));
+        assert_eq!((pose.eye(), pose.wait(start + ms(90))), (to, None));
+    }
 }

@@ -1263,6 +1263,7 @@ impl Render for ArvineView {
 
         let peek = self.wiring.tab.shown();
         let lit = active_ws_id.filter(|_| !peek);
+        self.eye_settle(cx);
         let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
         let sidebar = if self.show_sidebar || self.sidebar_hover {
             self.render_sidebar(&workspaces, lit, cx)
