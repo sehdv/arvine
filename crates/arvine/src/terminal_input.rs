@@ -206,6 +206,13 @@ pub fn type_key(
     match key.to_ascii_lowercase().as_str() {
         "escape" => return Typed::Cancel,
         "enter" => return Typed::Save,
+        "backspace" if ctrl => {
+            let word_start = text
+                .trim_end()
+                .trim_end_matches(|c: char| !c.is_whitespace())
+                .len();
+            text.truncate(word_start);
+        }
         "backspace" => {
             text.pop();
         }
@@ -249,6 +256,33 @@ mod tests {
         ] {
             assert_eq!(type_key(&mut text, key, key_char, ctrl, false), typed);
             assert_eq!(&text, left, "{key}");
+        }
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_the_last_word() {
+        for (before, ctrl, presses, after) in [
+            ("ab", true, 1, ""),
+            ("one two", true, 1, "one "),
+            ("one two  ", true, 1, "one "),
+            ("one\t\ntwo", true, 1, "one\t\n"),
+            ("one\u{3000}two", true, 1, "one\u{3000}"),
+            ("  ", true, 1, ""),
+            ("", true, 1, ""),
+            ("é 日本", true, 1, "é "),
+            ("a.b-c", true, 1, ""),
+            ("one two", true, 2, ""),
+            ("one two", false, 1, "one tw"),
+            ("one two ", false, 1, "one two"),
+        ] {
+            for alt in [false, true] {
+                let mut text = before.to_string();
+                for _ in 0..presses {
+                    let typed = type_key(&mut text, "Backspace", None, ctrl, alt);
+                    assert_eq!(typed, Typed::Edited);
+                }
+                assert_eq!(text, after, "{before:?} ctrl {ctrl} alt {alt}");
+            }
         }
     }
 }

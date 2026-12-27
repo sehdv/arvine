@@ -770,7 +770,6 @@ mod tests {
         let typed = |state: &CodePeekState| state.reason.clone().unwrap().1;
         let long = "é".repeat(MAX_CHARS + 3);
         let full = "é".repeat(MAX_CHARS);
-        let less = "é".repeat(MAX_CHARS - 1);
         for (key, key_char, ctrl, alt, action, text) in [
             ("a", Some("a\n\tb"), false, false, None, "ab"),
             ("c", Some("c"), true, false, None, "ab"),
@@ -789,7 +788,7 @@ mod tests {
             ("backspace", None, false, false, None, ""),
             ("é", Some(long.as_str()), false, false, None, full.as_str()),
             ("x", Some("x"), false, false, None, full.as_str()),
-            ("backspace", None, true, false, None, less.as_str()),
+            ("backspace", None, true, false, None, ""),
         ] {
             assert_eq!(state.key(key, key_char, ctrl, alt), action, "{key}");
             assert_eq!(typed(&state), text, "{key}");

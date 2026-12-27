@@ -94,7 +94,7 @@ fn keys_and_the_500_limit() {
     let cases = [
         ("escape", None, false, false, Typed::Cancel, "ab"),
         ("Enter", None, true, false, Typed::Save, "ab"),
-        ("backspace", None, true, false, Typed::Edited, "a"),
+        ("backspace", None, true, false, Typed::Edited, ""),
         ("c", Some("c"), false, false, Typed::Edited, "abc"),
         ("c", Some("c"), true, false, Typed::Edited, "ab"),
         ("c", Some("c"), false, true, Typed::Edited, "ab"),
