@@ -12,8 +12,6 @@ use crate::logo::{blink, look_around, next_move, Eye, BODY, REST};
 
 /// Time between two redraws while the eye moves.
 const FRAME: Duration = Duration::from_millis(33);
-/// Time at rest before a blink.
-const REST_TIME: Duration = Duration::from_secs(10);
 /// Time the eye takes to reach the shape of a new mood or a new place.
 const GLIDE: Duration = Duration::from_millis(180);
 /// No difference between two shapes.
@@ -48,13 +46,10 @@ pub enum Playing {
 }
 
 /// The eye `since` the start of `playing`, and how long until it may change;
-/// `None` when `playing` is over.
+/// `None` when `playing` is over. A rest is over at once.
 pub fn step(playing: Playing, since: Duration) -> (Eye, Option<Duration>) {
     let now = match playing {
-        Playing::Rest => REST_TIME
-            .checked_sub(since)
-            .filter(|left| !left.is_zero())
-            .map(|left| (REST, left)),
+        Playing::Rest => None,
         Playing::LookAround => look_around(since)
             .zip(next_move(since))
             .map(|(eye, stays)| (eye, if stays.is_zero() { FRAME } else { stays })),
@@ -64,6 +59,11 @@ pub fn step(playing: Playing, since: Duration) -> (Eye, Option<Duration>) {
         Some((eye, wait)) => (eye, Some(wait)),
         None => (REST, None),
     }
+}
+
+/// Whether a press of `button` blinks.
+pub fn blinks(button: MouseButton) -> bool {
+    matches!(button, MouseButton::Left | MouseButton::Right)
 }
 
 /// What a click starts while `playing`; `None` leaves it be.
@@ -221,18 +221,13 @@ impl EyeMark {
         self.pose.eye()
     }
 
-    /// Goes on to what follows if `playing` is over; returns the next wait.
-    fn advance(&mut self) -> Duration {
-        loop {
-            if let Some(wait) = step(self.playing, self.elapsed()).1 {
-                return wait;
-            }
-            self.playing = match self.playing {
-                Playing::Rest => Playing::Blink,
-                Playing::LookAround | Playing::Blink => Playing::Rest,
-            };
-            self.since = Some(Instant::now());
+    /// The next wait; `None` once `playing` is over, and then the eye rests.
+    fn advance(&mut self) -> Option<Duration> {
+        let wait = step(self.playing, self.elapsed()).1;
+        if wait.is_none() {
+            self.playing = Playing::Rest;
         }
+        wait
     }
 }
 
@@ -246,14 +241,14 @@ impl ArvineView {
         cx.notify();
     }
 
-    /// Blinks on a left press; a look-around glides into the blink.
+    /// Blinks on a left or right press; a look-around glides into the blink.
     pub(super) fn eye_click(
         &mut self,
         down: &MouseDownEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.eye.inactive || down.button != MouseButton::Left {
+        if self.eye.inactive || !blinks(down.button) {
             return;
         }
         let Some(next) = after_click(self.eye.playing) else {
@@ -288,15 +283,13 @@ impl ArvineView {
         cx.notify();
     }
 
-    /// Stops the eye in an inactive window; rests it anew in an active one.
+    /// Stops the eye in an inactive window; an active one finds it at rest.
     pub(super) fn eye_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if active != self.eye.inactive {
             return;
         }
         self.eye.inactive = !active;
-        if active {
-            self.play_eye(Playing::Rest, cx);
-        } else {
+        if !active {
             self.eye.playing = Playing::Rest;
             self.eye.task = None;
             self.eye.glide_task = None;
@@ -337,17 +330,12 @@ impl ArvineView {
         self.eye.since = Some(Instant::now());
         // Assigning drops, and so cancels, the task that ran before.
         self.eye.task = Some(cx.spawn(async move |view, cx| {
-            while let Ok(wait) = view.update(cx, |this, _| this.eye.advance()) {
+            // One update for both, so the redraw after the last wait finds the eye at rest.
+            while let Ok(Some(wait)) = view.update(cx, |this, cx| {
+                cx.notify();
+                this.eye.advance()
+            }) {
                 cx.background_executor().timer(wait).await;
-                // The end of a rest changes nothing on screen.
-                let woke = view.update(cx, |this, cx| {
-                    if this.eye.playing != Playing::Rest {
-                        cx.notify();
-                    }
-                });
-                if woke.is_err() {
-                    break;
-                }
             }
         }));
     }

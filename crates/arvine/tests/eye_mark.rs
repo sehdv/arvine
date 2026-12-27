@@ -1,7 +1,8 @@
 use arvine::gui::eye_mark::{
-    after_click, drawn, look, mood, offset, point, shifted, step, Playing, Pose,
+    after_click, blinks, drawn, look, mood, offset, point, shifted, step, Playing, Pose,
 };
 use arvine::logo::{blink, look_around, next_move, Eye, REST};
+use gpui::{MouseButton, NavigationDirection};
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(33);
@@ -16,8 +17,8 @@ fn a_step_gives_the_eye_and_the_wait_until_the_next() {
     let look = |at: u64| look_around(ms(at)).unwrap_or(REST);
     let blinking = |at: u64| blink(ms(at)).unwrap_or(REST);
     let cases: [(Playing, u64, Eye, Option<Duration>); 13] = [
-        (Rest, 0, REST, Some(ms(10_000))),
-        (Rest, 9_999, REST, Some(ms(1))),
+        (Rest, 0, REST, None),
+        (Rest, 9_999, REST, None),
         (Rest, 10_000, REST, None),
         (Rest, 60_000, REST, None),
         // staying: until the next move
@@ -50,6 +51,43 @@ fn a_step_agrees_with_the_logo_at_every_millisecond() {
         let (eye, wait) = step(Playing::Blink, at);
         assert_eq!(eye, blink(at).unwrap_or(REST), "blink at {at:?}");
         assert_eq!(wait, blink(at).map(|_| FRAME), "blink at {at:?}");
+    }
+}
+
+#[test]
+fn only_the_left_and_right_buttons_blink() {
+    let cases = [
+        (MouseButton::Left, true),
+        (MouseButton::Right, true),
+        (MouseButton::Middle, false),
+        (MouseButton::Navigate(NavigationDirection::Back), false),
+        (MouseButton::Navigate(NavigationDirection::Forward), false),
+    ];
+    for (button, want) in cases {
+        assert_eq!(blinks(button), want, "{button:?}");
+    }
+}
+
+#[test]
+fn from_every_start_the_eye_ends_at_rest_and_asks_for_no_more() {
+    for playing in ALL {
+        for start in (0..10_100).map(ms).chain([Duration::MAX]) {
+            let (mut at, mut waits) = (start, 0);
+            let eye = loop {
+                let (eye, wait) = step(playing, at);
+                let Some(wait) = wait else { break eye };
+                assert!(!wait.is_zero(), "{playing:?} at {at:?}");
+                at += wait;
+                waits += 1;
+                assert!(waits < 200, "{playing:?} from {start:?} never rests");
+            };
+            assert_eq!(eye, REST, "{playing:?} from {start:?}");
+            assert_eq!(
+                step(playing, at),
+                (REST, None),
+                "{playing:?} from {start:?}"
+            );
+        }
     }
 }
 

@@ -68,13 +68,12 @@ fn an_animation_asks_for_few_redraws_also_when_timers_are_late() {
 }
 
 #[test]
-fn a_rest_is_one_wait_of_ten_seconds() {
+fn a_rest_never_asks_for_a_wait() {
     let ten = Duration::from_secs(10);
-    assert_eq!(step(Playing::Rest, Duration::ZERO), (REST, Some(ten)));
-    assert_eq!(step(Playing::Rest, ten - NS), (REST, Some(NS)));
-    assert_eq!(step(Playing::Rest, ten), (REST, None));
-    assert_eq!(step(Playing::Rest, Duration::MAX), (REST, None));
-    assert_eq!(walk(Playing::Rest, Duration::ZERO, Duration::ZERO), 1);
+    for at in [Duration::ZERO, NS, ten - NS, ten, Duration::MAX] {
+        assert_eq!(step(Playing::Rest, at), (REST, None), "{at:?}");
+    }
+    assert_eq!(walk(Playing::Rest, Duration::ZERO, Duration::ZERO), 0);
 }
 
 /// Even-odd: a ray to the right crosses the letter's outline an odd number of times.
