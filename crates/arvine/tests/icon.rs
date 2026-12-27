@@ -85,7 +85,12 @@ fn assert_solid_with_letters(name: &str, data: &[u8], size: u32) {
     assert_eq!(info.color_type, png::ColorType::Rgba, "{name}: colour");
 
     let pixels = &pixels[..info.buffer_size()];
-    let solid: Vec<&[u8]> = pixels.chunks_exact(4).filter(|p| p[3] > 200).collect();
+    let solid: Vec<&[u8; 4]> = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] > 200)
+        .collect();
     let share = |n: usize, of: usize| n as f64 / of.max(1) as f64;
 
     let covered = share(solid.len(), pixels.len() / 4);
@@ -100,7 +105,9 @@ fn assert_solid_with_letters(name: &str, data: &[u8], size: u32) {
         "{name}: near white share {white:.3} under 0.10"
     );
     // White on the pixel reaches 4.5 to 1: 1.05 / (L + 0.05) >= 4.5.
-    let dark = solid.iter().filter(|p| 1.05 / (luminance(p) + 0.05) >= 4.5);
+    let dark = solid
+        .iter()
+        .filter(|p| 1.05 / (luminance(&p[..]) + 0.05) >= 4.5);
     let dark = share(dark.count(), solid.len());
     assert!(dark >= 0.50, "{name}: dark share {dark:.3} under 0.50");
 }
