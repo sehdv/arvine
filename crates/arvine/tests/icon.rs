@@ -98,18 +98,15 @@ fn assert_solid_with_letters(name: &str, data: &[u8], size: u32) {
         covered >= 0.70,
         "{name}: solid share {covered:.3} under 0.70"
     );
-    let white = solid.iter().filter(|p| p[..3].iter().all(|&c| c >= 230));
-    let white = share(white.count(), solid.len());
-    assert!(
-        white >= 0.10,
-        "{name}: near white share {white:.3} under 0.10"
-    );
+    let light = solid.iter().filter(|p| luminance(&p[..]) >= 0.70);
+    let light = share(light.count(), solid.len());
+    assert!(light >= 0.25, "{name}: light share {light:.3} under 0.25");
     // White on the pixel reaches 4.5 to 1: 1.05 / (L + 0.05) >= 4.5.
     let dark = solid
         .iter()
         .filter(|p| 1.05 / (luminance(&p[..]) + 0.05) >= 4.5);
     let dark = share(dark.count(), solid.len());
-    assert!(dark >= 0.50, "{name}: dark share {dark:.3} under 0.50");
+    assert!(dark >= 0.25, "{name}: dark share {dark:.3} under 0.25");
 }
 
 #[test]

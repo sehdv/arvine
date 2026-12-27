@@ -26,13 +26,13 @@ Fix: paste is now `Ctrl+Shift+Y` (a free letter, so no other tool owns it), and 
 
 ## App icon legibility (2026-12-27)
 
-`crates/arvine/assets/arvine.ico` holds six PNG-compressed images (16, 24, 32, 48, 64 and 256 px, 18462 bytes). The strip below draws each image on a dark and a light background.
+`crates/arvine/assets/arvine.ico` holds six PNG-compressed images (16, 24, 32, 48, 64 and 256 px, 47695 bytes). The strip below draws each image on a dark and a light background.
 
 ![The six icon sizes on dark and light backgrounds](assets/icon-sizes.png)
 
-- The letters `Ar` are readable at every size, on both backgrounds.
-- The tile is solid and fills the image: 77 % of the pixels are opaque at 16 px and 90 % at 256 px. The glass tile before it had 43 % at 256 px, and its letters could not be read below 48 px.
-- The leaf is left out below 48 px, where it would only blur the letters.
+- The dark letter `A` on the light tile is readable at every size, on both backgrounds.
+- The tile is solid and fills the image: 95 % of the pixels are opaque at 16 px and 90 % at 256 px. The glass tile before it had 43 % at 256 px, and its letters could not be read below 48 px.
+- The lit edges and the shadow are left out below 48 px, where they would only blur the letter.
 
 Not checked: how Windows renders the icon in the taskbar and Alt+Tab at 100 % and 200 % scaling.
 
