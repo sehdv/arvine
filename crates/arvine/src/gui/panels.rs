@@ -13,16 +13,6 @@ use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
 
-/// Top-left titlebar brand mark: literally the text `Ar`.
-pub(super) fn render_arvine_mark(color: gpui::Rgba) -> gpui::AnyElement {
-    div()
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(color)
-        .child(crate::logo::APP_MARK)
-        .into_any_element()
-}
-
 /// Detailed layered-glass vector icon for the bottom-bar View settings button.
 pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement {
     let (tint, glass) = (t.icon(), t.glass_fill());
