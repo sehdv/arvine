@@ -24,15 +24,15 @@ Not a arvine bug on this machine. A throwaway build that appended every key even
 Fix: paste is now `Ctrl+Shift+Y` (a free letter, so no other tool owns it), and `Shift+Insert` also pastes. `Ctrl+Shift+V` is no longer mapped by arvine. Live check of the new chord in the running GUI: not yet done.
 
 
-## App icon legibility (2026-12-18)
+## App icon legibility (2026-12-27)
 
-`crates/arvine/assets/arvine.ico` holds six PNG-compressed images (16, 24, 32, 48, 64 and 256 px). The header was parsed directly: the entries are contiguous and the last one ends at the file length (7272 bytes). The strip below draws each image on a dark and a light background.
+`crates/arvine/assets/arvine.ico` holds six PNG-compressed images (16, 24, 32, 48, 64 and 256 px, 18462 bytes). The strip below draws each image on a dark and a light background.
 
 ![The six icon sizes on dark and light backgrounds](assets/icon-sizes.png)
 
-- The Z stays recognisable at every size.
-- At 16 px the orange diagonal is only a couple of pixels thick, so the three strokes start to merge into one blob.
-- On a dark background the icon's dark rounded tile disappears and only the Z remains; on a light background the tile shows.
+- The letters `Ar` are readable at every size, on both backgrounds.
+- The tile is solid and fills the image: 77 % of the pixels are opaque at 16 px and 90 % at 256 px. The glass tile before it had 43 % at 256 px, and its letters could not be read below 48 px.
+- The leaf is left out below 48 px, where it would only blur the letters.
 
 Not checked: how Windows renders the icon in the taskbar and Alt+Tab at 100 % and 200 % scaling.
 
