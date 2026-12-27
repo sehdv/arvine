@@ -42,17 +42,14 @@ const SMALL: Eye = eye(113.0, 84.0, 30.0, 42.0);
 /// (shape, ms to get there, ms to stay)
 type Step = (Eye, u64, u64);
 
-const LOOK_AROUND: [Step; 12] = [
+const LOOK_AROUND: [Step; 9] = [
     (REST, 0, 600),
-    (SHUT, 80, 70),
-    (REST, 120, 700),
     (NARROW, 200, 650),
     (REST, 160, 250),
     (LEFT, 170, 650),
     (RIGHT, 220, 650),
     (REST, 170, 300),
     (WIDE, 130, 850),
-    (SHUT, 80, 60),
     (SMALL, 180, 900),
     (REST, 180, 0),
 ];

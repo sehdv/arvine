@@ -10,17 +10,14 @@ const REST: Shape = [108.0, 78.0, 40.0, 52.0];
 const SHUT: Shape = [98.0, 108.0, 60.0, 22.0];
 
 /// (shape, ms to get there, ms to stay)
-const LOOK: [(Shape, u64, u64); 12] = [
+const LOOK: [(Shape, u64, u64); 9] = [
     (REST, 0, 600),
-    (SHUT, 80, 70),
-    (REST, 120, 700),
     ([119.0, 74.0, 18.0, 60.0], 200, 650),
     (REST, 160, 250),
     ([84.0, 78.0, 40.0, 52.0], 170, 650),
     ([132.0, 78.0, 40.0, 52.0], 220, 650),
     (REST, 170, 300),
     ([88.0, 76.0, 80.0, 56.0], 130, 850),
-    (SHUT, 80, 60),
     ([113.0, 84.0, 30.0, 42.0], 180, 900),
     (REST, 180, 0),
 ];
@@ -77,7 +74,7 @@ fn assert_shape(got: Option<Eye>, want: Option<(Shape, u64)>, t: u64) {
 #[test]
 fn look_around_matches_the_timeline_at_any_time() {
     let times = times(&LOOK);
-    assert!(times.len() > 29_000, "{}", times.len());
+    assert!(times.len() > 25_000, "{}", times.len());
     for &t in &times {
         let now = Duration::from_nanos(t);
         let want = expected(&LOOK, t);
@@ -113,7 +110,7 @@ fn answers_do_not_depend_on_the_order_of_the_questions() {
 
 #[test]
 fn the_loop_never_starts_again() {
-    let loop_ms = 7370;
+    let loop_ms = 6260;
     let mut later: Vec<Duration> = (1..2000)
         .map(|n| Duration::from_millis(n * loop_ms))
         .collect();

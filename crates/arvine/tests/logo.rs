@@ -8,21 +8,18 @@ const fn eye(x: f32, y: f32, w: f32, h: f32) -> Eye {
 const SHUT: Eye = eye(98.0, 108.0, 60.0, 22.0);
 
 /// (shape, ms to get there, ms to stay)
-const STEPS: [(Eye, u64, u64); 12] = [
+const STEPS: [(Eye, u64, u64); 9] = [
     (REST, 0, 600),
-    (SHUT, 80, 70),
-    (REST, 120, 700),
     (eye(119.0, 74.0, 18.0, 60.0), 200, 650),
     (REST, 160, 250),
     (eye(84.0, 78.0, 40.0, 52.0), 170, 650),
     (eye(132.0, 78.0, 40.0, 52.0), 220, 650),
     (REST, 170, 300),
     (eye(88.0, 76.0, 80.0, 56.0), 130, 850),
-    (SHUT, 80, 60),
     (eye(113.0, 84.0, 30.0, 42.0), 180, 900),
     (REST, 180, 0),
 ];
-const LOOP_MS: u64 = 7370;
+const LOOP_MS: u64 = 6260;
 const BLINK_MS: u64 = 270;
 const NS: Duration = Duration::from_nanos(1);
 
@@ -112,6 +109,14 @@ fn blink_shuts_stays_and_opens() {
         assert_near(blink(at).unwrap_or(SHUT), want, 0.01, at);
     }
     assert_eq!(blink(ms(BLINK_MS)), None);
+}
+
+#[test]
+fn look_around_never_closes_the_eye() {
+    for t in 0..=LOOP_MS {
+        let e = look_around(ms(t)).unwrap_or(REST);
+        assert!(e.h >= 40.0, "{e:?} at {t}");
+    }
 }
 
 #[test]
