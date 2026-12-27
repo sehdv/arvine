@@ -287,7 +287,6 @@ impl ArvineView {
                             .flex_row()
                             .items_center()
                             .gap(Space::xs())
-                            .tooltip(tip_for(t, "Menu".to_string()))
                             .bg(if self.show_menu {
                                 t.bg_card_active()
                             } else {
@@ -299,11 +298,16 @@ impl ArvineView {
                                     this.eye_look_around(cx);
                                 }
                             }))
+                            // The open menu's layer closes it before the toggle below runs, so
+                            // the toggle goes from the state the press met.
+                            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                                this.menu_at_press = this.show_menu;
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.show_menu =
-                                        menu_after(this.show_menu, MenuEvent::TriggerClick);
+                                        menu_after(this.menu_at_press, MenuEvent::TriggerClick);
                                     this.show_review_flyout = false;
                                     this.worktree_input = None;
                                     cx.notify();
