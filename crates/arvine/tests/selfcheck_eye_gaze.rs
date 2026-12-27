@@ -5,6 +5,7 @@ use arvine::gui::eye_mark::{drawn, look, mood, offset, shifted, step, Playing, P
 use arvine::logo::{Eye, REST};
 use std::time::{Duration, Instant};
 
+/// Shifts to start from: more than the three that the mouse gives.
 const SHIFTS: [f32; 9] = [-24.0, -18.0, -12.0, -6.0, 0.0, 6.0, 12.0, 18.0, 24.0];
 const WIDTHS: [f32; 14] = [
     1e-45,
@@ -35,20 +36,19 @@ fn turned(x: f32, width: f32) -> f32 {
 }
 
 #[test]
-fn every_width_and_place_gives_the_nearest_of_the_9_steps() {
+fn every_width_and_place_gives_the_shift_of_its_third() {
     let mut cases = 0;
     for width in WIDTHS {
         for i in -200..=300 {
             let x = width * (i as f32 / 100.0);
-            let part = (f64::from(x) / f64::from(width)).clamp(0.0, 1.0);
-            let ideal = part * 48.0 - 24.0;
-            let want = turned(x, width);
+            let thirds = 3.0 * f64::from(x) / f64::from(width);
+            let want = match thirds {
+                t if t < 1.0 => -24.0,
+                t if t > 2.0 => 24.0,
+                _ => 0.0,
+            };
             let what = format!("{x} of {width}");
-            assert!(SHIFTS.contains(&want), "{what}: {want}");
-            assert!(
-                (f64::from(want) - ideal).abs() <= 3.0 + 1e-4,
-                "{what}: {want}"
-            );
+            assert_eq!(turned(x, width), want, "{what}");
             for before in SHIFTS {
                 let mut shift = before;
                 assert_eq!(look(&mut shift, x, width), before != want, "{what}");
@@ -100,7 +100,7 @@ fn a_width_or_place_that_means_nothing_gives_no_shift() {
 }
 
 #[test]
-fn a_crossing_from_far_outside_redraws_at_most_8_times_and_skips_no_step() {
+fn a_crossing_from_far_outside_turns_at_most_twice_and_skips_no_third() {
     for width in [1.0, 320.0, 1281.0, 3840.0] {
         for moves in [2, 3, 9, 17, 2_000, 12_345] {
             let forth: Vec<f32> = (0..moves)
@@ -109,19 +109,19 @@ fn a_crossing_from_far_outside_redraws_at_most_8_times_and_skips_no_step() {
             let back: Vec<f32> = forth.iter().rev().copied().collect();
             for path in [forth, back] {
                 let mut shift = turned(path[0], width);
-                let mut redraws = 0;
+                let mut turns = 0;
                 for &x in &path {
                     let before = shift;
                     if look(&mut shift, x, width) {
-                        redraws += 1;
+                        turns += 1;
                         if moves >= 2_000 {
-                            assert_eq!((shift - before).abs(), 6.0, "{x} of {width}");
+                            assert_eq!((shift - before).abs(), 24.0, "{x} of {width}");
                         }
                     }
                 }
-                assert!(redraws <= 8, "{redraws} for {moves} moves of {width}");
+                assert!(turns <= 2, "{turns} for {moves} moves of {width}");
                 if moves >= 2_000 {
-                    assert_eq!(redraws, 8, "{moves} moves of {width}");
+                    assert_eq!(turns, 2, "{moves} moves of {width}");
                 }
             }
         }
@@ -130,7 +130,7 @@ fn a_crossing_from_far_outside_redraws_at_most_8_times_and_skips_no_step() {
 
 #[test]
 fn a_scaled_screen_looks_the_same_way() {
-    // No whole pixel of a 1000 wide window lies where two steps meet.
+    // No whole pixel of a 1000 wide window lies where two thirds meet.
     for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
         for px in -20..=1_020 {
             let want = turned(px as f32, 1_000.0);

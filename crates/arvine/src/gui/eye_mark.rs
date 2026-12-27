@@ -14,7 +14,7 @@ use crate::logo::{blink, look_around, next_move, Eye, BODY, REST};
 const FRAME: Duration = Duration::from_millis(33);
 /// Time at rest before a blink.
 const REST_TIME: Duration = Duration::from_secs(10);
-/// Time the eye takes to reach the shape of a new mood.
+/// Time the eye takes to reach the shape of a new mood or a new place.
 const GLIDE: Duration = Duration::from_millis(180);
 /// No difference between two shapes.
 const STILL: Eye = Eye {
@@ -93,12 +93,20 @@ pub fn mood(zoomed: bool, zen: bool) -> Eye {
 }
 
 /// How far the eye looks to the side for the mouse at `x` in a window `width`
-/// wide: 24 units either way, in steps of 6.
+/// wide: 24 units left or right in the outer thirds, ahead in the middle one.
 fn gaze(x: f32, width: f32) -> f32 {
     if x.is_nan() || !width.is_finite() || width <= 0.0 {
         return 0.0;
     }
-    ((x / width).clamp(0.0, 1.0) * 8.0).round() * 6.0 - 24.0
+    // f64 holds three times an f32 exactly, so the thirds meet where they should.
+    let (x, width) = (f64::from(x), f64::from(width));
+    if 3.0 * x < width {
+        -24.0
+    } else if 3.0 * x > 2.0 * width {
+        24.0
+    } else {
+        0.0
+    }
 }
 
 /// Turns `shift` to the mouse; true when it changed.
@@ -132,7 +140,7 @@ pub fn drawn(eye: Eye, mood: Eye, glide: Eye, since: Duration) -> Eye {
     }
 }
 
-/// The eye on screen and how it gets from one mood to the next.
+/// The eye on screen and how it gets from one mood or place to the next.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Pose {
     mood: Option<Eye>,
@@ -154,13 +162,20 @@ impl Pose {
         if inactive {
             self.glide = None;
         } else if changed {
-            self.glide_from(self.eye(), drawn(eye, mood, STILL, GLIDE), now);
+            self.turn(eye, mood, now);
         }
         let (glide, since) = self.glide.map_or((STILL, GLIDE), |(glide, start)| {
             (glide, now.saturating_duration_since(start))
         });
         self.shown = Some(drawn(eye, mood, glide, since));
         changed && !inactive
+    }
+
+    /// Makes the eye glide from where it is on screen to `eye` in `mood`.
+    pub fn turn(&mut self, eye: Eye, mood: Eye, now: Instant) {
+        // `eye` plus `mood`, not clamped: `drawn` clamps them with the glide, so a
+        // clamped end would make the first frame jump.
+        self.glide_from(self.eye(), offset(eye, offset(STILL, mood)), now);
     }
 
     /// Makes the eye glide from `old` to `new` instead of jumping.
@@ -246,17 +261,15 @@ impl ArvineView {
         };
         if self.eye.playing == Playing::LookAround {
             let mood = mood(self.zoomed_pane.is_some(), self.zen_mode);
-            let rests = drawn(shifted(REST, self.eye.shift), mood, STILL, GLIDE);
+            let rests = shifted(REST, self.eye.shift);
             // The blink's redraws outlast the glide, so it needs none of its own.
-            self.eye
-                .pose
-                .glide_from(self.eye.pose.eye(), rests, Instant::now());
+            self.eye.pose.turn(rests, mood, Instant::now());
         }
         self.play_eye(next, cx);
         cx.notify();
     }
 
-    /// Turns the eye to the mouse, at once and without a glide.
+    /// Lets the eye glide to the third of the window the mouse is in.
     pub(super) fn eye_follow(
         &mut self,
         to: &MouseMoveEvent,
@@ -264,9 +277,15 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) {
         let width = f32::from(window.viewport_size().width);
-        if !self.eye.inactive && look(&mut self.eye.shift, f32::from(to.position.x), width) {
-            cx.notify();
+        if self.eye.inactive || !look(&mut self.eye.shift, f32::from(to.position.x), width) {
+            return;
         }
+        let mood = mood(self.zoomed_pane.is_some(), self.zen_mode);
+        let eye = step(self.eye.playing, self.eye.elapsed()).0;
+        let eye = shifted(eye, self.eye.shift);
+        self.eye.pose.turn(eye, mood, Instant::now());
+        self.eye_glide(cx);
+        cx.notify();
     }
 
     /// Stops the eye in an inactive window; rests it anew in an active one.
