@@ -1,12 +1,5 @@
-use arvine::logo::{blink, is_moving, look_around, next_move, Eye, APP_MARK, BODY, REST};
+use arvine::logo::{blink, is_moving, look_around, next_move, Eye, BODY, REST};
 use std::time::Duration;
-
-#[test]
-fn app_mark_is_literal_ar() {
-    assert_eq!(APP_MARK, "Ar");
-    assert_eq!(APP_MARK.len(), 2);
-    assert!(APP_MARK.is_ascii());
-}
 
 const fn eye(x: f32, y: f32, w: f32, h: f32) -> Eye {
     Eye { x, y, w, h }

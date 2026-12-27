@@ -8,6 +8,7 @@ mod diff_view;
 mod edits;
 mod edits_diff;
 mod edits_rail;
+pub mod eye_mark;
 pub mod feed_view;
 mod icons;
 mod menu;
@@ -130,6 +131,7 @@ pub(super) struct ArvineView {
     approvals: Arc<Approvals>,
     approval_seen: Option<(u64, Instant)>,
     wiring: wiring::Wiring,
+    eye: eye_mark::EyeMark,
     _ipc: Option<IpcServer>,
     _runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -241,7 +243,8 @@ impl ArvineView {
         })
         .detach();
 
-        cx.observe_window_activation(window, |this, window, _cx| {
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.eye_window_active(window.is_window_active(), cx);
             if window.is_window_active() {
                 this.git_focus_gained = true;
                 this.wake.notify();
@@ -249,7 +252,7 @@ impl ArvineView {
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             wiring: wiring::Wiring::new(&home, prefs),
             home,
             manager,
@@ -308,9 +311,12 @@ impl ArvineView {
             last_pty_sizes: BTreeMap::new(),
             approvals,
             approval_seen: None,
+            eye: Default::default(),
             _ipc: ipc,
             _runtime: runtime,
-        }
+        };
+        view.eye_look_around(cx);
+        view
     }
 
     fn poll_dirty_events(&mut self) -> bool {

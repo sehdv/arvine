@@ -1,11 +1,8 @@
-//! Arvine brand mark. The inner app mark is the literal text `Ar`.
+//! Arvine brand mark: a letter A with an eye, in a 256 grid. Its shape and motion are
+//! here; `gui::eye_mark` draws it in the app.
 //! The taskbar and README icon slot lives at `assets/arvine.ico` and `assets/arvine-icon-256.png`.
-//! The A mark is a letter with an eye, in a 256 grid; its shape and motion are here, not its drawing.
 
 use std::time::Duration;
-
-/// Literal text rendered in the top-left titlebar/menu button.
-pub const APP_MARK: &str = "Ar";
 
 /// The eye's box in the 256 grid; `x` and `y` are its top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
