@@ -34,7 +34,7 @@ Fix: paste is now `Ctrl+Shift+Y` (a free letter, so no other tool owns it), and 
 - The tile is solid and fills the image: 95 % of the pixels are opaque at 16 px and 90 % at 256 px. The glass tile before it had 43 % at 256 px, and its letters could not be read below 48 px.
 - The lit edges and the shadow are left out below 48 px, where they would only blur the letter.
 
-Not checked: how Windows renders the icon in the taskbar and Alt+Tab at 100 % and 200 % scaling.
+Seen in the Windows 11 taskbar and in Alt+Tab at 100 % scaling: the letter and its hole are sharp in both. Not checked at 200 % scaling.
 
 ## Not verified
 
