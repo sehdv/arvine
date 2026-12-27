@@ -444,7 +444,9 @@ impl CodePeekState {
                 None
             }
             Done::Tell { pane, text, .. } => {
-                self.status = text.lines().next().map(String::from);
+                // The list a closing colon announces goes to the pane only.
+                let head = text.lines().next();
+                self.status = head.map(|line| line.trim_end_matches(':').to_string());
                 Some((pane, text))
             }
         }
@@ -1060,6 +1062,36 @@ mod tests {
             }
             assert_eq!(told(job), format!("{HEAD}{want}"));
             assert!(state.held.is_empty(), "{want}");
+        }
+    }
+
+    #[test]
+    fn the_status_line_never_ends_in_a_colon() {
+        let (mut mgr, mut state, pane) = queued(&["a", "b"], Path::new("/r"));
+        state.handle(&mut mgr, approve("b"), Path::new("h"));
+        note(&mut state, &mut mgr, "a", 8, "fix");
+        let done = run_job(deny(&mut state, &mut mgr, "a", "no").unwrap());
+        let (_, sent) = state.finish(done).unwrap();
+        assert!(
+            sent.contains("files denied:\n- a: no\n  - line 8"),
+            "{sent}"
+        );
+        let status = state.status.as_deref().unwrap();
+        assert!(status.ends_with("1 of 2 files denied"), "{status}");
+
+        for (text, want) in [
+            ("a: b: c", Some("a: b: c")),
+            ("a: b:\n- c:", Some("a: b")),
+            ("", None),
+        ] {
+            let text = text.to_string();
+            let done = run_job(Job::Tell {
+                pane,
+                text: text.clone(),
+            });
+            let (_, sent) = state.finish(done).unwrap();
+            assert_eq!(sent, text);
+            assert_eq!(state.status.as_deref(), want, "{text:?}");
         }
     }
 
