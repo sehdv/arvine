@@ -337,6 +337,7 @@ impl ArvineView {
         for (ws, pid) in exited {
             ptys.remove(&pid);
             self.last_pty_gens.remove(&pid);
+            self.last_pty_sizes.remove(&pid);
             self.cached_snapshots.remove(&pid);
             let _ = mgr.clear_pane_launch(ws, pid);
             dirty = true;
@@ -517,8 +518,13 @@ impl ArvineView {
     fn refresh_active_snapshots(&mut self, active_pane_ids: &[PaneId]) {
         self.cached_snapshots
             .retain(|pid, _| active_pane_ids.contains(pid));
+        let held = self.mouse.held(
+            active_pane_ids,
+            &self.cached_snapshots,
+            &self.last_pty_sizes,
+        );
         let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
-        for &pid in active_pane_ids {
+        for &pid in active_pane_ids.iter().filter(|p| held != Some(**p)) {
             if let Some(session) = ptys.get(&pid) {
                 let g = session.generation();
                 let up_to_date = self
@@ -665,6 +671,7 @@ impl ArvineView {
                 }
             }
         }
+        self.mouse.selection = None;
         cx.notify();
     }
 
@@ -772,21 +779,7 @@ impl ArvineView {
             }
             PaletteAction::NextUnread => self.jump_next_unread(window, cx),
             PaletteAction::CopyBuffer => self.run_shortcut(AppShortcut::CopyBuffer, window, cx),
-            PaletteAction::ScrollBottom => {
-                let active_pane = {
-                    let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                    mgr.active_workspace_id()
-                        .and_then(|id| mgr.workspace(id))
-                        .map(|w| w.active_pane)
-                };
-                if let Some(pid) = active_pane {
-                    let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(session) = ptys.get(&pid) {
-                        session.scroll_to_bottom();
-                    }
-                }
-                cx.notify();
-            }
+            PaletteAction::ScrollBottom => self.scroll_active_pty(false, usize::MAX, cx),
             PaletteAction::FocusWorkspace(ws_id) => {
                 self.wiring.tab.leave();
                 let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
