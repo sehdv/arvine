@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, prelude::*, px, AnyElement, App, Bounds, Context, DispatchPhase, MouseButton,
-    MouseDownEvent, PathBuilder, Pixels, Rgba, Task, Window,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Rgba, Task, Window,
 };
 
 use crate::gui::ArvineView;
@@ -92,6 +92,29 @@ pub fn mood(zoomed: bool, zen: bool) -> Eye {
     }
 }
 
+/// How far the eye looks to the side for the mouse at `x` in a window `width`
+/// wide: 24 units either way, in steps of 6.
+fn gaze(x: f32, width: f32) -> f32 {
+    if x.is_nan() || !width.is_finite() || width <= 0.0 {
+        return 0.0;
+    }
+    ((x / width).clamp(0.0, 1.0) * 8.0).round() * 6.0 - 24.0
+}
+
+/// Turns `shift` to the mouse; true when it changed.
+pub fn look(shift: &mut f32, x: f32, width: f32) -> bool {
+    let next = gaze(x, width);
+    std::mem::replace(shift, next) != next
+}
+
+/// `eye` moved `shift` to the right.
+pub fn shifted(eye: Eye, shift: f32) -> Eye {
+    Eye {
+        x: eye.x + shift,
+        ..eye
+    }
+}
+
 /// The eye to draw: `eye` in `mood`, plus what is left of `glide` after `since`,
 /// kept inside the letter.
 pub fn drawn(eye: Eye, mood: Eye, glide: Eye, since: Duration) -> Eye {
@@ -166,6 +189,8 @@ pub(super) struct EyeMark {
     playing: Playing,
     since: Option<Instant>,
     inactive: bool,
+    /// Where the mouse has the eye look; see `look`.
+    shift: f32,
     task: Option<Task<()>>,
     pose: Pose,
     glide_task: Option<Task<()>>,
@@ -221,7 +246,7 @@ impl ArvineView {
         };
         if self.eye.playing == Playing::LookAround {
             let mood = mood(self.zoomed_pane.is_some(), self.zen_mode);
-            let rests = drawn(REST, mood, STILL, GLIDE);
+            let rests = drawn(shifted(REST, self.eye.shift), mood, STILL, GLIDE);
             // The blink's redraws outlast the glide, so it needs none of its own.
             self.eye
                 .pose
@@ -229,6 +254,19 @@ impl ArvineView {
         }
         self.play_eye(next, cx);
         cx.notify();
+    }
+
+    /// Turns the eye to the mouse, at once and without a glide.
+    pub(super) fn eye_follow(
+        &mut self,
+        to: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = f32::from(window.viewport_size().width);
+        if !self.eye.inactive && look(&mut self.eye.shift, f32::from(to.position.x), width) {
+            cx.notify();
+        }
     }
 
     /// Stops the eye in an inactive window; rests it anew in an active one.
@@ -251,6 +289,7 @@ impl ArvineView {
     pub(super) fn eye_settle(&mut self, cx: &mut Context<Self>) {
         let mood = mood(self.zoomed_pane.is_some(), self.zen_mode);
         let eye = step(self.eye.playing, self.eye.elapsed()).0;
+        let eye = shifted(eye, self.eye.shift);
         if self
             .eye
             .pose
@@ -305,11 +344,12 @@ pub(super) fn a_mark(eye: Eye, color: Rgba) -> AnyElement {
     .into_any_element()
 }
 
-/// `a_mark` that also tells `on_press` of every mouse press in the window.
+/// `a_mark` that also tells of every mouse press and move in the window.
 pub(super) fn watching_mark(
     eye: Eye,
     color: Rgba,
     on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_move: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     canvas(
         |_, _, _| (),
@@ -319,6 +359,11 @@ pub(super) fn watching_mark(
             window.on_mouse_event(move |down: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     on_press(down, window, cx);
+                }
+            });
+            window.on_mouse_event(move |to: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    on_move(to, window, cx);
                 }
             });
         },

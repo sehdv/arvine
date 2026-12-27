@@ -320,6 +320,7 @@ impl ArvineView {
                                         self.eye.eye(),
                                         t.text_primary(),
                                         cx.listener(Self::eye_click),
+                                        cx.listener(Self::eye_follow),
                                     )),
                             ),
                     )

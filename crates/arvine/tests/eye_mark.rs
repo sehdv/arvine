@@ -1,4 +1,6 @@
-use arvine::gui::eye_mark::{after_click, drawn, mood, offset, point, step, Playing, Pose};
+use arvine::gui::eye_mark::{
+    after_click, drawn, look, mood, offset, point, shifted, step, Playing, Pose,
+};
 use arvine::logo::{blink, look_around, next_move, Eye, REST};
 use std::time::{Duration, Instant};
 
@@ -311,6 +313,139 @@ fn a_click_asks_for_at_most_11_redraws() {
             at += wait + ms(late);
             redraws += 1;
             assert!(redraws <= 11, "{late} ms late");
+        }
+    }
+}
+
+/// Every shift the mouse can give.
+const SHIFTS: [f32; 9] = [-24.0, -18.0, -12.0, -6.0, 0.0, 6.0, 12.0, 18.0, 24.0];
+
+#[test]
+fn the_mouse_gives_the_shift_of_its_step() {
+    let mut cases = vec![
+        (0.0, 1600.0, -24.0),
+        (800.0, 1600.0, 0.0),
+        (1600.0, 1600.0, 24.0),
+        (-500.0, 1600.0, -24.0),
+        (9_000.0, 1600.0, 24.0),
+        (f32::NEG_INFINITY, 1600.0, -24.0),
+        (f32::INFINITY, 1600.0, 24.0),
+        (f32::NAN, 1600.0, 0.0),
+    ];
+    for width in [0.0, -0.0, -1600.0, f32::NAN, f32::INFINITY] {
+        cases.extend([0.0, 800.0, -5.0].map(|x| (x, width, 0.0)));
+    }
+    // The steps meet at the odd sixteenths of the width.
+    for (step, pair) in SHIFTS.windows(2).enumerate() {
+        let edge = 100.0 * (2 * step + 1) as f32;
+        cases.extend([(edge - 0.5, 1600.0, pair[0]), (edge + 0.5, 1600.0, pair[1])]);
+    }
+    for (x, width, want) in cases {
+        for before in [0.0, -24.0, want] {
+            let mut shift = before;
+            let changed = look(&mut shift, x, width);
+            assert_eq!((shift, changed), (want, before != want), "{x} of {width}");
+        }
+    }
+}
+
+#[test]
+fn crossing_the_window_asks_for_8_redraws_and_jitter_for_none() {
+    let width = 1600.0;
+    let across: Vec<f32> = (0..2_000).map(|i| i as f32 * width / 1_999.0).collect();
+    let back: Vec<f32> = across.iter().rev().copied().collect();
+    for moves in [across, back] {
+        let mut shift = 0.0;
+        look(&mut shift, moves[0], width);
+        let mut redraws = 0;
+        for x in moves {
+            redraws += u32::from(look(&mut shift, x, width));
+            assert!(SHIFTS.contains(&shift), "{shift} at {x}");
+        }
+        assert_eq!(redraws, 8);
+    }
+    for step in 0..9 {
+        let middle = 200.0 * step as f32;
+        let mut shift = 0.0;
+        look(&mut shift, middle, width);
+        for by in (-99..100).chain((-99..100).rev()) {
+            assert!(
+                !look(&mut shift, middle + by as f32, width),
+                "{middle} {by}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_shift_keeps_the_eye_inside_the_letter() {
+    for (zoomed, zen, _) in moods() {
+        let mood = mood(zoomed, zen);
+        for playing in ALL {
+            for at in 0..10_100 {
+                let eye = step(playing, ms(at)).0;
+                let unshifted = settled(eye, mood);
+                for shift in SHIFTS {
+                    let got = settled(shifted(eye, shift), mood);
+                    let what = format!("{playing:?} at {at}, shift {shift}");
+                    assert_inside(got, &what);
+                    assert_eq!(
+                        (got.y, got.w, got.h),
+                        (unshifted.y, unshifted.w, unshifted.h)
+                    );
+                    let free = eye.x + mood.x + shift;
+                    if (52.0..=204.0 - got.w).contains(&free) {
+                        assert!((got.x - free).abs() <= 1e-3, "{what}: {got:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shift_moves_the_eye_at_once_and_leaves_a_glide_be() {
+    for shift in SHIFTS {
+        for (zoomed, zen, to) in moods() {
+            let what = format!("shift {shift} to {to:?}");
+            let (still, new) = (mood(false, false), mood(zoomed, zen));
+            let (mut pose, start) = resting(still);
+            assert!(!pose.draw(shifted(REST, shift), still, false, start));
+            assert_near(pose.eye(), shifted(REST, shift), 1e-3, &what);
+            assert_eq!(pose.wait(start), None, "{what}");
+
+            // In the middle of a mood glide, against one that has no shift.
+            let (mut plain, _) = resting(still);
+            let (mut pose, _) = resting(still);
+            plain.draw(REST, new, false, start);
+            pose.draw(REST, new, false, start);
+            for at in [45, 90, 180] {
+                let now = start + ms(at);
+                plain.draw(REST, new, false, now);
+                assert!(!pose.draw(shifted(REST, shift), new, false, now));
+                assert_near(pose.eye(), shifted(plain.eye(), shift), 1e-3, &what);
+                assert_eq!(pose.wait(now), plain.wait(now), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_click_glide_of_a_shifted_eye_does_not_jump() {
+    for shift in SHIFTS {
+        for (zoomed, zen, _) in moods() {
+            let mood = mood(zoomed, zen);
+            for begin in (0..7_400).step_by(37) {
+                let (mut pose, start) = resting(mood);
+                let look_around = step(Playing::LookAround, ms(begin)).0;
+                pose.draw(shifted(look_around, shift), mood, false, start);
+                let shown = pose.eye();
+                let rests = settled(shifted(REST, shift), mood);
+                pose.glide_from(shown, rests, start);
+                let blink = step(Playing::Blink, ms(0)).0;
+                pose.draw(shifted(blink, shift), mood, false, start);
+                assert_near(pose.eye(), shown, 1e-3, &format!("{shift} at {begin}"));
+            }
         }
     }
 }
