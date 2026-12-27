@@ -3,7 +3,7 @@ use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
 use super::sheen::{scroll_sheen, sheen};
-use crate::gui::eye_mark::a_mark;
+use crate::gui::eye_mark::{a_mark, watching_mark};
 use crate::gui::icons;
 use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Section};
 use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
@@ -316,7 +316,11 @@ impl ArvineView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(a_mark(self.eye.eye(), t.text_primary())),
+                                    .child(watching_mark(
+                                        self.eye.eye(),
+                                        t.text_primary(),
+                                        cx.listener(Self::eye_click),
+                                    )),
                             ),
                     )
                     .child(div().w(px(1.)).h(px(16.)).mx(Space::xs()).bg(t.border()))

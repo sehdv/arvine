@@ -1,4 +1,4 @@
-use arvine::gui::eye_mark::{drawn, mood, offset, point, step, Playing, Pose};
+use arvine::gui::eye_mark::{after_click, drawn, mood, offset, point, step, Playing, Pose};
 use arvine::logo::{blink, look_around, next_move, Eye, REST};
 use std::time::{Duration, Instant};
 
@@ -241,5 +241,76 @@ fn an_inactive_window_shows_the_new_shape_at_once() {
         pose.draw(REST, mood(zoomed, zen), false, start);
         pose.draw(REST, mood(zoomed, zen), true, start + ms(90));
         assert_eq!((pose.eye(), pose.wait(start + ms(90))), (to, None));
+    }
+}
+
+#[test]
+fn a_click_blinks_unless_the_eye_blinks_already() {
+    let cases = [
+        (Playing::Rest, Some(Playing::Blink)),
+        (Playing::LookAround, Some(Playing::Blink)),
+        (Playing::Blink, None),
+    ];
+    for (playing, next) in cases {
+        assert_eq!(after_click(playing), next, "{playing:?}");
+    }
+}
+
+/// Cuts the eye `pose` shows off into a blink at `cut`, as a click does, and follows it.
+fn assert_cut_off_is_smooth(mut pose: Pose, mood: Eye, cut: Instant, what: &str) {
+    let rests = settled(REST, mood);
+    let mut last = pose.eye();
+    pose.glide_from(last, rests, cut);
+    for at in 0..=270 {
+        pose.draw(step(Playing::Blink, ms(at)).0, mood, false, cut + ms(at));
+        // The first frame of the blink is the eye the click found.
+        let within = if at == 0 { 1e-3 } else { 3.0 };
+        assert_near(pose.eye(), last, within, what);
+        assert_inside(pose.eye(), what);
+        last = pose.eye();
+    }
+    assert_eq!(last, rests, "{what}");
+}
+
+#[test]
+fn a_look_around_cut_off_at_any_time_glides_into_the_blink() {
+    for (zoomed, zen, _) in moods() {
+        let mood = mood(zoomed, zen);
+        for at in 0..7_370 {
+            let (mut pose, start) = resting(mood);
+            pose.draw(step(Playing::LookAround, ms(at)).0, mood, false, start);
+            let what = format!("cut at {at}, zoomed {zoomed}, zen {zen}");
+            assert_cut_off_is_smooth(pose, mood, start, &what);
+        }
+    }
+}
+
+#[test]
+fn a_cut_off_during_a_mood_glide_does_not_jump() {
+    for (a_zoomed, a_zen, _) in moods() {
+        for (b_zoomed, b_zen, _) in moods() {
+            let (a, b) = (mood(a_zoomed, a_zen), mood(b_zoomed, b_zen));
+            for at in (0..7_370).step_by(97) {
+                let eye = step(Playing::LookAround, ms(at)).0;
+                let (mut pose, start) = resting(a);
+                pose.draw(eye, b, false, start);
+                pose.draw(eye, b, false, start + ms(at % GLIDE));
+                let what = format!("cut at {at} in a mood glide");
+                assert_cut_off_is_smooth(pose, b, start + ms(at % GLIDE), &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_click_asks_for_at_most_11_redraws() {
+    for late in [0, 1, 16, 40, 500] {
+        // The redraw of the click itself, then one after each wait of the blink.
+        let (mut redraws, mut at) = (1, Duration::ZERO);
+        while let Some(wait) = step(Playing::Blink, at).1 {
+            at += wait + ms(late);
+            redraws += 1;
+            assert!(redraws <= 11, "{late} ms late");
+        }
     }
 }

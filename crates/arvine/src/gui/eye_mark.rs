@@ -2,7 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{canvas, prelude::*, px, AnyElement, Context, PathBuilder, Rgba, Task};
+use gpui::{
+    canvas, prelude::*, px, AnyElement, App, Bounds, Context, DispatchPhase, MouseButton,
+    MouseDownEvent, PathBuilder, Pixels, Rgba, Task, Window,
+};
 
 use crate::gui::ArvineView;
 use crate::logo::{blink, look_around, next_move, Eye, BODY, REST};
@@ -61,6 +64,11 @@ pub fn step(playing: Playing, since: Duration) -> (Eye, Option<Duration>) {
         Some((eye, wait)) => (eye, Some(wait)),
         None => (REST, None),
     }
+}
+
+/// What a click starts while `playing`; `None` leaves it be.
+pub fn after_click(playing: Playing) -> Option<Playing> {
+    (playing != Playing::Blink).then_some(Playing::Blink)
 }
 
 /// `old` minus `new`, field by field.
@@ -190,11 +198,36 @@ impl EyeMark {
 
 impl ArvineView {
     pub(super) fn eye_look_around(&mut self, cx: &mut Context<Self>) {
-        if self.eye.inactive || self.eye.playing == Playing::LookAround {
+        if self.eye.inactive || self.eye.playing != Playing::Rest {
             return;
         }
         self.play_eye(Playing::LookAround, cx);
-        // Shows the start at once, also when a blink was cut off.
+        // Shows the start at once.
+        cx.notify();
+    }
+
+    /// Blinks on a left press; a look-around glides into the blink.
+    pub(super) fn eye_click(
+        &mut self,
+        down: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.eye.inactive || down.button != MouseButton::Left {
+            return;
+        }
+        let Some(next) = after_click(self.eye.playing) else {
+            return;
+        };
+        if self.eye.playing == Playing::LookAround {
+            let mood = mood(self.zoomed_pane.is_some(), self.zen_mode);
+            let rests = drawn(REST, mood, STILL, GLIDE);
+            // The blink's redraws outlast the glide, so it needs none of its own.
+            self.eye
+                .pose
+                .glide_from(self.eye.pose.eye(), rests, Instant::now());
+        }
+        self.play_eye(next, cx);
         cx.notify();
     }
 
@@ -266,26 +299,50 @@ impl ArvineView {
 pub(super) fn a_mark(eye: Eye, color: Rgba) -> AnyElement {
     canvas(
         |_, _, _| (),
+        move |bounds, _, window, _| paint_mark(eye, color, bounds, window),
+    )
+    .size(px(16.))
+    .into_any_element()
+}
+
+/// `a_mark` that also tells `on_press` of every mouse press in the window.
+pub(super) fn watching_mark(
+    eye: Eye,
+    color: Rgba,
+    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    canvas(
+        |_, _, _| (),
         move |bounds, _, window, _| {
-            let Eye { x, y, w, h } = eye;
-            let open = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
-            // Fills are even-odd, so the second contour is a hole.
-            let mut path = PathBuilder::fill();
-            for contour in [&BODY[..], &open[..]] {
-                let corners: Vec<_> = contour
-                    .iter()
-                    .map(|&corner| {
-                        let (x, y) = point(corner);
-                        bounds.origin + gpui::point(px(x), px(y))
-                    })
-                    .collect();
-                path.add_polygon(&corners, true);
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
+            paint_mark(eye, color, bounds, window);
+            // Capture sees presses that an element keeps to itself, and lets them pass.
+            window.on_mouse_event(move |down: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    on_press(down, window, cx);
+                }
+            });
         },
     )
     .size(px(16.))
     .into_any_element()
+}
+
+fn paint_mark(eye: Eye, color: Rgba, bounds: Bounds<Pixels>, window: &mut Window) {
+    let Eye { x, y, w, h } = eye;
+    let open = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+    // Fills are even-odd, so the second contour is a hole.
+    let mut path = PathBuilder::fill();
+    for contour in [&BODY[..], &open[..]] {
+        let corners: Vec<_> = contour
+            .iter()
+            .map(|&corner| {
+                let (x, y) = point(corner);
+                bounds.origin + gpui::point(px(x), px(y))
+            })
+            .collect();
+        path.add_polygon(&corners, true);
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
 }
