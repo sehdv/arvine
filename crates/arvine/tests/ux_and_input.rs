@@ -364,9 +364,6 @@ fn command_palette_fuzzy_ranks_actions_and_live_workspaces() {
         .iter()
         .any(|e| e.action == PaletteAction::ToggleZoom));
     assert!(entries.iter().any(|e| e.action == PaletteAction::ToggleZen));
-    const {
-        assert!(arvine::palette::MAX_VISIBLE_PALETTE_ITEMS >= 8);
-    }
 }
 
 #[test]
