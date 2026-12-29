@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/arvine-icon-256.png" alt="arvine" width="160"></p>
+<p align="center"><picture><source media="(prefers-reduced-motion: reduce)" srcset="assets/arvine-icon-256.png"><img src="assets/arvine-logo.svg" alt="arvine" width="160"></picture></p>
 
 # arvine
 
