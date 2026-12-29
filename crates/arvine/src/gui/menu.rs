@@ -171,6 +171,7 @@ impl ArvineView {
             MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),
             MenuItem::Quit => cx.quit(),
         }
+        self.worktree_input = None;
         self.show_menu = menu_after(self.show_menu, MenuEvent::ItemActivated);
         cx.notify();
     }
@@ -734,6 +735,7 @@ impl ArvineView {
         }
         let close =
             |this: &mut Self, _: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.worktree_input = None;
                 this.show_menu = menu_after(this.show_menu, MenuEvent::OutsideClick);
                 cx.notify();
             };
