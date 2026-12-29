@@ -12,10 +12,10 @@ use std::sync::Arc;
 use arvine_mux::file_tree::{tree_rows, NodeKind, TreeFile, TreeRow};
 use arvine_mux::git::PullRequestInfo;
 use arvine_mux::pr_files::{pr_files, read_pr_file, PrFile};
-use arvine_mux::text_diff::{diff, FileDiff, RowAt};
+use arvine_mux::text_diff::diff;
 use gpui::{
-    div, prelude::*, px, relative, uniform_list, AnyElement, Context, Div, MouseButton, Stateful,
-    UniformListScrollHandle,
+    div, prelude::*, px, relative, uniform_list, AnyElement, Context, Div, MouseButton,
+    SharedString, Stateful, UniformListScrollHandle,
 };
 
 use super::code_peek_view::button;
@@ -23,7 +23,8 @@ use super::diff_view::{load_error, pr_color};
 use super::edits::PeekView;
 use super::edits_diff::{DiffView, Plain};
 use super::edits_rail::{
-    arrow, file_cells, folder_row, list_row, small, status_letter, ROW_H, TREE_GROUP,
+    arrow, file_cells, folder_row, icon_button, list_row, open_glyph, open_tooltip, small,
+    status_letter, ROW_H, TREE_GROUP,
 };
 use super::tooltips::tip;
 use super::{icons, ArvineView};
@@ -50,8 +51,11 @@ pub(super) enum Action<F = PrFile> {
     ToggleFolder(String),
     Select(F),
     ToggleFold(usize),
-    /// Opens all folds, or closes them if all are open.
+    /// Shows the selected file as the whole file, or its changes again.
     ToggleWhole,
+    /// Selects a file and shows it whole at its first change; back to the changes if it is shown
+    /// whole already.
+    OpenWhole(F),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -94,6 +98,10 @@ pub(super) struct PrList<F = PrFile> {
     /// Changes whenever `diff` is dropped.
     number: u64,
     open_folds: HashSet<usize>,
+    /// Paths of the open pull request's files shown whole.
+    whole: HashSet<String>,
+    /// The file `OpenWhole` showed: scroll to its first change once its rows are there.
+    scroll_to: Option<String>,
     /// A load runs, also one whose result is no longer wanted.
     listing: bool,
     reading: bool,
@@ -116,6 +124,8 @@ impl<F> Default for PrList<F> {
             diff: None,
             number: 0,
             open_folds: HashSet::new(),
+            whole: HashSet::new(),
+            scroll_to: None,
             listing: false,
             reading: false,
             view: DiffView::default(),
@@ -151,6 +161,7 @@ impl<F: Clone + PartialEq> PrList<F> {
     fn unload(&mut self) {
         self.diff = None;
         self.open_folds.clear();
+        self.scroll_to = None;
         self.number += 1;
     }
 
@@ -158,6 +169,25 @@ impl<F: Clone + PartialEq> PrList<F> {
         self.selected = None;
         self.unload();
         self.view = DiffView::default();
+    }
+
+    /// The file is selected and shown as the whole file.
+    fn shows_whole(&self, item: &F) -> bool {
+        let selected = self.selected.as_ref().filter(|f| f.item == *item);
+        selected.is_some_and(|f| self.whole.contains(&f.path))
+    }
+
+    /// Selects a listed file and returns its path. The selected one loads again only after a
+    /// failure.
+    fn select(&mut self, item: &F) -> Option<String> {
+        let file = self.files().iter().find(|f| f.item == *item).cloned()?;
+        let path = file.path.clone();
+        let same = self.selected.as_ref().is_some_and(|f| f.item == *item);
+        if !same || matches!(self.diff.as_deref(), Some(Err(_))) {
+            self.selected = Some(file);
+            self.unload();
+        }
+        Some(path)
     }
 
     /// Follows the active workspace. Drops what belongs to another directory, an old head or a
@@ -174,6 +204,7 @@ impl<F: Clone + PartialEq> PrList<F> {
         let now = self.open_pr().map(|pr| key(cwd, pr));
         if now.is_none() {
             self.open = None;
+            self.whole.clear();
             self.deselect();
         } else if now != before {
             self.unload();
@@ -186,6 +217,7 @@ impl<F: Clone + PartialEq> PrList<F> {
             Action::Toggle(number) => {
                 self.open = (self.open != Some(number)).then_some(number);
                 self.closed.clear();
+                self.whole.clear();
                 self.deselect();
                 let at = self.lists.iter().position(|(of, _)| of.1 == number);
                 if let Some(at) = at {
@@ -203,13 +235,18 @@ impl<F: Clone + PartialEq> PrList<F> {
                 }
             }
             Action::Select(item) => {
-                let same = self.selected.as_ref().is_some_and(|f| f.item == item);
-                let failed = matches!(self.diff.as_deref(), Some(Err(_)));
-                let file = self.files().iter().find(|f| f.item == item).cloned();
-                // A click on the selected file loads it again only after a failure.
-                if file.is_some() && (!same || failed) {
-                    self.selected = file;
-                    self.unload();
+                self.select(&item);
+            }
+            Action::OpenWhole(item) => {
+                let back = self.shows_whole(&item);
+                if let Some(path) = self.select(&item) {
+                    if back {
+                        self.whole.remove(&path);
+                        self.scroll_to = None;
+                    } else {
+                        self.whole.insert(path.clone());
+                        self.scroll_to = Some(path);
+                    }
                 }
             }
             Action::ToggleFold(fold) => {
@@ -218,18 +255,11 @@ impl<F: Clone + PartialEq> PrList<F> {
                 }
             }
             Action::ToggleWhole => {
-                if let Some(Ok(FileDiff::Text(text))) = self.diff.as_deref() {
-                    let rows = text.layout(&HashSet::new()).into_iter();
-                    let folds = rows.filter_map(|row| match row {
-                        RowAt::Fold { id, .. } => Some(id),
-                        RowAt::Pair(_) => None,
-                    });
-                    let folds: HashSet<usize> = folds.collect();
-                    self.open_folds = if folds.is_subset(&self.open_folds) {
-                        HashSet::new()
-                    } else {
-                        folds
-                    };
+                if let Some(file) = &self.selected {
+                    self.scroll_to = None;
+                    if !self.whole.remove(&file.path) {
+                        self.whole.insert(file.path.clone());
+                    }
                 }
             }
         }
@@ -243,6 +273,10 @@ impl<F: Clone + PartialEq> PrList<F> {
                 self.listing = false;
                 if self.prs.iter().any(|pr| of == key(&self.cwd, pr)) {
                     if self.open == Some(of.1) {
+                        if let Ok(files) = &files {
+                            self.whole
+                                .retain(|path| files.iter().any(|f| f.path == *path));
+                        }
                         self.select_again(&files);
                     }
                     self.lists.push((of, files));
@@ -319,8 +353,14 @@ impl<F: Clone + PartialEq> PrList<F> {
             return Vec::new();
         };
         let diff = self.diff.as_ref();
+        let whole = self.whole.contains(&file.path);
+        let texts = self
+            .view
+            .sync_file(&file.path, self.number, diff, &self.open_folds, whole);
+        let scroll_to = &mut self.scroll_to;
         self.view
-            .sync_file(&file.path, self.number, diff, &self.open_folds)
+            .scroll_to_change(|id| scroll_to.take_if(|asked| asked == id).is_some());
+        texts
     }
 }
 
@@ -423,10 +463,30 @@ fn draw(list: &PrList, row: &Row, t: Theme, cx: &mut Context<ArvineView>) -> Any
             };
             let selected = list.selected.as_ref().is_some_and(|f| f.item == file.item);
             let el = file_cells(row, file, &row.key, selected, file.path.clone(), t)
+                .child(open_button(list, file, t, cx))
                 .child(status_letter(&file.status, t));
             on_press(el, Action::Select(file.item.clone()), cx).into_any_element()
         }
     }
+}
+
+fn open_button(
+    list: &PrList,
+    file: &TreeFile<PrFile>,
+    t: Theme,
+    cx: &mut Context<ArvineView>,
+) -> Stateful<Div> {
+    let on = list.shows_whole(&file.item);
+    let item = file.item.clone();
+    let open = button(
+        t,
+        SharedString::from(format!("pr-open-{}", file.path)),
+        open_glyph(on, t),
+        move |view, _, cx| view.on_pr_action(Action::OpenWhole(item.clone()), cx),
+        cx,
+    );
+    let open = open.when(on, |el| el.bg(t.list_selected()));
+    icon_button(open, t, open_tooltip(on))
 }
 
 /// A small rounded label; not a button.
@@ -499,6 +559,11 @@ impl ArvineView {
     }
 
     pub(super) fn on_pr_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        // Keeps the line at the top when the view goes back to the changes.
+        if matches!(action, Action::OpenWhole(_)) {
+            let open = edit_review::Action::OpenWhole(String::new());
+            self.wiring.pr_list.view.before(&open);
+        }
         let job = self.wiring.pr_list.handle(action);
         self.prs_changed(job, cx);
         cx.notify();
@@ -807,6 +872,70 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_shown_whole_by_its_button_and_the_toggle() {
+        let mut list = opened(&["a", "b"]);
+        load(&mut list, "a");
+        list.handle(Action::ToggleFold(0));
+        let open = |list: &mut List, item| {
+            list.handle(Action::OpenWhole(item));
+            (list.shows_whole(&item), list.scroll_to.is_some())
+        };
+        // The button on the selected file, again, and once more; the folds stay.
+        for want in [(true, true), (false, false), (true, true)] {
+            assert_eq!(open(&mut list, "a"), want);
+            assert!(list.open_folds.contains(&0) && list.diff.is_some());
+        }
+        list.show();
+        assert_eq!(list.scroll_to, None, "taken once the rows are there");
+        list.handle(Action::ToggleWhole);
+        assert!(!list.shows_whole(&"a"));
+        list.handle(Action::ToggleWhole);
+        // Another file is selected, and the scroll waits for its diff.
+        assert_eq!(open(&mut list, "b"), (true, true));
+        list.show();
+        assert_eq!(
+            (picked(&list), list.scroll_to.as_deref()),
+            (Some("b"), Some("b"))
+        );
+        // Each keeps its view, and a file that is not selected shows as not on screen.
+        assert!(!list.shows_whole(&"a") && list.whole.contains("a"));
+        list.handle(Action::Select("a"));
+        assert!(list.shows_whole(&"a") && list.scroll_to.is_none());
+        assert_eq!(open(&mut list, "gone"), (false, false));
+        assert_eq!(picked(&list), Some("a"));
+    }
+
+    #[test]
+    fn a_reload_keeps_the_view_of_listed_files_and_another_pull_request_forgets_it() {
+        let whole = || {
+            let mut list = opened(&["a@1", "b@1"]);
+            list.handle(Action::OpenWhole("a@1"));
+            list.handle(Action::OpenWhole("b@1"));
+            list
+        };
+        let mut list = whole();
+        list.sync(Path::new("repo"), &[pr(1, "b")]);
+        assert_eq!(list.whole.len(), 2, "kept while the new list loads");
+        list.finish(Done::List(at("b"), files(&["b@2"])));
+        assert_eq!(list.whole, HashSet::from(["b".to_string()]));
+        assert!(list.shows_whole(&"b@2"));
+        list.sync(Path::new("repo"), &[pr(1, "c")]);
+        list.finish(Done::List(at("c"), Err("no".into())));
+        assert_eq!(list.whole.len(), 1, "a failed reload drops no file");
+
+        for leave in [Action::Toggle(2), Action::Toggle(1)] {
+            let mut list = whole();
+            list.handle(leave);
+            assert!(list.whole.is_empty());
+        }
+        for (dir, prs) in [("other", [pr(1, "a")]), ("repo", [pr(2, "a")])] {
+            let mut list = whole();
+            list.sync(Path::new(dir), &prs);
+            assert!(list.whole.is_empty(), "{dir}");
+        }
+    }
+
+    #[test]
     fn folds_belong_to_the_selected_file() {
         let mut list = opened(&["a", "b"]);
         let (_, number) = read(list.handle(Action::Select("a"))).unwrap();
@@ -815,9 +944,9 @@ mod tests {
         let diff = Ok(diff(Some(old.as_bytes()), Some(new.as_bytes())));
         list.finish(Done::File { number, diff });
         list.handle(Action::ToggleFold(1));
-        for want in [2, 0, 2] {
+        for _ in 0..2 {
             list.handle(Action::ToggleWhole);
-            assert_eq!(list.open_folds.len(), want);
+            assert_eq!(list.open_folds.len(), 1);
         }
         list.handle(Action::Select("b"));
         assert!(list.open_folds.is_empty());

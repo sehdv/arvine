@@ -416,7 +416,7 @@ impl Theme {
     }
 
     pub fn file_modified(&self) -> Rgba {
-        with_alpha(self.pick(0xe5ba7d, 0x667309), 0xff)
+        with_alpha(self.pick(0xe5ba7d, 0x895503), 0xff)
     }
 
     pub fn file_deleted(&self) -> Rgba {
@@ -846,6 +846,27 @@ mod tests {
     }
 
     #[test]
+    fn modified_files_are_warm_and_added_files_are_not() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let t = themed(appearance);
+            let (modified, added) = (t.file_modified(), t.file_added());
+            assert!(modified.r - modified.g >= 32. / 255., "{appearance:?}");
+            assert!(added.g >= added.r, "{appearance:?}");
+        }
+        let t = themed(Appearance::Light);
+        for colour in [
+            t.file_added(),
+            t.file_modified(),
+            t.file_deleted(),
+            t.file_renamed(),
+        ] {
+            // The file list sits on the rail, which uses the sidebar background.
+            let ratio = contrast(colour, t.bg_sidebar());
+            assert!(ratio >= 4.5, "{colour:?}: {ratio}");
+        }
+    }
+
+    #[test]
     fn file_list_colours_match_the_table_in_both_themes() {
         for (appearance, frosted) in [
             (Appearance::Dark, false),
@@ -862,7 +883,7 @@ mod tests {
                 (t.list_selected(), 0xffffff22, 0x00000025),
                 (t.list_guide(), 0x58585866, 0xa9a9a966),
                 (t.file_added(), 0x73c991ff, 0x587c0cff),
-                (t.file_modified(), 0xe5ba7dff, 0x667309ff),
+                (t.file_modified(), 0xe5ba7dff, 0x895503ff),
                 (t.file_deleted(), 0xf48771ff, 0xad0707ff),
                 (t.file_renamed(), 0x73c991ff, 0x007100ff),
             ] {
