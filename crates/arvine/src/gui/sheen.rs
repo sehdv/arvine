@@ -143,9 +143,9 @@ mod tests {
     }
 
     #[test]
-    fn light_sprite_is_orange_in_every_pixel() {
+    fn light_sprite_is_charcoal_in_every_pixel() {
         for pixel in pixels(SHEEN_LIGHT_PNG_BYTES).as_chunks::<4>().0 {
-            assert_eq!(pixel[..3], [0xf7, 0x63, 0x0c]);
+            assert_eq!(pixel[..3], [0x37, 0x37, 0x34]);
         }
     }
 
