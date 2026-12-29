@@ -9,7 +9,7 @@ use std::time::UNIX_EPOCH;
 
 use arvine_mux::edits::{
     Archive, Cleared, Content, EditContents, EditEntry, EditError, EditState, EditStore,
-    Fingerprint, MAX_CONTENT_BYTES,
+    Fingerprint, Wrote, MAX_CONTENT_BYTES,
 };
 use arvine_mux::file_tree::{FileStatus, TreeFile};
 use arvine_mux::text_diff::{diff, FileDiff};
@@ -41,7 +41,7 @@ pub enum Job {
     },
     Diff {
         archive: Option<String>,
-        entry: EditEntry,
+        entry: Box<EditEntry>,
         /// Take the result from the disk even if one is recorded.
         live: bool,
     },
@@ -49,6 +49,9 @@ pub enum Job {
         target: Target,
         /// Go ahead whatever is on disk; after a comparison, only if it is still what that showed.
         force: bool,
+        /// The path of a file being accepted or rejected: also read what a message about its
+        /// comments needs, as one can be written while this runs.
+        commented: Option<PathBuf>,
     },
     Compare {
         seq: u64,
@@ -95,6 +98,8 @@ pub enum Done {
         target: Target,
         /// Where replaced content was kept.
         result: Result<Option<PathBuf>, EditError>,
+        /// For the comments: who wrote last and the diff, as they were before the act.
+        decided: Option<(Option<Option<Wrote>>, Diff)>,
     },
     Compared {
         seq: u64,
@@ -141,14 +146,19 @@ pub fn run(job: Job, store: &EditStore) -> Done {
             let (diff, seen) = compared(sides.map(|s| (s.old, s.new)));
             Done::Diff {
                 archive,
-                entry: Box::new(entry),
+                entry,
                 diff,
                 seen,
                 live,
             }
         }
-        Job::Act { target, force } => {
+        Job::Act {
+            target,
+            force,
+            commented,
+        } => {
             let id = &target.id;
+            let decided = commented.map(|path| as_stored(store, id, &path));
             let result = still_as_shown(store, &target, force).and_then(|()| match target.act {
                 Act::Accept => {
                     let seen = target.seen.as_ref().filter(|_| !force);
@@ -160,7 +170,11 @@ pub fn run(job: Job, store: &EditStore) -> Done {
                 Act::Reapply => store.reapply(id, force),
                 Act::Revert => store.revert(id, force).map(|()| None),
             });
-            Done::Acted { target, result }
+            Done::Acted {
+                target,
+                result,
+                decided,
+            }
         }
         Job::Compare { seq, target, path } => {
             let contents = store.contents(&target.id).map_err(|e| e.to_string());
@@ -233,6 +247,17 @@ fn still_as_shown(store: &EditStore, target: &Target, force: bool) -> Result<(),
     let disk = listed(store, &target.id)?.and_then(|e| read_disk(&e.path).ok());
     let same = disk.is_some_and(|disk| disk.fingerprint() == seen.fingerprint);
     same.then_some(()).ok_or(EditError::Conflict)
+}
+
+/// Who wrote the entry last, and its original against the disk, which is what an accept keeps and
+/// a reject replaces.
+// shortcut: the list drops a file that holds its original again, so its writer is not read and the
+// last listed one stays; read the entry by id when the store is next changed.
+fn as_stored(store: &EditStore, id: &str, path: &Path) -> (Option<Option<Wrote>>, Diff) {
+    let wrote = listed(store, id).ok().flatten().map(|e| e.wrote);
+    let contents = store.contents(id).map_err(|e| e.to_string());
+    let diff = contents.and_then(|c| Ok(diff_contents(&c.baseline, &read_disk(path)?)));
+    (wrote, diff)
 }
 
 /// The entry with this id, if the list shows it.
@@ -576,7 +601,12 @@ mod tests {
 
         fn act(&self, act: Act, seen: Option<Seen>, force: bool) -> Result<(), EditError> {
             let target = self.target(act, seen);
-            match run(Job::Act { target, force }, &self.store) {
+            let job = Job::Act {
+                target,
+                force,
+                commented: None,
+            };
+            match run(job, &self.store) {
                 Done::Acted { result, .. } => result.map(drop),
                 done => panic!("{done:?}"),
             }
