@@ -9,6 +9,7 @@ use arvine_mux::osc::{OscEvent, OscParser};
 use arvine_mux::wake::Wake;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
+pub mod busy;
 mod emulator;
 use emulator::Emulator;
 
@@ -89,6 +90,8 @@ pub struct PtySession {
     alive: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     exit: Mutex<Option<i32>>,
+    /// The started program is a shell without arguments.
+    shell: bool,
 }
 
 impl PtySession {
@@ -104,6 +107,7 @@ impl PtySession {
             })
             .map_err(|e| format!("open pty: {e}"))?;
 
+        let asked = config.program.is_some();
         let program = match config.program {
             Some(p) => {
                 let env_path = config
@@ -117,6 +121,7 @@ impl PtySession {
             }
             None => default_shell(),
         };
+        let shell = busy::is_shell(asked.then_some(program.as_str()), &config.args);
         let mut cmd = CommandBuilder::new(&program);
         for arg in &config.args {
             cmd.arg(arg);
@@ -177,6 +182,7 @@ impl PtySession {
             alive,
             generation,
             exit: Mutex::new(None),
+            shell,
         })
     }
 
@@ -275,6 +281,21 @@ impl PtySession {
             *cached = Some(status.exit_code() as i32);
         }
         *cached
+    }
+
+    /// True while closing the pane would stop work: a living program, or a shell that runs a
+    /// command. Unknown counts as true. Never blocks on the child.
+    pub fn runs_command(&self, running: &busy::Running) -> bool {
+        let ended = self.exit_code().is_some();
+        let pid = self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_id();
+        let active = pid
+            .filter(|_| self.shell && !ended)
+            .and_then(|pid| running.active(pid, &self.master));
+        busy::busy(self.shell, ended, active)
     }
 
     /// Last `max_lines` lines of history plus screen, oldest first, trailing blanks
