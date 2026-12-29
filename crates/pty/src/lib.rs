@@ -125,6 +125,12 @@ impl PtySession {
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
+        if cfg!(windows) {
+            let prompt = cmd_prompt(&program, &config.args, cmd.iter_full_env_as_str());
+            if let Some(prompt) = prompt {
+                cmd.env("PROMPT", prompt);
+            }
+        }
 
         let child = pair
             .slave
@@ -449,6 +455,23 @@ fn default_shell() -> String {
     {
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
     }
+}
+
+/// The PROMPT that makes an interactive cmd report its folder (OSC 9;9) before showing the usual
+/// `$P$G`. None for other programs, for cmd with arguments and when the user chose a prompt. cmd
+/// hands its own default `$P$G` down to child processes, so that value counts as unset.
+pub fn cmd_prompt<'a>(
+    program: &str,
+    args: &[String],
+    env: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<&'static str> {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let interactive_cmd = args.is_empty()
+        && (name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe"));
+    let chosen = env
+        .into_iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("PROMPT") && !v.eq_ignore_ascii_case("$P$G"));
+    (interactive_cmd && !chosen).then_some(r"$E]9;9;$P$E\$P$G")
 }
 
 /// Reject args cmd.exe would run as syntax when the program is a .bat/.cmd file.
