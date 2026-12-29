@@ -28,7 +28,7 @@ The redraw is now driven by a wake-up signal (pane output, a change in the multi
 
 Idle CPU is about half of what it was, but it is **above the 1 % goal**. In the 2026-12-16 run the cost was in two threads: the main thread (about 20 Mcycles/s) and a thread named `VSyncProvider` (about 12 Mcycles/s). Every tokio worker and PTY thread was close to zero. Reading `gpui_platform_windows` 0.3.0 (`platform.rs:466-516`, `events.rs:1374-1425`), that thread runs for the life of the window and invalidates every window on each vertical blank, so a frame callback runs even when nothing changed. arvine's own code has no animation, cursor blink or next-frame request, and turning off its 2 s tick did not move the floor.
 
-This was read from the dependency's source and has not been patched or re-verified on the current build. The fix belongs upstream in GPUI (demand-driven vsync); arvine carries no fork or local patch.
+This was read from the dependency's source and has not been patched or re-verified on the current build. The fix belongs upstream in GPUI (demand-driven vsync). arvine now builds against a patched copy of GPUI (see `Cargo.toml`), added for its glass effects; whether that copy behaves differently here was not measured.
 
 ## Compared with a regular terminal
 

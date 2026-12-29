@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use arvine_mux::edits::EditContext;
 use arvine_mux::git::list_worktrees;
-use arvine_mux::pane_io::PaneIo;
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{div, prelude::*, px, AnyView, App, Context, KeyDownEvent, MouseButton, Window};
 
@@ -18,6 +18,7 @@ use super::icons;
 use super::pane_io::GuiPaneIo;
 use super::pr_list::PrList;
 use super::ArvineView;
+use crate::edit_review::Message;
 use crate::theme::{Radius, Space, Theme, UiPrefs};
 
 pub(super) struct Wiring {
@@ -79,6 +80,18 @@ pub(super) fn peek_tip(
     }
 }
 
+/// Whether a key goes to Code Peek's deny reason or comment input. A reason takes it wherever it
+/// is, a comment only while its held review is on screen and nothing else has the keyboard.
+fn peek_takes(
+    reason: bool,
+    typing: bool,
+    view: PeekView,
+    held_shown: bool,
+    elsewhere: bool,
+) -> bool {
+    reason || (typing && view == PeekView::Pr && held_shown && !elsewhere)
+}
+
 /// The action picks a held file, so a pull request's file gives way to it.
 fn selects(action: &Action) -> bool {
     matches!(
@@ -88,6 +101,13 @@ fn selects(action: &Action) -> bool {
 }
 
 impl ArvineView {
+    fn pane_io(&self) -> GuiPaneIo {
+        GuiPaneIo {
+            ptys: Arc::clone(&self.ptys),
+            failures: Arc::clone(&self.spawn_failures),
+        }
+    }
+
     /// A prompt that is off screen must not swallow keys. Called from render.
     pub(super) fn sync_pages(&mut self) {
         let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,12 +212,22 @@ impl ArvineView {
                     }
                 }
                 if let Some((pane, text)) = this.wiring.code_peek.finish(done) {
-                    let io = GuiPaneIo {
-                        ptys: Arc::clone(&this.ptys),
-                        failures: Arc::clone(&this.spawn_failures),
-                    };
-                    if let Err(e) = io.send(pane, &text, false) {
+                    if let Err(e) = this.pane_io().paste(pane, &text) {
                         this.wiring.code_peek.status = Some(format!("{e}: {text}"));
+                        // Only the pane of the target is read.
+                        let context = EditContext {
+                            agent: String::new(),
+                            workspace: 0,
+                            pane,
+                        };
+                        let lost = Message {
+                            name: "the held review".to_string(),
+                            text,
+                            to: Ok(context),
+                        };
+                        // The paste has failed already: this keeps the text as unsent.
+                        let messages = &mut this.wiring.edits.messages;
+                        messages.deliver(vec![lost], |_, _| Err(e.clone()));
                     }
                 }
                 cx.notify();
@@ -206,8 +236,8 @@ impl ArvineView {
         .detach();
     }
 
-    /// True if the key was for Code Peek: the deny reason input owns the keyboard, and the Edits
-    /// view has keys of its own.
+    /// True if the key was for Code Peek: an open deny reason or comment input owns the keyboard,
+    /// and the Edits view has keys of its own.
     pub(super) fn peek_key(
         &mut self,
         event: &KeyDownEvent,
@@ -215,17 +245,32 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> bool {
         self.sync_pages();
-        if self.wiring.code_peek.reason.is_none() {
+        self.wiring.code_peek.close_hidden_input();
+        let state = &self.wiring.code_peek;
+        let held_shown = self.wiring.tab.shown()
+            && self.wiring.pr_list.selected.is_none()
+            && state.review_id.is_some_and(|id| {
+                let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.review(id).is_some()
+            });
+        let (reason, typing) = (state.reason.is_some(), state.typing());
+        let (view, elsewhere) = (self.wiring.edits.view, self.typing_elsewhere(event));
+        if !peek_takes(reason, typing, view, held_shown, elsewhere) {
             return self.edits_key(event, cx);
         }
         let ks = &event.keystroke;
-        let (ctrl, alt) = (ks.modifiers.control, ks.modifiers.alt);
-        let action = self
-            .wiring
-            .code_peek
-            .key(&ks.key, ks.key_char.as_deref(), ctrl, alt);
+        // Cmd counts as Ctrl, so a macOS shortcut types nothing.
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let action =
+            self.wiring
+                .code_peek
+                .key(&ks.key, ks.key_char.as_deref(), ctrl, ks.modifiers.alt);
         if let Some(action) = action {
             self.on_peek_action(action, window, cx);
+        }
+        // Held, the key that closed the input must not reach the pane behind.
+        if !self.wiring.code_peek.typing() {
+            self.wiring.edits.closer = Some(ks.key.clone());
         }
         cx.notify();
         true
@@ -257,7 +302,16 @@ impl ArvineView {
             .into_iter()
             .filter(|(id, _)| mgr.take_worktrees_stale(*id))
             .collect();
+        let code_peek = &mut self.wiring.code_peek;
+        let vanished = code_peek.take_vanished(|id| mgr.review(id).is_some());
         drop(mgr);
+        // Comments of a review that ended elsewhere.
+        if !vanished.is_empty() {
+            let io = self.pane_io();
+            let messages = &mut self.wiring.edits.messages;
+            messages.deliver(vanished, |pane, text| io.paste(pane, text));
+            changed = true;
+        }
         for (id, cwd) in stale {
             let manager = Arc::clone(&self.manager);
             self._runtime.spawn_blocking(move || {
@@ -316,6 +370,29 @@ impl ArvineView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_input_gets_the_keys_only_where_it_is_shown() {
+        use PeekView::{Edits, Pr};
+        // A deny reason, any open input, the view, the held review on screen, another input or
+        // overlay with the keyboard.
+        for (reason, typing, view, shown, elsewhere, takes) in [
+            (false, false, Pr, true, false, false),
+            (false, false, Edits, false, false, false),
+            (true, true, Pr, true, false, true),
+            (true, true, Pr, false, false, true),
+            (true, true, Edits, false, false, true),
+            (true, true, Pr, true, true, true),
+            (false, true, Pr, true, false, true),
+            (false, true, Pr, true, true, false),
+            (false, true, Pr, false, false, false),
+            (false, true, Edits, true, false, false),
+            (false, true, Edits, false, false, false),
+        ] {
+            let got = peek_takes(reason, typing, view, shown, elsewhere);
+            assert_eq!(got, takes, "{reason} {typing} {view:?} {shown} {elsewhere}");
+        }
+    }
 
     #[test]
     fn only_actions_on_one_held_file_select_it() {

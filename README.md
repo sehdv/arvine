@@ -4,7 +4,7 @@
 
 Terminal multiplexer for running Claude, Codex and agy side by side, with git worktrees, pull request status, a diff view and a live tool-use feed.
 
-Each workspace holds split panes that run any CLI (Claude Code, Codex, agy or a plain shell), and an opt-in hook logs their tool use. It is written in Rust on [GPUI](https://crates.io/crates/gpui), with no embedded browser.
+Each workspace holds split panes that run any CLI (Claude Code, Codex, agy or a plain shell), and an opt-in hook logs their tool use. It is written in Rust on [GPUI](https://crates.io/crates/gpui), built from a [patched copy](https://github.com/sehdv/vi-gpui), with no embedded browser.
 
 Account switching, credential handling and API failover are not part of this app; they live in the separate tool `zen` (a Windows command-line tool that pools Claude Code logins and shows usage with `zen status`; see its README for setup).
 
@@ -15,18 +15,19 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 ## What it does
 
 - **Workspaces and panes**: vertical workspaces in a sidebar, each with split panes. Split right adds a full-height column; split down stacks panes inside a column, at most 3 per column. Drag the dividers to resize (double-click a divider to reset it), zoom one pane to the full canvas, or hide everything else in zen mode.
-- **Overview panel**: a floating panel with sections for Worktrees, Pull Requests (each lists its changed files; hover one to peek at its diff, read through `gh`) and the barn, and a link to any pending review. Rest the pointer at the window's right edge to reveal it.
+- **Overview panel**: a floating panel with sections for Worktrees, Pull Requests (each lists its changed files; hover one to peek at its diff, read through `gh`) and the barn, and a list of panes (click one to focus it). Rest the pointer at the window's right edge to reveal it.
 - **Worktree manager**: create an isolated git worktree workspace, list the repository's worktrees, open one or remove one. New worktrees are made from the app menu. Each pane is matched to the worktree its current directory is in, and a worktree's tooltip in the list shows its path and the agents in it.
 - **Pull requests**: the open pull requests of the active workspace's repository, each with its check state (passing, failing, pending or none) and draft flag; click one to open it in the browser. This needs GitHub's command-line tool installed and signed in.
-- **Git diff**: live branch and `+insertions / -deletions` counters in the sidebar, and a diff view of changed files with a button that shows a file in your file explorer. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the workspace and its git status in step with where the shell actually is.
+- **Git diff**: live branch and `+insertions / -deletions` counters in the sidebar, and a diff view of changed files, each with a file type icon and a button that shows a file in your file explorer. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the workspace and its git status in step with where the shell actually is.
 - **Agent activity**: a per-workspace barn, the hook-fed log of tool use. Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for the CLI.
 - **Sidebar status**: a pulsing ring around each workspace logo shows, most urgent first, that a pane needs input (amber), a review is waiting (purple), a pane finished (green) or a pane is working (blue); no ring means idle. The tooltip says the state in words, and the sidebar counts the agents running (claude, codex, agy).
 - **Pane pages**: when pane columns overflow the window, dots at the bottom of the canvas jump between pages.
-- **View and review**: the View button at the bottom left picks the appearance (Dark by default, Light, or Auto to follow the system), surface material and opacity; the app menu's Review entry picks the [Code Peek](#code-peek-review-gate) mode.
+- **View and review**: the View button at the bottom left opens View Settings, a searchable window. Its pages set the look (Appearance: Dark by default, Light or Auto to follow the system, surface material and opacity), the review mode and opening the next file by itself (Review) and whether cleared sessions are kept (Edit history), and list the shortcuts (Keyboard). The app menu's Review entry also picks the [Code Peek](#code-peek-review-gate) mode: No review, Light review or Heavy review.
+- **Command palette**: `Ctrl+Shift+P` fuzzy-searches commands, workspaces and panes.
 - **Image paste**: pasting when the clipboard holds an image and no text saves it as a PNG in the system temp directory and types its path into the pane.
 - **Tool-use feed and gate**: an opt-in hook posts every tool call an agent makes to the barn, with credentials redacted (see [Tool-use feed](#tool-use-feed)), and `arvine hook --gate` lets your own command allow or deny a call (see [Gate](#gate)).
 - **Scriptable**: a loopback IPC server and the CLI below let any shell or agent create workspaces, split and close panes, rename workspaces and read pane output.
-- **Terminal comfort**: mouse selection with word and line clicks, wheel scrolling of pane history, a right-click menu, clickable links, bracketed paste, and broadcast input to every pane in a workspace.
+- **Terminal comfort**: mouse selection with word and line clicks that holds the picture still, wheel scrolling of pane history, a right-click menu, clickable links, bracketed paste, and broadcast input to every pane in a workspace.
 - **Look**: black and neutral grey or warm off-white, with an optional frosted-glass window (`Ctrl+Shift+T`, remembered in `$ARVINE_HOME/ui.json`), window controls in the title bar and hover tooltips.
 
 ### Mouse
@@ -41,19 +42,21 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 | Double-click a workspace in the sidebar | Rename it |
 | Drag a divider between panes | Resize the split |
 
+While text is selected the pane's picture stands still, even as the program prints; the pane header says **Paused** while output waits. The program keeps running and its output is kept. Copying, typing, pasting, a click, scrolling the history or Clear Selection ends the selection.
+
 A clipboard image is pasted as a file path (see **Image paste** above).
 
-Pasting wraps the text in `ESC[200~ … ESC[201~` only in panes whose program turned on bracketed-paste mode, and strips any marker sequences from the pasted text first. Other panes receive the text unchanged.
+Pasting wraps the text in `ESC[200~ … ESC[201~` only in panes whose program turned on bracketed-paste mode, and strips any marker sequences from the pasted text first. In other panes each line break is sent as Enter, so a shell runs each complete line.
 
 ## Code Peek review gate
 
-Code Peek lets you look over an agent's commit or pull request merge before it runs. Pick the review mode under Review in the app menu. It is off (No) by default.
+Code Peek lets you look over an agent's commit or pull request merge before it runs. Pick the review mode under Review in the app menu or in View Settings. It is off (No review) by default.
 
 | Mode | Held for review |
 |---|---|
-| No | nothing |
-| Light | `gh pr merge` |
-| Heavy | `git commit` and `gh pr merge` |
+| No review | nothing |
+| Light review | `gh pr merge` |
+| Heavy review | `git commit` and `gh pr merge` |
 
 At start the app puts `git` and `gh` shims in `$ARVINE_HOME/shims` and puts that folder first on each pane's `PATH`. A held command prints `arvine: Review #N queued` and exits 75 and **has NOT executed**. Open the review in the [Code Peek workspace](#code-peek-workspace), compare each file, and approve or deny it. A command that would be held but reads its message from stdin (`-F -` and the like) is refused up front; use `-m` (`--body` for `gh`) or a message file.
 
@@ -63,7 +66,17 @@ At start the app puts `git` and `gh` shims in `$ARVINE_HOME/shims` and puts that
 
 ### Code Peek workspace
 
-`Ctrl+Shift+R`, the app menu, the command palette or a review link in the Overview panel opens it, with its own sidebar button; the button's `x` removes it. It lists the pending reviews and the selected review's files (added, modified, deleted or renamed, with their verdict), and shows the selected file old and new side by side, read-only, with wrapped lines. **Accept all** approves every file that has no verdict yet. A file shows at most 2000 rows and 20000 characters per line, and says when it is cut. A pull request whose commits are not in the local repository shows only the lines around each change, read through `gh pr diff`. While it is shown, typing and pane shortcuts do not reach any terminal; selecting a workspace leaves it.
+`Ctrl+Shift+R`, the app menu, the command palette or the status bar button opens it on the agents' edits (**Edits**); **PR** switches to pull requests and held reviews. Once opened it has its own sidebar button; the button's `x` removes it. PR lists the pending reviews and the selected review's files (added, modified, deleted or renamed, with their verdict), and shows a held review's selected file old and new side by side, read-only, with wrapped lines. **Accept all** approves every file that has no verdict yet. A held review's file shows at most 2000 rows and 20000 characters per line, and says when it is cut. A pull request whose commits are not in the local repository shows only the lines around each change, read through `gh pr diff`. While it is shown, typing and pane shortcuts do not reach any terminal; selecting a workspace leaves it.
+
+**Edits** holds what Claude Code's `Edit`, `Write`, `MultiEdit` and `NotebookEdit` tools change. It needs the [arvine-feed plugin](#tool-use-feed) and Claude Code running in an arvine pane; changes made by shell commands, or by Codex and agy, do not appear.
+
+- Each changed file waits under **Pending**. **Accept** keeps it; **Reject** puts back the content from before the edit and keeps the proposal. A file over 10 MiB cannot be rejected.
+- If the file changed in the meantime, nothing is written: you can compare, cancel or go ahead anyway. A forced Reject or Re-apply keeps a copy of what it replaces.
+- **Review all** shows every pending file in one scroll. **Accepted** files can be reverted to pending and **Rejected** ones re-applied. **Clear session** moves the log to **History**, or deletes it when history is off.
+- The originals and proposals are stored on disk, unredacted, under `$ARVINE_HOME/review` and `$ARVINE_HOME/history`.
+
+A text diff of an agent's edit or a pull request file has two views: **Changes only**, the first one, and **Whole file**, every line of the new file in one column with removed lines in red above their replacements. The open button on a file row shows that file whole at its first change, also from Review All; press it again for the changes.
+You can comment on a line, removed ones too: on a pending edit in Whole file, and in a held review's diff. Comments go with your **Accept** or **Reject** of an edit, or with **Approve** or **Deny** once a whole held review is decided, as text into the input of the agent's pane, not submitted: press Enter there to send it. A plain shell gets the text at its prompt and runs nothing. If the pane is closed or its program has ended, the edit is from before the last start, or the file or review is no longer waiting, the message stays above the diff with **Copy** and **Dismiss**. Comments are kept in memory only.
 
 **This is a workflow aid, not a security boundary.** Git and `gh` aliases (such as `git ci`) pass through, and so does anything that calls the real program by its full path or changes `PATH`. With the app not running, commands run as usual.
 
@@ -79,13 +92,16 @@ At start the app puts `git` and `gh` shims in `$ARVINE_HOME/shims` and puts that
 | `Ctrl+Shift+R` | Open or focus the Code Peek workspace |
 | `Ctrl+Shift+B` | Toggle the Barn page of the Overview panel |
 | `Ctrl+Shift+P` | Open fuzzy Command Palette |
-| `Ctrl+Shift+S` | Toggle Broadcast Sync Input (type into all panes at once) |
+| `Ctrl+Shift+S` | Toggle Broadcast Sync Input (type into all panes of the workspace at once) |
 | `Ctrl+Shift+Z` | Toggle Zen Focus Mode |
 | `Ctrl+Shift+T` | Toggle frosted/transparent glass mode |
 | `Shift+PageUp` / `PageDown` | Scroll active terminal history |
 | `Ctrl+Shift+C` | Copy the selection, or the whole buffer when nothing is selected |
 | `Ctrl+Shift+Y` | Paste clipboard into active terminal |
 | `Shift+Insert` | Paste clipboard into active terminal |
+| `Ctrl+Enter` / `Ctrl+Backspace` | In Code Peek's Edits: accept / reject the selected pending file |
+
+In a comment or a denial reason, `Enter` saves the comment or sends the denial, `Esc` cancels and `Ctrl+Backspace` deletes a word. `Ctrl+C` goes to the program, also with text selected.
 
 `Ctrl+Shift+V` is not used for paste because terminals send it to other tools and Windows utilities such as PowerToys Advanced Paste take it system-wide. Paste with `Ctrl+Shift+Y`, `Shift+Insert`, the right-click menu, or `Ctrl+Space` then `v`.
 
@@ -169,9 +185,9 @@ Tiers (`--tools`, fixed by the registration):
 
 `pane_run`, `pane_send` and `pane_close` let an agent start other agents in new panes and talk to them.
 
-- `pane_run {program, prompt?}`: splits a new pane and runs an allowlisted program in it. `program` must equal the name (first word) of an `--allow` entry. The arguments are the entry's fixed prefix, plus `prompt` as exactly one argument if the entry contains the `{prompt}` token. No shell is involved, so a prompt can never add flags or commands. A prompt that starts with `-` is refused, because the program would read it as an option.
-- `pane_send {pane_id, text, enter?}`: types text into a pane. Only descendants of the calling pane are accepted. Text is at most 8192 bytes, is redacted, has ESC and other control bytes (except newline and tab) stripped, and is sent as a bracketed paste. Enter is pressed only if `enter` is true.
-- `pane_close {pane_id}`: closes a pane the caller spawned.
+- `pane_run {program, prompt?, direction?, from_pane?}`: splits a new pane and runs an allowlisted program in it. `direction` is `right` (default) or `down`; `from_pane` is the pane to split: the calling one (default) or one it launched. `program` must equal the name (first word) of an `--allow` entry. The arguments are the entry's fixed prefix, plus `prompt` as exactly one argument if the entry contains the `{prompt}` token. No shell is involved, so a prompt can never add flags or commands. A prompt that starts with `-` is refused, because the program would read it as an option.
+- `pane_send {pane, text, enter?}`: types text into a pane. Only descendants of the calling pane are accepted. Text is at most 8192 bytes, is redacted, has ESC and other control bytes (except newline and tab) stripped, and is sent as a bracketed paste. Enter is pressed only if `enter` is true.
+- `pane_close {pane}`: closes a pane the caller spawned.
 
 Allowlist entries, one `--allow` each:
 
@@ -258,6 +274,7 @@ Non-goals: an embedded browser, multiplayer or remote collaboration, and saving 
 ## Development
 
 ```bash
+node scripts/lint-commits.mjs --range main..HEAD  # Push gate: Conventional Commits headers
 node scripts/gate-secrets.mjs  # Push gate: no leaked secret in the commits being pushed
 node scripts/gate-files.mjs    # Push gate: each changed file lints clean (rustfmt --check, node --check, JSON parse)
 node scripts/lint-commit-tests.mjs --range main..HEAD  # Push gate: code commits carry tests
