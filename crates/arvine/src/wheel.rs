@@ -9,6 +9,12 @@ pub enum WheelDelta {
 
 const PIXELS_PER_LINE: f32 = 16.0;
 
+/// True when a wheel step is mostly vertical, ties included: it belongs to the terminal under
+/// the pointer. Any other step is left to what scrolls sideways around it.
+pub fn vertical_step(delta_x: f32, delta_y: f32) -> bool {
+    delta_y != 0.0 && delta_y.abs() >= delta_x.abs()
+}
+
 /// Scrollback lines to move for one wheel event. Positive scrolls up into history,
 /// negative back toward live output. Full-screen apps (alternate screen) own the wheel,
 /// so nothing moves.
