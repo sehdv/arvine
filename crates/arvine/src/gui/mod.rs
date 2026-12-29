@@ -809,11 +809,11 @@ impl ArvineView {
         }
     }
 
-    fn write_active_pty(&self, data: &[u8]) {
+    fn write_active_pty(&mut self, data: &[u8]) {
         self.write_active_pty_each(|_| data.to_vec());
     }
 
-    pub(super) fn write_active_pty_each(&self, make: impl Fn(&PtySession) -> Vec<u8>) {
+    pub(super) fn write_active_pty_each(&mut self, make: impl Fn(&PtySession) -> Vec<u8>) {
         if self.wiring.tab.shown() {
             return; // keys, pastes and drops never reach a hidden terminal
         }
@@ -832,11 +832,12 @@ impl ArvineView {
         };
 
         if !targets.is_empty() {
+            let messages = &mut self.wiring.edits.messages;
             let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
             for pane_id in targets {
                 if let Some(session) = ptys.get(&pane_id) {
                     session.scroll_to_bottom();
-                    let _ = session.write_input(&make(session));
+                    messages.write(pane_id, &make(session), |b| session.write_input(b));
                 }
             }
         }
