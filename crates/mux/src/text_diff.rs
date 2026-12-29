@@ -64,6 +64,21 @@ pub enum RowAt {
     },
 }
 
+/// The line of a pair a whole-file row shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Old,
+    New,
+}
+
+/// A row of the whole file in one column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WholeRow {
+    /// Index for [`TextDiff::pair`].
+    pub pair: usize,
+    pub side: Side,
+}
+
 #[derive(Debug)]
 pub struct TextDiff {
     pub added: usize,
@@ -196,6 +211,31 @@ impl TextDiff {
                 id += 1;
             }
             start = end;
+        }
+        rows
+    }
+
+    /// The whole file in one column: every new line in order, and the removed
+    /// lines of a changed block together above the lines that replace them.
+    pub fn whole(&self) -> Vec<WholeRow> {
+        let changed = |row: &Row| matches!(row, Row::Pair { changed: true, .. });
+        let mut rows = Vec::new();
+        let mut start = 0;
+        for run in self.all.chunk_by(|a, b| changed(a) == changed(b)) {
+            // An unchanged pair has the same line on both sides: only the new one shows.
+            for side in [Side::Old, Side::New] {
+                rows.extend((start..).zip(run).filter_map(|(pair, row)| {
+                    let Row::Pair { old, new, changed } = row else {
+                        return None;
+                    };
+                    let shown = match side {
+                        Side::Old => *changed && old.is_some(),
+                        Side::New => new.is_some(),
+                    };
+                    shown.then_some(WholeRow { pair, side })
+                }));
+            }
+            start += run.len();
         }
         rows
     }
