@@ -181,6 +181,8 @@ impl WorkspaceManager {
                     layout,
                     panes,
                     git: None,
+                    git_unreadable: false,
+                    git_cwd: None,
                     worktrees: Vec::new(),
                     prs: Vec::new(),
                     prs_error: None,
