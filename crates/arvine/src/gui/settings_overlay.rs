@@ -325,7 +325,7 @@ impl ArvineView {
                     this.open_peek(cx);
                 }),
             )
-            .child(icons::code_peek(14.0))
+            .child(icons::code_peek(14.0, t))
             .child("Code Peek")
             .when(pending > 0, |el| {
                 el.child(div().text_color(t.text_muted()).child(pending.to_string()))

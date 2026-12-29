@@ -876,7 +876,7 @@ impl ArvineView {
                 .justify_center()
                 .tooltip(tip(t, "Code Peek".to_string()))
                 .on_mouse_down(MouseButton::Left, open)
-                .child(icons::code_peek(20.))
+                .child(icons::code_peek(20., t))
                 .children(pending.map(|n| {
                     div()
                         .absolute()
@@ -896,7 +896,7 @@ impl ArvineView {
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        .child(sidebar_tile(t).child(icons::code_peek(16.)))
+                        .child(sidebar_tile(t).child(icons::code_peek(16., t)))
                         .child("Code Peek"),
                 )
                 .children(pending.map(|n| {
