@@ -1,5 +1,6 @@
 mod approval;
 mod canvas;
+mod closing;
 mod code_peek;
 mod code_peek_diff;
 mod code_peek_view;
@@ -320,6 +321,7 @@ impl ArvineView {
             _runtime: runtime,
         };
         view.eye_look_around(cx);
+        closing::ask_before_close(window, cx);
         view
     }
 
@@ -701,43 +703,6 @@ impl ArvineView {
         }
     }
 
-    pub(super) fn close_workspace_by_id(
-        &mut self,
-        ws_id: WorkspaceId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = mgr.close_workspace(ws_id);
-        drop(mgr);
-        self.poll_dirty_events();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
-    pub(super) fn close_pane_or_workspace(
-        &mut self,
-        ws_id: WorkspaceId,
-        pane_id: PaneId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let is_last = mgr
-            .workspace(ws_id)
-            .map(|w| w.panes.len() <= 1)
-            .unwrap_or(false);
-        if is_last {
-            let _ = mgr.close_workspace(ws_id);
-        } else {
-            let _ = mgr.close_pane(ws_id, pane_id);
-        }
-        drop(mgr);
-        self.poll_dirty_events();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
     pub(super) fn jump_next_unread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wiring.tab.leave();
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -915,6 +880,9 @@ impl ArvineView {
     ) {
         if self.approval_key(event, window, cx) {
             return; // a pending agent launch captures every key
+        }
+        if self.closing_key(event, window, cx) {
+            return; // so does the question before closing
         }
         // Behind the settings window a half-typed reason or name waits, and gets no keys.
         if !self.show_view_settings && self.peek_key(event, window, cx) {
@@ -1458,6 +1426,7 @@ impl Render for ArvineView {
         if let Some(menu) = self.render_context_menu(cx) {
             root = root.child(menu);
         }
+        root = root.children(self.render_closing_overlay(cx));
         if let Some(overlay) = self.render_approval_overlay() {
             root = root.child(overlay);
         }
