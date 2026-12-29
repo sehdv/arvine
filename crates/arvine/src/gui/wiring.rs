@@ -19,6 +19,7 @@ use super::pane_io::GuiPaneIo;
 use super::pr_list::PrList;
 use super::ArvineView;
 use crate::edit_review::Message;
+use crate::session::Saver;
 use crate::theme::{Radius, Space, Theme, UiPrefs};
 
 pub(super) struct Wiring {
@@ -28,6 +29,7 @@ pub(super) struct Wiring {
     pub pr_list: PrList,
     /// Reviews already announced.
     seen_reviews: HashSet<u64>,
+    pub saver: Saver,
 }
 
 impl Wiring {
@@ -38,6 +40,7 @@ impl Wiring {
             edits: Edits::new(home, prefs),
             pr_list: PrList::default(),
             seen_reviews: HashSet::new(),
+            saver: Saver::default(),
         }
     }
 

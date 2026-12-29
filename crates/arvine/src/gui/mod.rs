@@ -28,6 +28,7 @@ mod ring;
 mod settings_overlay;
 mod settings_rows;
 mod sheen;
+mod startup;
 mod terminal_element;
 mod tooltips;
 pub mod whole_file;
@@ -141,7 +142,6 @@ pub(super) struct ArvineView {
 
 impl ArvineView {
     fn new(home: PathBuf, prefs: UiPrefs, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -149,33 +149,10 @@ impl ArvineView {
                 .expect("build tokio runtime"),
         );
 
-        let mut mgr = WorkspaceManager::new();
-        let ws_name = cwd
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("workspace")
-            .to_string();
-        let (ws_id, pane_id) = mgr.create_workspace(ws_name, cwd.clone());
+        let (mut mgr, ptys) = startup::start(&home);
         mgr.set_review_mode(prefs.review_mode);
-        if let Ok(git) = inspect_git(&cwd) {
-            mgr.set_workspace_git(ws_id, &cwd, git);
-        }
-
-        let mut ptys = BTreeMap::new();
-        let env = pane_env(&home, Some(&ws_id.to_string()), Some(&pane_id.to_string()));
-        if let Ok(session) = PtySession::spawn(PtyConfig {
-            cwd,
-            cols: 110,
-            rows: 32,
-            env,
-            wake: Some(mgr.wake()),
-            ..Default::default()
-        }) {
-            ptys.insert(pane_id, session);
-        }
-
         let wake = mgr.wake();
-        let git_last = Some((ws_id, Instant::now()));
+        let git_last = mgr.active_workspace_id().map(|id| (id, Instant::now()));
         let manager = Arc::new(Mutex::new(mgr));
         let ptys = Arc::new(Mutex::new(ptys));
 
@@ -238,6 +215,7 @@ impl ArvineView {
                 if this.last_activity.values().any(recent) {
                     cx.notify();
                 }
+                this.save_layout();
                 tick_wake.notify();
             });
             if ticked.is_err() {
@@ -319,6 +297,8 @@ impl ArvineView {
             _ipc: ipc,
             _runtime: runtime,
         };
+        view.poll_dirty_events();
+        startup::save_on_quit(view.home.clone(), Arc::clone(&view.manager), cx);
         view.eye_look_around(cx);
         view
     }
