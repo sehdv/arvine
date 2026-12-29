@@ -25,6 +25,7 @@ pub mod refresh;
 pub mod rename;
 pub mod resize;
 pub mod selection;
+pub mod session;
 pub mod shell_init;
 pub mod shim;
 pub mod shortcuts;
