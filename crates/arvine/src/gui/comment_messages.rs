@@ -33,7 +33,8 @@ enum Which {
     Sent,
 }
 
-/// Comment messages still on screen. An unsent one leaves only by its Dismiss.
+/// Comment messages still on screen. An unsent one leaves only by its Dismiss; the sent one also
+/// leaves once Enter reaches its pane.
 #[derive(Debug, Default)]
 pub(super) struct Messages {
     /// Oldest first.
@@ -68,6 +69,19 @@ impl Messages {
 
     fn dismiss_sent(&mut self) {
         self.sent = None;
+    }
+
+    /// Writes `bytes` to `pane`. One Enter that got there submits the comments pasted into it.
+    pub(super) fn write(
+        &mut self,
+        pane: PaneId,
+        bytes: &[u8],
+        write: impl FnOnce(&[u8]) -> Result<(), String>,
+    ) {
+        let entered = write(bytes).is_ok() && bytes == b"\r";
+        if entered && self.sent.as_ref().is_some_and(|m| m.pane == pane) {
+            self.dismiss_sent();
+        }
     }
 
     /// Each line with a message: what it says and the text its Copy takes.
@@ -272,6 +286,106 @@ mod tests {
         messages.dismiss_sent();
         assert_eq!(sent(&messages), None);
         assert_eq!(unsent(&messages), [("a", "x"), ("d", "z")]);
+    }
+
+    /// Writes each entry to its pane, then returns what reached the panes.
+    fn write(messages: &mut Messages, to: &[(PaneId, &[u8])]) -> Vec<(PaneId, Vec<u8>)> {
+        let mut written = Vec::new();
+        for &(pane, bytes) in to {
+            messages.write(pane, bytes, |b| {
+                written.push((pane, b.to_vec()));
+                Ok(())
+            });
+        }
+        written
+    }
+
+    #[test]
+    fn only_one_enter_in_the_sent_pane_drops_the_sent_message() {
+        let pasted = |text| crate::paste::paste_bytes(text, true);
+        let kept: [&[u8]; 9] = [
+            b"",
+            b"a",
+            b"\n",
+            b"\r\n",
+            b"\r\r",
+            b"a\r",
+            b"a\rb",
+            b"\x1b[13;2u",
+            b"\x1b\r",
+        ];
+        let mut cases: Vec<(PaneId, Vec<u8>, bool)> =
+            kept.iter().map(|b| (2, b.to_vec(), true)).collect();
+        cases.extend([
+            (2, vec![0], true),
+            (2, b"\r".to_vec(), false),
+            (3, b"\r".to_vec(), true),
+        ]);
+        cases.extend(["\r", "\n", "a\nb"].map(|text| (2, pasted(text), true)));
+        // Without bracketed paste a lone line break reaches the pane as an Enter.
+        cases.push((2, crate::paste::paste_bytes("\n", false), false));
+        for (pane, bytes, keeps) in cases {
+            let mut messages = Messages::default();
+            deliver(&mut messages, &[("u", Err("x")), ("s", Ok(2))], &[]);
+            let written = write(&mut messages, &[(pane, &bytes)]);
+            assert_eq!(written, [(pane, bytes.clone())]);
+            assert_eq!(
+                sent(&messages),
+                keeps.then_some(("s", 2)),
+                "{pane} {bytes:?}"
+            );
+            assert_eq!(unsent(&messages), [("u", "x")], "{pane} {bytes:?}");
+        }
+    }
+
+    #[test]
+    fn of_all_short_pastes_only_a_lone_unbracketed_line_break_drops_it() {
+        let parts = ["", "a", " ", "é", "\r", "\n", "\t", "\u{1b}", "\u{1b}[201~"];
+        let mut run = 0;
+        for text in parts
+            .iter()
+            .flat_map(|a| parts.iter().map(move |b| format!("{a}{b}")))
+        {
+            for bracketed in [false, true] {
+                let mut messages = Messages::default();
+                deliver(&mut messages, &[("s", Ok(2))], &[]);
+                let bytes = crate::paste::paste_bytes(&text, bracketed);
+                write(&mut messages, &[(2, &bytes)]);
+                let enter = !bracketed && ["\r", "\n", "\r\n"].contains(&text.as_str());
+                assert_eq!(sent(&messages).is_none(), enter, "{text:?} {bracketed}");
+                run += 1;
+            }
+        }
+        assert_eq!(run, 162);
+    }
+
+    #[test]
+    fn every_pane_of_synced_input_counts() {
+        let cases: [(&[PaneId], bool); 5] = [
+            (&[2, 3, 4], false),
+            (&[1, 2, 3], false),
+            (&[0, 1, 2], false),
+            (&[1, 3, 4], true),
+            (&[], true),
+        ];
+        for (panes, keeps) in cases {
+            let mut messages = Messages::default();
+            deliver(&mut messages, &[("s", Ok(2))], &[]);
+            let to: Vec<(PaneId, &[u8])> = panes.iter().map(|&p| (p, &b"\r"[..])).collect();
+            assert_eq!(write(&mut messages, &to).len(), panes.len());
+            assert_eq!(sent(&messages), keeps.then_some(("s", 2)), "{panes:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_write_and_an_older_pane_keep_the_sent_message() {
+        let mut messages = Messages::default();
+        write(&mut messages, &[(1, b"\r")]);
+        assert_eq!(sent(&messages), None);
+        deliver(&mut messages, &[("a", Ok(1)), ("b", Ok(2))], &[]);
+        messages.write(2, b"\r", |_| Err("gone".to_string()));
+        write(&mut messages, &[(1, b"\r")]);
+        assert_eq!(sent(&messages), Some(("b", 2)));
     }
 
     #[test]

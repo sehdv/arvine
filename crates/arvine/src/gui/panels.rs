@@ -1,8 +1,10 @@
+use std::time::Duration;
+
 use arvine_mux::flatten_line;
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{
     canvas, div, point, prelude::*, px, turns, Context, Div, MouseButton, MouseDownEvent,
-    PathBuilder, Transformation,
+    PathBuilder, Transformation, Window,
 };
 
 use super::sheen::sheen;
@@ -12,6 +14,27 @@ use crate::gui::{feed_view, icons, ArvineView};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
+
+/// How long the pointer stays over the collapsed strip before the sidebar opens.
+const HOVER_REST: Duration = Duration::from_millis(300);
+
+#[derive(Debug, PartialEq)]
+enum HoverStep {
+    Keep,
+    Start,
+    Cancel,
+    Close,
+}
+
+/// `over` means the strip while the sidebar is shut and all of it once open.
+fn hover_step(open: bool, waiting: bool, over: bool, allowed: bool) -> HoverStep {
+    match (open, over && allowed) {
+        (true, false) => HoverStep::Close,
+        (false, true) if !waiting => HoverStep::Start,
+        (false, false) if waiting => HoverStep::Cancel,
+        _ => HoverStep::Keep,
+    }
+}
 
 /// Detailed layered-glass vector icon for the bottom-bar View settings button.
 pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement {
@@ -663,6 +686,49 @@ impl ArvineView {
             .into_any_element()
     }
 
+    fn may_hover_open(&self) -> bool {
+        !self.zen_mode
+            && !self.show_sidebar
+            && !self.show_view_settings
+            && !self.show_menu
+            && !self.show_palette
+            && !self.dragging_opacity
+    }
+
+    /// Opens the sidebar after a rest over the strip and closes it at once.
+    pub(super) fn hover_sidebar(
+        &mut self,
+        over: bool,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A held button (a drag) never opens it but leaves an open one alone.
+        let allowed = self.may_hover_open() && (self.sidebar_hover || !held);
+        let waiting = self.sidebar_rest.is_some();
+        match hover_step(self.sidebar_hover, waiting, over, allowed) {
+            HoverStep::Keep => {}
+            HoverStep::Cancel => self.sidebar_rest = None,
+            HoverStep::Close => {
+                self.sidebar_hover = false;
+                cx.notify();
+            }
+            HoverStep::Start => {
+                self.sidebar_rest = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(HOVER_REST).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.sidebar_rest = None;
+                        // A keyboard overlay or leaving the window sends no move.
+                        if window.is_window_hovered() && this.may_hover_open() {
+                            this.sidebar_hover = true;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
+    }
+
     pub(super) fn render_compact_sidebar(
         &self,
         workspaces: &[Workspace],
@@ -683,6 +749,11 @@ impl ArvineView {
             .items_center()
             .py(Space::sm())
             .gap(Space::xs())
+            // A press waits again from its release, so the icon stays under it.
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.sidebar_rest = None))
+            .capture_any_mouse_up(
+                cx.listener(|this, _, window, cx| this.hover_sidebar(true, false, window, cx)),
+            )
             .child(sheen(px(0.), t.light))
             .child(
                 div()
@@ -768,7 +839,7 @@ impl ArvineView {
 
 #[cfg(test)]
 mod tests {
-    use super::{palette_heading, workspace_initials, workspaces_label};
+    use super::{hover_step, palette_heading, workspace_initials, workspaces_label, HoverStep};
     use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 
     #[test]
@@ -856,6 +927,64 @@ mod tests {
             let heading = palette_heading("", previous, &entry.action);
             assert_eq!(heading, (idx == 0).then_some("Commands"), "{}", entry.title);
             previous = Some(&entry.action);
+        }
+    }
+
+    #[test]
+    fn the_sidebar_waits_before_it_opens_and_closes_at_once() {
+        use HoverStep::{Cancel, Close, Keep, Start};
+        // open, waiting, over, allowed
+        for (state, want, case) in [
+            ([false, false, true, true], Start, "enter the strip"),
+            ([false, true, true, true], Keep, "move within the strip"),
+            ([false, true, false, true], Cancel, "leave early"),
+            (
+                [false, true, true, false],
+                Cancel,
+                "overlay, zen or a held button",
+            ),
+            ([false, false, false, true], Keep, "at rest elsewhere"),
+            (
+                [false, false, true, false],
+                Keep,
+                "not allowed over the strip",
+            ),
+            ([false, false, false, false], Keep, "not allowed elsewhere"),
+            (
+                [false, true, false, false],
+                Cancel,
+                "leave as an overlay opens",
+            ),
+            (
+                [true, false, true, true],
+                Keep,
+                "move within the open sidebar",
+            ),
+            ([true, false, false, true], Close, "leave the open sidebar"),
+            (
+                [true, false, true, false],
+                Close,
+                "overlay over the open sidebar",
+            ),
+            ([true, false, false, false], Close, "leave under an overlay"),
+        ] {
+            let [open, waiting, over, allowed] = state;
+            assert_eq!(hover_step(open, waiting, over, allowed), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn every_hover_state_obeys_the_rules() {
+        for bits in 0..16u8 {
+            let [open, waiting, over, allowed] = [1, 2, 4, 8].map(|bit| bits & bit != 0);
+            let step = hover_step(open, waiting, over, allowed);
+            let here = over && allowed;
+            let want_close = open && !here;
+            let want_start = !open && here && !waiting;
+            let want_cancel = !open && !here && waiting;
+            assert_eq!(step == HoverStep::Close, want_close, "{bits:04b}");
+            assert_eq!(step == HoverStep::Start, want_start, "{bits:04b}");
+            assert_eq!(step == HoverStep::Cancel, want_cancel, "{bits:04b}");
         }
     }
 

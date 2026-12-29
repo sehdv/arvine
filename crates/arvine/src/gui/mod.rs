@@ -98,6 +98,7 @@ pub(super) struct ArvineView {
     show_review_flyout: bool,
     pub(super) show_sidebar: bool,
     sidebar_hover: bool,
+    sidebar_rest: Option<gpui::Task<()>>,
     pub(super) show_view_settings: bool,
     settings_page: settings_rows::Page,
     settings_query: String,
@@ -276,6 +277,7 @@ impl ArvineView {
             show_review_flyout: false,
             show_sidebar: false,
             sidebar_hover: false,
+            sidebar_rest: None,
             show_view_settings: false,
             settings_page: settings_rows::Page::Appearance,
             settings_query: String::new(),
@@ -790,11 +792,11 @@ impl ArvineView {
         }
     }
 
-    fn write_active_pty(&self, data: &[u8]) {
+    fn write_active_pty(&mut self, data: &[u8]) {
         self.write_active_pty_each(|_| data.to_vec());
     }
 
-    pub(super) fn write_active_pty_each(&self, make: impl Fn(&PtySession) -> Vec<u8>) {
+    pub(super) fn write_active_pty_each(&mut self, make: impl Fn(&PtySession) -> Vec<u8>) {
         if self.wiring.tab.shown() {
             return; // keys, pastes and drops never reach a hidden terminal
         }
@@ -813,11 +815,12 @@ impl ArvineView {
         };
 
         if !targets.is_empty() {
+            let messages = &mut self.wiring.edits.messages;
             let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
             for pane_id in targets {
                 if let Some(session) = ptys.get(&pane_id) {
                     session.scroll_to_bottom();
-                    let _ = session.write_input(&make(session));
+                    messages.write(pane_id, &make(session), |b| session.write_input(b));
                 }
             }
         }
@@ -1355,20 +1358,13 @@ impl Render for ArvineView {
                 let vp = window.viewport_size();
                 let bottom_edge = f32::from(vp.height) - STATUS_BAR_PX;
                 let in_band = y >= MENUBAR_PX && y <= bottom_edge;
-                if !this.zen_mode && !this.show_sidebar && !overlay_open {
-                    let next_hover = if this.sidebar_hover {
-                        in_band && (0.0..=SIDEBAR_W_PX).contains(&x)
-                    } else {
-                        in_band && (0.0..=SIDEBAR_COMPACT_W_PX).contains(&x)
-                    };
-                    if next_hover != this.sidebar_hover {
-                        this.sidebar_hover = next_hover;
-                        cx.notify();
-                    }
-                } else if this.sidebar_hover {
-                    this.sidebar_hover = false;
-                    cx.notify();
-                }
+                let edge = if this.sidebar_hover {
+                    SIDEBAR_W_PX
+                } else {
+                    SIDEBAR_COMPACT_W_PX
+                };
+                let over = in_band && (0.0..=edge).contains(&x);
+                this.hover_sidebar(over, ev.pressed_button.is_some(), window, cx);
                 if this.wiring.code_peek.reason.is_some() {
                     // Typing a deny reason: the panel stays.
                 } else if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
@@ -1461,6 +1457,7 @@ pub fn launch_gui(home: PathBuf) -> Result<(), String> {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             window_background: initial_bg,
                             titlebar: Some(TitlebarOptions {
+                                title: Some("Arvine".into()),
                                 appears_transparent: true,
                                 ..Default::default()
                             }),

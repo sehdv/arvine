@@ -18,7 +18,7 @@ use crate::context_menu::{menu_entries, MenuAction};
 use crate::links::link_at;
 use crate::selection::{char_at_col, select_all, word_range, Pos, Selection};
 use crate::theme::{Radius, Space, Theme};
-use crate::wheel::{wheel_to_lines, WheelDelta};
+use crate::wheel::{vertical_step, wheel_to_lines, WheelDelta};
 
 #[derive(Default)]
 pub(super) struct MouseState {
@@ -161,15 +161,24 @@ pub(super) fn wire_pane_mouse(
 }
 
 impl ArvineView {
-    /// Wheel over a pane scrolls that pane's history (ignored while modal overlays are open).
+    /// A vertical wheel step over a pane scrolls that pane's history (not while modal overlays
+    /// are open) and never reaches the row of panes. A sideways step is the row's.
     pub(super) fn wheel_pane(&mut self, pid: PaneId, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let (x, y, delta) = match ev.delta {
+            ScrollDelta::Lines(p) => (p.x, p.y, WheelDelta::Lines(p.y)),
+            ScrollDelta::Pixels(p) => (
+                f32::from(p.x),
+                f32::from(p.y),
+                WheelDelta::Pixels(f32::from(p.y)),
+            ),
+        };
+        if !vertical_step(x, y) {
+            return;
+        }
+        cx.stop_propagation();
         if self.show_palette || self.show_menu || self.show_view_settings {
             return;
         }
-        let delta = match ev.delta {
-            ScrollDelta::Lines(p) => WheelDelta::Lines(p.y),
-            ScrollDelta::Pixels(p) => WheelDelta::Pixels(f32::from(p.y)),
-        };
         let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = ptys.get(&pid) else {
             return;
