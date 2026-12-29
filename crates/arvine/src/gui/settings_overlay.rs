@@ -69,11 +69,7 @@ fn toggle(t: Theme, id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
                 .w(px(14.))
                 .h(px(14.))
                 .rounded(Radius::pill())
-                .bg(if on {
-                    gpui::white().into()
-                } else {
-                    t.text_muted()
-                }),
+                .bg(if on { t.on_accent() } else { t.text_muted() }),
         )
 }
 
@@ -517,7 +513,8 @@ impl ArvineView {
                         .bg(if filled { t.icon() } else { t.border() }),
                 )
         });
-        // Drawn over the steps and centred on its own, taking no width from them.
+        // Drawn over the steps and centred on its own, taking no width from them. Two colours,
+        // as no one colour stands out on both the filled and the empty steps.
         let knob = div()
             .absolute()
             .top(px(4.))
@@ -525,7 +522,9 @@ impl ArvineView {
             .ml(px(-6.))
             .size(px(12.))
             .rounded(Radius::pill())
-            .bg(t.text_primary());
+            .bg(t.text_primary())
+            .border_2()
+            .border_color(t.on_accent());
         // Heard by the window, not by an element: the settings window blocks the root's
         // listeners, and a drag goes on past the track and past the window.
         let view = cx.entity();
@@ -1045,8 +1044,13 @@ mod tests {
         };
         let table = [
             ("fn toggle(", "enum WindowKey", "if on { t.icon() }"),
-            ("fn toggle(", "enum WindowKey", "gpui::white()"),
+            (
+                "fn toggle(",
+                "enum WindowKey",
+                ".bg(if on { t.on_accent() } else { t.text_muted() })",
+            ),
             ("let filled =", "fn render_view_settings", "t.icon()"),
+            ("let knob =", "let view =", ".border_color(t.on_accent())"),
             ("fn view_section(", "fn control(", ".text_size(px(13.))"),
             ("let pages =", "let title =", ".text_size(px(13.))"),
             (
@@ -1061,9 +1065,10 @@ mod tests {
         }
     }
 
-    /// The white knob of a switch that is on, against its orange track.
+    /// The knob of a switch that is on against its track, and the slider knob against the
+    /// steps under it: its ring on the filled ones, its core on the empty ones.
     #[test]
-    fn the_knob_stands_out_on_the_orange_track() {
+    fn the_knobs_stand_out_on_their_tracks() {
         let luminance = |c: gpui::Rgba| {
             let lin = |v: f32| {
                 if v <= 0.04045 {
@@ -1077,8 +1082,17 @@ mod tests {
         for light in [false, true] {
             let mut t = Theme::from_prefs(Default::default());
             t.light = light;
-            let ratio = 1.05 / (luminance(t.icon()) + 0.05);
-            assert!(ratio >= 3.0, "light {light}: {ratio}");
+            let table = [
+                ("on knob", t.on_accent(), t.icon()),
+                ("ring on filled", t.on_accent(), t.icon()),
+                ("core on empty", t.text_primary(), t.border()),
+                ("core in ring", t.text_primary(), t.on_accent()),
+            ];
+            for (what, a, b) in table {
+                let (a, b) = (luminance(a), luminance(b));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 3.0, "{what}, light {light}: {ratio}");
+            }
         }
     }
 
