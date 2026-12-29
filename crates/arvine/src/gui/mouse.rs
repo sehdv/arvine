@@ -1,6 +1,11 @@
 //! Mouse input glue for terminal panes. Pure logic lives in the sibling modules.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
+use arvine_pty::ScreenSnapshot;
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful, Window,
@@ -24,9 +29,71 @@ pub(super) struct MouseState {
     pub bounds: Grids,
     /// Link under the pointer: pane, row and char index.
     hover: Option<(PaneId, usize, usize)>,
+    /// When a selection was last copied, or the copy key repeated after it.
+    copied: Option<Instant>,
 }
 
 impl MouseState {
+    /// The pane whose picture must not be replaced: the one with the selection, caret included.
+    /// A selection whose picture is gone, hidden or of another size ends here, so its rows can
+    /// never point into a newer picture. So does a finished one that covers no visible character.
+    pub fn held(
+        &mut self,
+        shown: &[PaneId],
+        pictures: &BTreeMap<PaneId, (u64, Arc<ScreenSnapshot>)>,
+        sizes: &BTreeMap<PaneId, (u16, u16)>,
+    ) -> Option<PaneId> {
+        let (pid, sel) = self.selection?;
+        let fits = shown.contains(&pid)
+            && pictures.get(&pid).is_some_and(|(_, s)| {
+                sizes.get(&pid).is_none_or(|&size| size == (s.cols, s.rows))
+                    && (self.dragging || covers_text(sel, &s.lines))
+            });
+        if !fits {
+            self.selection = None;
+            self.dragging = false;
+        }
+        fits.then_some(pid)
+    }
+
+    /// Copying ends the selection. Its text, read from the held picture, when there is any.
+    fn take_copy(
+        &mut self,
+        pictures: &BTreeMap<PaneId, (u64, Arc<ScreenSnapshot>)>,
+    ) -> Option<String> {
+        self.dragging = false;
+        let (pid, sel) = self.selection.take()?;
+        let (_, snap) = pictures.get(&pid)?;
+        Some(sel.extract(&snap.lines, &snap.wrapped))
+            .filter(|text| !text.is_empty())
+            .inspect(|_| self.copied = Some(Instant::now()))
+    }
+
+    /// True right after a selection was copied: a repeated or held copy key must not replace
+    /// that text with the whole buffer. Each repeat starts the two seconds anew.
+    fn copied_again(&mut self, now: Instant) -> bool {
+        let again = self
+            .copied
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(2));
+        self.copied = again.then_some(now);
+        again
+    }
+
+    /// A drag whose release never arrived: the pointer moves without the left button.
+    fn missed_release(&self, pressed: Option<MouseButton>) -> bool {
+        self.dragging && pressed != Some(MouseButton::Left)
+    }
+
+    /// End the drag and drop a caret; true when one was dropped.
+    fn release(&mut self) -> bool {
+        self.dragging = false;
+        let caret = self.selection.is_some_and(|(_, s)| s.caret);
+        if caret {
+            self.selection = None;
+        }
+        caret
+    }
+
     /// Highlighted row when it holds the selection or the hovered link.
     pub fn row_highlight(
         &self,
@@ -47,6 +114,14 @@ impl MouseState {
             .map(|l| (l.start, l.end));
         (sel.is_some() || link.is_some()).then(|| highlight_segments(line, sel, link, t))
     }
+}
+
+/// True when the highlight of `sel` holds a character that is not whitespace.
+fn covers_text(sel: Selection, lines: &[String]) -> bool {
+    lines.iter().enumerate().any(|(row, line)| {
+        sel.row_span(row, line.chars().count())
+            .is_some_and(|(a, b)| line.chars().take(b).skip(a).any(|c| !c.is_whitespace()))
+    })
 }
 
 /// Attach every mouse handler a terminal pane needs to its scroll area.
@@ -178,6 +253,9 @@ impl ArvineView {
 
     /// Focus follows the mouse; never during a divider drag or a selection.
     pub(super) fn mouse_move(&mut self, pid: PaneId, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.mouse.missed_release(ev.pressed_button) {
+            self.mouse_up_left(cx);
+        }
         let selecting = self.mouse.dragging || ev.pressed_button.is_some();
         let active = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,11 +289,9 @@ impl ArvineView {
     }
 
     pub(super) fn mouse_up_left(&mut self, cx: &mut Context<Self>) {
-        self.mouse.dragging = false;
-        if self.mouse.selection.is_some_and(|(_, s)| s.caret) {
-            self.mouse.selection = None;
-            cx.notify();
-        }
+        self.mouse.release();
+        // The next render lets a pane with a mark over no text go.
+        cx.notify();
     }
 
     fn link_at_pos(&self, pid: PaneId, pos: Pos) -> Option<crate::links::Link> {
@@ -247,25 +323,21 @@ impl ArvineView {
         cx.notify();
     }
 
-    /// Copy the selection to the clipboard; false when nothing is selected.
-    fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
-        let Some((pid, sel)) = self.mouse.selection else {
+    /// Copy the selection to the clipboard and end it; false when there was no text to copy.
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let text = self.mouse.take_copy(&self.cached_snapshots);
+        cx.notify();
+        let Some(text) = text else {
             return false;
         };
-        let Some((_, snap)) = self.cached_snapshots.get(&pid) else {
-            return false;
-        };
-        let text = sel.extract(&snap.lines, &snap.wrapped);
-        if text.is_empty() {
-            return false;
-        }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
     }
 
     /// Ctrl+Shift+C: the selection if there is one, otherwise the whole buffer as before.
-    pub(super) fn copy_selection_or_buffer(&self, cx: &mut Context<Self>) {
-        if !self.copy_selection(cx) {
+    pub(super) fn copy_selection_or_buffer(&mut self, cx: &mut Context<Self>) {
+        let repeat = self.mouse.copied_again(Instant::now());
+        if !self.copy_selection(cx) && !repeat {
             self.copy_active_buffer(cx);
         }
     }
@@ -403,5 +475,280 @@ impl ArvineView {
                 .child(panel)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture of pane 1 or 2, always 80x24.
+    fn picture(pid: PaneId) -> (PaneId, (u64, Arc<ScreenSnapshot>)) {
+        let snap = ScreenSnapshot {
+            cols: 80,
+            rows: 24,
+            lines: Vec::new(),
+            styled_lines: Vec::new(),
+            wrapped: Vec::new(),
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            scrollback_offset: 0,
+            alive: true,
+        };
+        (pid, (0, Arc::new(snap)))
+    }
+
+    /// Pane 1 with these rows.
+    fn pictures(rows: &[&str]) -> BTreeMap<PaneId, (u64, Arc<ScreenSnapshot>)> {
+        let (pid, (g, mut snap)) = picture(1);
+        let snap_mut = Arc::make_mut(&mut snap);
+        snap_mut.lines = rows.iter().map(|r| r.to_string()).collect();
+        snap_mut.wrapped = vec![false; rows.len()];
+        BTreeMap::from([(pid, (g, snap))])
+    }
+
+    fn row_mark(row: usize, last_col: usize) -> Selection {
+        Selection::span(Pos { row, col: 0 }, Pos { row, col: last_col })
+    }
+
+    #[test]
+    fn copying_ends_the_selection_and_gives_the_held_text() {
+        let pictures = pictures(&["marked text", "      "]);
+        let caret = Selection::caret(Pos { row: 0, col: 2 });
+        // name, selection, copied text
+        let cases = [
+            ("mark", Some((1, row_mark(0, 5))), Some("marked")),
+            ("mark of blanks", Some((1, row_mark(1, 3))), None),
+            ("caret", Some((1, caret)), None),
+            ("no selection", None, None),
+            ("no picture", Some((2, row_mark(0, 5))), None),
+        ];
+        for (name, selection, copied) in cases {
+            for dragging in [false, true] {
+                let mut mouse = MouseState {
+                    selection,
+                    dragging,
+                    ..MouseState::default()
+                };
+                assert_eq!(mouse.take_copy(&pictures).as_deref(), copied, "{name}");
+                assert_eq!(mouse.selection, None, "{name}");
+                assert!(!mouse.dragging, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_copy_that_gave_text_is_remembered() {
+        let pictures = pictures(&["marked text", "      "]);
+        // name, selection, remembered
+        let cases = [
+            ("mark", Some((1, row_mark(0, 5))), true),
+            ("mark of blanks", Some((1, row_mark(1, 3))), false),
+            ("no selection", None, false),
+            ("no picture", Some((2, row_mark(0, 5))), false),
+        ];
+        for (name, selection, remembered) in cases {
+            let mut mouse = MouseState {
+                selection,
+                ..MouseState::default()
+            };
+            mouse.take_copy(&pictures);
+            assert_eq!(mouse.copied.is_some(), remembered, "{name}");
+            assert_eq!(mouse.copied_again(Instant::now()), remembered, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_copy_key_repeats_for_two_seconds_after_a_copied_selection() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        // name, copied, pressed at, repeat
+        let cases = [
+            ("nothing copied", None, 0, false),
+            ("same moment", Some(0), 0, true),
+            ("shortly after", Some(0), 1900, true),
+            ("last moment", Some(0), 1999, true),
+            ("two seconds later", Some(0), 2000, false),
+            ("much later", Some(0), 60_000, false),
+        ];
+        for (name, copied, pressed, repeat) in cases {
+            let mut mouse = MouseState {
+                copied: copied.map(at),
+                ..MouseState::default()
+            };
+            assert_eq!(mouse.copied_again(at(pressed)), repeat, "{name}");
+            assert_eq!(mouse.copied, repeat.then(|| at(pressed)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_held_copy_key_never_gets_through() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut mouse = MouseState {
+            copied: Some(base),
+            ..MouseState::default()
+        };
+        for ms in (500..=10_000).step_by(30) {
+            assert!(mouse.copied_again(at(ms)), "held for {ms} ms");
+        }
+        // The last press of the loop was at 9980 ms.
+        assert!(!mouse.copied_again(at(11_980)));
+        assert!(!mouse.copied_again(at(11_981)));
+    }
+
+    #[test]
+    fn a_move_without_the_left_button_ends_a_drag_as_a_release_does() {
+        let mark = Some((1, row_mark(0, 5)));
+        let caret = Some((1, Selection::caret(Pos { row: 0, col: 2 })));
+        let left = Some(MouseButton::Left);
+        let right = Some(MouseButton::Right);
+        // name, selection, dragging, button held during the move, missed, selection after
+        let cases = [
+            ("mark", mark, true, None, true, mark),
+            ("caret", caret, true, None, true, None),
+            ("mark, other button", mark, true, right, true, mark),
+            ("caret, other button", caret, true, right, true, None),
+            ("no selection left", None, true, None, true, None),
+            ("no drag", mark, false, None, false, mark),
+            ("no drag, no selection", None, false, None, false, None),
+            ("mark, still down", mark, true, left, false, mark),
+            ("caret, still down", caret, true, left, false, caret),
+        ];
+        for (name, selection, dragging, button, missed, after) in cases {
+            let mut mouse = MouseState {
+                selection,
+                dragging,
+                ..MouseState::default()
+            };
+            assert_eq!(mouse.missed_release(button), missed, "{name}");
+            if missed {
+                assert_eq!(mouse.release(), after != selection, "{name}");
+            }
+            assert_eq!(mouse.selection, after, "{name}");
+            assert_eq!(mouse.dragging, dragging && !missed, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_finished_mark_without_visible_text_holds_nothing() {
+        let rows = ["ab cd", "", "   ", "日本 語", "", "  ", "end"];
+        let span = |(row, col): (usize, usize), (to_row, to_col): (usize, usize)| {
+            Selection::span(
+                Pos { row, col },
+                Pos {
+                    row: to_row,
+                    col: to_col,
+                },
+            )
+        };
+        // name, rows of the picture, selection, covers text
+        let cases: [(&str, &[&str], Selection, bool); 14] = [
+            ("word", &rows, span((0, 0), (0, 1)), true),
+            ("one character", &rows, span((0, 4), (0, 4)), true),
+            ("blank between words", &rows, span((0, 2), (0, 2)), false),
+            ("blank and the next word", &rows, span((0, 2), (0, 3)), true),
+            ("empty row", &rows, span((1, 0), (1, 0)), false),
+            ("right of a row's end", &rows, span((0, 5), (0, 40)), false),
+            (
+                "only the last row has text",
+                &rows,
+                span((4, 0), (6, 0)),
+                true,
+            ),
+            (
+                "dragged upwards onto text",
+                &rows,
+                span((2, 1), (0, 4)),
+                true,
+            ),
+            ("several blank rows", &rows, span((4, 0), (5, 1)), false),
+            (
+                "every row of an empty picture",
+                &[],
+                span((0, 0), (23, 79)),
+                false,
+            ),
+            ("wide character", &rows, span((3, 1), (3, 1)), true),
+            ("last wide character", &rows, span((3, 3), (3, 3)), true),
+            (
+                "blank between wide characters",
+                &rows,
+                span((3, 2), (3, 2)),
+                false,
+            ),
+            (
+                "caret on text",
+                &rows,
+                Selection::caret(Pos { row: 0, col: 0 }),
+                false,
+            ),
+        ];
+        for (name, rows, sel, text) in cases {
+            for dragging in [true, false] {
+                let mut mouse = MouseState {
+                    selection: Some((1, sel)),
+                    dragging,
+                    ..MouseState::default()
+                };
+                let holds = dragging || text;
+                let held = mouse.held(&[1], &pictures(rows), &BTreeMap::new());
+                assert_eq!(held, holds.then_some(1), "{name}, dragging {dragging}");
+                assert_eq!(mouse.selection, holds.then_some((1, sel)), "{name}");
+                assert_eq!(mouse.dragging, dragging, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_selection_on_a_shown_picture_of_the_right_size_holds() {
+        let at = Pos { row: 3, col: 4 };
+        let caret = Some(Selection::caret(at));
+        let marked = Some(Selection::span(Pos { row: 0, col: 0 }, at));
+        let fit = Some((80, 24));
+        // name, selection in pane 1, shown, pictured, size of pane 1, holds
+        type Case<'a> = (
+            &'a str,
+            Option<Selection>,
+            &'a [PaneId],
+            &'a [PaneId],
+            Option<(u16, u16)>,
+            bool,
+        );
+        let cases: [Case; 10] = [
+            ("no selection", None, &[1], &[1], fit, false),
+            ("caret", caret, &[1], &[1], fit, true),
+            ("marked text", marked, &[1], &[1], fit, true),
+            ("pane not shown", marked, &[2], &[1, 2], fit, false),
+            ("no picture", marked, &[1], &[2], fit, false),
+            ("other cols", marked, &[1], &[1], Some((81, 24)), false),
+            ("other rows", caret, &[1], &[1], Some((80, 23)), false),
+            ("no size entry", marked, &[1], &[1], None, true),
+            (
+                "another pane shown too",
+                marked,
+                &[2, 1],
+                &[1, 2],
+                fit,
+                true,
+            ),
+            ("nothing shown", caret, &[], &[], fit, false),
+        ];
+        for (name, sel, shown, pictured, size, holds) in cases {
+            let mut mouse = MouseState {
+                selection: sel.map(|s| (1, s)),
+                dragging: true,
+                ..MouseState::default()
+            };
+            let pictures = pictured.iter().map(|&p| picture(p)).collect();
+            let sizes = size.map(|s| (1, s)).into_iter().collect();
+            let held = mouse.held(shown, &pictures, &sizes);
+            assert_eq!(held, holds.then_some(1), "{name}");
+            let kept = sel.filter(|_| holds).map(|s| (1, s));
+            assert_eq!(mouse.selection, kept, "{name}");
+            // Without a selection there is nothing to end.
+            assert_eq!(mouse.dragging, holds || sel.is_none(), "{name}");
+        }
     }
 }
