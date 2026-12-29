@@ -10,6 +10,7 @@ use arvine_mux::git::list_worktrees;
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{div, prelude::*, px, AnyView, App, Context, KeyDownEvent, MouseButton, Window};
 
+use super::closing;
 use super::code_peek::{self, run_job, Action, CodePeekState, Done, Job, PeekTab};
 use super::diff_view::{DiffLineKind, ParsedDiffLine};
 use super::edits::{Edits, Opened, PeekView};
@@ -26,6 +27,8 @@ pub(super) struct Wiring {
     pub tab: PeekTab,
     pub edits: Edits,
     pub pr_list: PrList,
+    /// The open question before closing.
+    pub close_ask: Option<closing::Ask>,
     /// Reviews already announced.
     seen_reviews: HashSet<u64>,
 }
@@ -37,6 +40,7 @@ impl Wiring {
             tab: PeekTab::default(),
             edits: Edits::new(home, prefs),
             pr_list: PrList::default(),
+            close_ask: None,
             seen_reviews: HashSet::new(),
         }
     }

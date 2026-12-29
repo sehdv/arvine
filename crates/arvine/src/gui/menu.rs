@@ -2,6 +2,7 @@ use arvine_mux::review::ReviewMode;
 use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
+use super::closing::Close;
 use super::sheen::{scroll_sheen, sheen};
 use crate::gui::eye_mark::{a_mark, watching_mark};
 use crate::gui::icons;
@@ -169,7 +170,7 @@ impl ArvineView {
             MenuItem::CodePeek => self.open_peek(cx),
             MenuItem::Barn => self.open_overview_section(Section::Barn, cx),
             MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),
-            MenuItem::Quit => cx.quit(),
+            MenuItem::Quit => self.close_or_ask(Close::Quit, window, cx),
         }
         self.worktree_input = None;
         self.show_menu = menu_after(self.show_menu, MenuEvent::ItemActivated);
@@ -530,11 +531,11 @@ impl ArvineView {
                                 })
                             })
                             .when(!os.native_hit_test(), |el| {
-                                el.on_click(move |_, window, _| match c.area {
+                                el.on_click(cx.listener(move |this, _, window, cx| match c.area {
                                     WindowControlArea::Min => window.minimize_window(),
                                     WindowControlArea::Max => window.zoom_window(),
-                                    _ => window.remove_window(),
-                                })
+                                    _ => this.close_or_ask(Close::Window, window, cx),
+                                }))
                             })
                             .child(shape)
                     })),
