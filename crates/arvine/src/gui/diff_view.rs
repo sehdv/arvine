@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::wiring::{changed_lines, peek_tip};
-use arvine_mux::git::{repo_toplevel, CheckState};
+use arvine_mux::git::{repo_toplevel, CheckState, GitSummary};
 use arvine_mux::workspace::Workspace;
 use gpui::{div, prelude::*, px, Context, Div, MouseButton, Stateful};
 
@@ -288,6 +288,27 @@ pub(super) fn render_diff_line(t: Theme, line: ParsedDiffLine, wrap: bool) -> gp
     .into_any_element()
 }
 
+/// The branch chip, then the title and text of the card shown when no change is listed.
+/// Without git state there is no branch, and nothing is claimed to be clean.
+pub fn drawer_note(git: Option<&GitSummary>) -> (Option<String>, &'static str, String) {
+    let Some(git) = git else {
+        let text = "Git could not read a repository in this folder.".to_string();
+        return (None, "No readable git repository", text);
+    };
+    let branch = git.branch.clone();
+    let branch = branch.unwrap_or_else(|| "detached HEAD".to_string());
+    let text = format!("No modified or staged changes on {branch}.");
+    (Some(branch), "Working tree clean", text)
+}
+
+/// What `drawer_note` would claim is not known until git has answered for the workspace's folder:
+/// then this is shown in its place.
+pub fn waiting_note(ws: Option<&Workspace>) -> Option<(Option<String>, &'static str, String)> {
+    let ws = ws.filter(|w| w.git.is_none() && !w.git_unreadable)?;
+    let text = "Waiting for git's answer for this folder.".to_string();
+    Some((ws.worktree_branch.clone(), "Reading git", text))
+}
+
 impl ArvineView {
     pub(super) fn render_diff_drawer(
         &self,
@@ -299,10 +320,15 @@ impl ArvineView {
         let prs = active_ws.map(|w| w.prs.clone()).unwrap_or_default();
         let prs_error = active_ws.and_then(|w| w.prs_error.as_deref());
         let ws_cwd = active_ws.map(|w| w.cwd.clone());
-        let branch = git
-            .and_then(|g| g.branch.clone())
-            .or_else(|| active_ws.and_then(|w| w.worktree_branch.clone()))
-            .unwrap_or_else(|| "local".to_string());
+        let (branch, clean_title, clean_text) =
+            waiting_note(active_ws).unwrap_or_else(|| drawer_note(git));
+        // Without a repository there is nothing to switch to: only the card is shown.
+        let repo = git.is_some();
+        let tab = if repo {
+            self.diff_tab
+        } else {
+            DiffTab::Changes
+        };
         let files = git.map(|g| g.files.clone()).unwrap_or_default();
         let total_ins = git.map_or(0, |g| g.insertions);
         let total_del = git.map_or(0, |g| g.deletions);
@@ -365,7 +391,7 @@ impl ArvineView {
                             .gap(Space::xs())
                             .child(icons::icon(icons::DIFF, 14., t.icon()))
                             .child(div().text_sm().text_color(t.text_primary()).child("Git Diff"))
-                            .child(
+                            .when_some(branch, |el, branch| el.child(
                                 div()
                                     .px(px(6.))
                                     .py(px(1.))
@@ -379,8 +405,8 @@ impl ArvineView {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(icons::icon(icons::BRANCH, 12., t.icon()))
-                                    .child(branch.clone()),
-                            )
+                                    .child(branch),
+                            ))
                             .when(total_ins > 0 || total_del > 0, |el| {
                                 el.child(
                                     div()
@@ -394,7 +420,7 @@ impl ArvineView {
                                 )
                             }),
                     )
-                    .child(
+                    .when(repo, |row| row.child(
                         div()
                             .flex()
                             .flex_row()
@@ -462,9 +488,9 @@ impl ArvineView {
                                     .child(icons::icon(icons::PULL_REQUEST, 12., t.icon()))
                                     .child(format!("PRs ({})", prs.len())),
                             ),
-                    ),
+                    ))
             )
-            .when(self.diff_tab == DiffTab::PullRequests, |el| {
+            .when(tab == DiffTab::PullRequests, |el| {
                 el.when(prs.is_empty(), |box_el| {
                     box_el.child(
                         div()
@@ -559,7 +585,7 @@ impl ArvineView {
                         )
                 }))
             })
-            .when(self.diff_tab == DiffTab::Changes, |el| el
+            .when(tab == DiffTab::Changes, |el| el
             .when(total_ins > 0 || total_del > 0, |el| {
                 el.child(
                     div()
@@ -589,11 +615,11 @@ impl ArvineView {
                         .flex()
                         .flex_col()
                         .gap(Space::xs())
-                        .child(div().text_color(t.text_primary()).child("Working tree clean"))
+                        .child(div().text_color(t.text_primary()).child(clean_title))
                         .child(
                             div()
                                 .text_color(t.text_muted())
-                                .child(format!("No modified or staged changes on {branch}.")),
+                                .child(clean_text),
                         ),
                 )
             })
