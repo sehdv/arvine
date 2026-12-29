@@ -317,7 +317,8 @@ impl ArvineView {
         }
 
         // a non-keep-open launch that has exited falls back to a plain shell
-        for (ws, pid) in Self::exited_launches(&mgr, &ptys) {
+        let exited = Self::exited_launches(&mgr, &ptys);
+        for (ws, pid) in exited {
             ptys.remove(&pid);
             self.last_pty_gens.remove(&pid);
             self.last_pty_sizes.remove(&pid);
