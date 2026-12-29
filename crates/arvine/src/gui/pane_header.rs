@@ -1,13 +1,14 @@
 //! Pane header bar: status dot, title, badges and the pane action buttons.
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
-use gpui::{div, prelude::*, px, Context, MouseButton, Rgba};
+use gpui::{div, prelude::*, px, Context, Div, MouseButton, Rgba};
 
 use super::icons;
 use super::overview::OverviewPage;
 use super::tooltips;
 use super::ArvineView;
+use crate::selection::Selection;
 use crate::terminal_input::AppShortcut;
-use crate::theme::{Radius, Space};
+use crate::theme::{Radius, Space, Theme};
 
 pub(super) const HEADER_PX: f32 = 30.0;
 
@@ -18,6 +19,31 @@ pub(super) struct HeaderInfo {
     pub scrollback: usize,
     pub is_zoomed: bool,
     pub diff: Option<(usize, usize)>,
+}
+
+/// Whether output waits behind marked text: the newest generation is past the shown picture's.
+fn paused(
+    pid: PaneId,
+    selection: Option<(PaneId, Selection)>,
+    shown: Option<u64>,
+    newest: Option<u64>,
+) -> bool {
+    selection.is_some_and(|(p, s)| p == pid && !s.caret)
+        && shown
+            .zip(newest)
+            .is_some_and(|(shown, newest)| newest > shown)
+}
+
+fn pill(t: Theme) -> Div {
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(Radius::pill())
+        .bg(t.bg_card_active())
+        .border_1()
+        .border_color(t.border_focus())
+        .text_color(t.text_primary())
+        .cursor_pointer()
 }
 
 impl ArvineView {
@@ -37,6 +63,12 @@ impl ArvineView {
             is_zoomed,
             diff,
         } = info;
+        let paused = paused(
+            pid,
+            self.mouse.selection,
+            self.cached_snapshots.get(&pid).map(|(g, _)| *g),
+            self.last_pty_gens.get(&pid).copied(),
+        );
         div()
             .h(px(HEADER_PX))
             .px(Space::sm())
@@ -107,21 +139,35 @@ impl ArvineView {
                                 }),
                         )
                     })
+                    .when(paused, |el| {
+                        el.child(
+                            pill(t)
+                                .id(("pane-paused", pid))
+                                .tooltip(tooltips::tip(
+                                    t,
+                                    "Text is selected. Copy it or press a key to go on."
+                                        .to_string(),
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.mouse.selection = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Paused"),
+                        )
+                    })
                     .when(scrollback > 0, |el| {
                         el.child(
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(Radius::pill())
-                                .bg(t.bg_card_active())
-                                .border_1()
-                                .border_color(t.border_focus())
-                                .text_color(t.text_primary())
-                                .cursor_pointer()
+                            pill(t)
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
+                                        // A held picture would not move.
+                                        this.mouse.selection = None;
                                         let ptys =
                                             this.ptys.lock().unwrap_or_else(|e| e.into_inner());
                                         if let Some(s) = ptys.get(&pid) {
@@ -238,5 +284,44 @@ impl ArvineView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::selection::Pos;
+
+    #[test]
+    fn only_new_output_behind_marked_text_pauses_its_pane() {
+        let at = Pos { row: 3, col: 4 };
+        let caret = Some((1, Selection::caret(at)));
+        let here = Some((1, Selection::span(Pos { row: 0, col: 0 }, at)));
+        let other = Some((2, Selection::span(Pos { row: 0, col: 0 }, at)));
+        // shown generation, newest generation, whether marked text here pauses
+        let generations = [
+            (Some(5), Some(4), false),
+            (Some(5), Some(5), false),
+            (Some(5), Some(6), true),
+            (Some(0), Some(u64::MAX), true),
+            (None, Some(6), false),
+            (Some(5), None, false),
+            (None, None, false),
+        ];
+        for (shown, newest, waits) in generations {
+            let cases = [
+                ("no selection", None, false),
+                ("caret", caret, false),
+                ("mark here", here, waits),
+                ("mark in another pane", other, false),
+            ];
+            for (name, selection, expected) in cases {
+                assert_eq!(
+                    paused(1, selection, shown, newest),
+                    expected,
+                    "{name}, shown {shown:?}, newest {newest:?}"
+                );
+            }
+        }
     }
 }

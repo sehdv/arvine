@@ -3,11 +3,12 @@ use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
 use super::sheen::{scroll_sheen, sheen};
+use crate::gui::eye_mark::{a_mark, watching_mark};
 use crate::gui::icons;
 use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Section};
-use crate::gui::panels::render_arvine_mark;
 use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
 use crate::gui::ArvineView;
+use crate::logo::REST;
 use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
 use crate::shortcuts::{label as chord_label, long_label};
 use crate::terminal_input::AppShortcut;
@@ -286,18 +287,27 @@ impl ArvineView {
                             .flex_row()
                             .items_center()
                             .gap(Space::xs())
-                            .tooltip(tip_for(t, "Menu".to_string()))
                             .bg(if self.show_menu {
                                 t.bg_card_active()
                             } else {
                                 t.bg_menubar()
                             })
                             .cursor_pointer()
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.eye_look_around(cx);
+                                }
+                            }))
+                            // The open menu's layer closes it before the toggle below runs, so
+                            // the toggle goes from the state the press met.
+                            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                                this.menu_at_press = this.show_menu;
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.show_menu =
-                                        menu_after(this.show_menu, MenuEvent::TriggerClick);
+                                        menu_after(this.menu_at_press, MenuEvent::TriggerClick);
                                     this.show_review_flyout = false;
                                     this.worktree_input = None;
                                     cx.notify();
@@ -310,7 +320,12 @@ impl ArvineView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(render_arvine_mark(t.text_primary())),
+                                    .child(watching_mark(
+                                        self.eye.eye(),
+                                        t.text_primary(),
+                                        cx.listener(Self::eye_click),
+                                        cx.listener(Self::eye_follow),
+                                    )),
                             ),
                     )
                     .child(div().w(px(1.)).h(px(16.)).mx(Space::xs()).bg(t.border()))
@@ -580,7 +595,7 @@ impl ArvineView {
                             .flex_row()
                             .items_center()
                             .gap(Space::sm())
-                            .child(render_arvine_mark(t.text_primary()))
+                            .child(a_mark(REST, t.text_primary()))
                             .child(
                                 div()
                                     .text_xs()

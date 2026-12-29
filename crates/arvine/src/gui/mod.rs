@@ -8,6 +8,7 @@ mod diff_view;
 mod edits;
 mod edits_diff;
 mod edits_rail;
+pub mod eye_mark;
 pub mod feed_view;
 mod icons;
 mod menu;
@@ -91,6 +92,7 @@ pub(super) struct ArvineView {
     pub(super) worktree_creating: bool,
     pub(super) show_palette: bool,
     pub(super) show_menu: bool,
+    menu_at_press: bool,
     show_review_flyout: bool,
     pub(super) show_sidebar: bool,
     sidebar_hover: bool,
@@ -130,6 +132,7 @@ pub(super) struct ArvineView {
     approvals: Arc<Approvals>,
     approval_seen: Option<(u64, Instant)>,
     wiring: wiring::Wiring,
+    eye: eye_mark::EyeMark,
     _ipc: Option<IpcServer>,
     _runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -241,7 +244,8 @@ impl ArvineView {
         })
         .detach();
 
-        cx.observe_window_activation(window, |this, window, _cx| {
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.eye_window_active(window.is_window_active(), cx);
             if window.is_window_active() {
                 this.git_focus_gained = true;
                 this.wake.notify();
@@ -249,7 +253,7 @@ impl ArvineView {
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             wiring: wiring::Wiring::new(&home, prefs),
             home,
             manager,
@@ -269,6 +273,7 @@ impl ArvineView {
             worktree_creating: false,
             show_palette: false,
             show_menu: false,
+            menu_at_press: false,
             show_review_flyout: false,
             show_sidebar: false,
             sidebar_hover: false,
@@ -308,9 +313,12 @@ impl ArvineView {
             last_pty_sizes: BTreeMap::new(),
             approvals,
             approval_seen: None,
+            eye: Default::default(),
             _ipc: ipc,
             _runtime: runtime,
-        }
+        };
+        view.eye_look_around(cx);
+        view
     }
 
     fn poll_dirty_events(&mut self) -> bool {
@@ -337,6 +345,7 @@ impl ArvineView {
         for (ws, pid) in exited {
             ptys.remove(&pid);
             self.last_pty_gens.remove(&pid);
+            self.last_pty_sizes.remove(&pid);
             self.cached_snapshots.remove(&pid);
             let _ = mgr.clear_pane_launch(ws, pid);
             dirty = true;
@@ -517,8 +526,13 @@ impl ArvineView {
     fn refresh_active_snapshots(&mut self, active_pane_ids: &[PaneId]) {
         self.cached_snapshots
             .retain(|pid, _| active_pane_ids.contains(pid));
+        let held = self.mouse.held(
+            active_pane_ids,
+            &self.cached_snapshots,
+            &self.last_pty_sizes,
+        );
         let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
-        for &pid in active_pane_ids {
+        for &pid in active_pane_ids.iter().filter(|p| held != Some(**p)) {
             if let Some(session) = ptys.get(&pid) {
                 let g = session.generation();
                 let up_to_date = self
@@ -665,6 +679,7 @@ impl ArvineView {
                 }
             }
         }
+        self.mouse.selection = None;
         cx.notify();
     }
 
@@ -772,21 +787,7 @@ impl ArvineView {
             }
             PaletteAction::NextUnread => self.jump_next_unread(window, cx),
             PaletteAction::CopyBuffer => self.run_shortcut(AppShortcut::CopyBuffer, window, cx),
-            PaletteAction::ScrollBottom => {
-                let active_pane = {
-                    let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                    mgr.active_workspace_id()
-                        .and_then(|id| mgr.workspace(id))
-                        .map(|w| w.active_pane)
-                };
-                if let Some(pid) = active_pane {
-                    let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(session) = ptys.get(&pid) {
-                        session.scroll_to_bottom();
-                    }
-                }
-                cx.notify();
-            }
+            PaletteAction::ScrollBottom => self.scroll_active_pty(false, usize::MAX, cx),
             PaletteAction::FocusWorkspace(ws_id) => {
                 self.wiring.tab.leave();
                 let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -1264,6 +1265,7 @@ impl Render for ArvineView {
 
         let peek = self.wiring.tab.shown();
         let lit = active_ws_id.filter(|_| !peek);
+        self.eye_settle(cx);
         let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
         let sidebar = if self.show_sidebar || self.sidebar_hover {
             self.render_sidebar(&workspaces, lit, cx)
