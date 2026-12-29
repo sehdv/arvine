@@ -12,6 +12,7 @@ use crate::review::{ReviewMode, ReviewQueue};
 use crate::wake::Wake;
 
 mod lineage;
+pub mod restore;
 mod review;
 
 pub(crate) use review::review_files;
