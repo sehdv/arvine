@@ -107,10 +107,13 @@ fn parse_osc_payload(raw: &[u8]) -> Option<OscEvent> {
             if title.is_empty() {
                 None
             } else {
-                Some(OscEvent::Title(title.to_string()))
+                Some(OscEvent::Title(short_title(title)))
             }
         }
         "9" => {
+            if let Some(path) = rest.strip_prefix("9;") {
+                return reported_folder(path).map(OscEvent::Cwd);
+            }
             let body = rest.trim();
             if body.is_empty() {
                 None
@@ -154,8 +157,59 @@ fn parse_osc_payload(raw: &[u8]) -> Option<OscEvent> {
     }
 }
 
+fn is_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
+}
+
+/// The folder of an OSC 9;9 or OSC 7 report: a drive path or a `/` path, maybe quoted.
+/// UNC folders are refused, as looking them up contacts a server that the
+/// terminal output chose.
+fn reported_folder(raw: &str) -> Option<String> {
+    let path = raw
+        .strip_prefix('"')
+        .and_then(|p| p.strip_suffix('"'))
+        .unwrap_or(raw);
+    let rooted = path.starts_with('/') && !path[1..].starts_with(['/', '\\']);
+    let usable = (is_drive_path(path) || rooted) && !path.contains(char::is_control);
+    usable.then(|| path.to_string())
+}
+
+/// cmd.exe titles its window with its own full path; show the program's name
+/// there instead, keeping what surrounds it.
+// shortcut: a folder title like `D:\x - build setup.exe` reads as a program path
+// with spaces and is shortened too, revisit if such titles show up.
+fn short_title(title: &str) -> String {
+    let rest = title.strip_prefix("Administrator: ").unwrap_or(title);
+    let prefix = &title[..title.len() - rest.len()];
+    if !is_drive_path(rest) && !rest.starts_with(r"\\") {
+        return title.to_string();
+    }
+    let b = rest.as_bytes();
+    let end = (0..b.len()).find(|&i| {
+        b.get(i..i + 4)
+            .is_some_and(|x| x.eq_ignore_ascii_case(b".exe"))
+            && matches!(b.get(i + 4), None | Some(b' '))
+    });
+    let Some(end) = end else {
+        return title.to_string();
+    };
+    // Past the drive or the UNC slashes a path holds none of these, and no folder
+    // name ends in a space: either one means the path only comes later.
+    let path = &rest[2..end];
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    if name.is_empty()
+        || path.contains(['<', '>', ':', '"', '|', '?', '*'])
+        || path.contains(" \\")
+        || path.contains(" /")
+    {
+        return title.to_string();
+    }
+    format!("{prefix}{name}{}", &rest[end + 4..])
+}
+
 /// Turns `file://host/path` into a decoded absolute path (host ignored).
-/// A Windows drive path `/C:/x` becomes `C:/x`.
+/// A Windows drive path `/C:/x` becomes `C:/x`. Folders that
+/// `reported_folder` refuses, UNC ones among them, give `None`.
 pub fn parse_file_uri(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
     let path = &rest[rest.find('/')?..];
@@ -173,14 +227,9 @@ pub fn parse_file_uri(uri: &str) -> Option<String> {
         }
     }
     let text = String::from_utf8(out).ok()?;
-    if text.contains(['\0', '\n', '\r']) {
-        return None;
-    }
     let bytes = text.as_bytes();
-    if bytes.len() >= 3 && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        return Some(text[1..].to_string());
-    }
-    Some(text)
+    let drive = bytes.len() >= 3 && bytes[1].is_ascii_alphabetic() && bytes[2] == b':';
+    reported_folder(if drive { &text[1..] } else { &text })
 }
 
 #[cfg(test)]
