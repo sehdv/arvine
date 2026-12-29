@@ -131,6 +131,8 @@ impl PtySession {
             cmd.env(k, v);
         }
 
+        #[cfg(windows)]
+        restore_ctrl_c();
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -311,6 +313,19 @@ impl Drop for PtySession {
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let _ = child.kill();
     }
+}
+
+/// Lets Ctrl+C reach the programs in a pane. A process started with it disabled (a new process
+/// group, or a parent that ignores it) hands that on to every child. Once, before the first one.
+/// https://learn.microsoft.com/en-us/windows/console/setconsolectrlhandler
+#[cfg(windows)]
+fn restore_ctrl_c() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: no handler pointer is passed; only this process's ignore flag changes. A
+        // failure leaves Ctrl+C as it was, so the result is ignored.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) };
+    });
 }
 
 fn check_size(cols: u16, rows: u16) -> Result<(), String> {
