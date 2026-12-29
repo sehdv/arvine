@@ -85,3 +85,38 @@ fn crumb_keeps_the_name_apart_from_the_branch_tail() {
     assert_eq!(tail, " / feat/x");
     assert_eq!(format!("{name}{tail}"), "my-project / feat/x");
 }
+
+/// One left press through the listeners of the frame on screen: the trigger's capture step
+/// records the state, the open menu's layer closes it, the trigger toggles from the record.
+/// Without `record` the trigger toggles what the layer left, which is the old fault.
+fn press(open: bool, on_trigger: bool, record: bool) -> bool {
+    let at_press = open;
+    let mut next = open;
+    if open {
+        next = menu_after(next, MenuEvent::OutsideClick);
+    }
+    if on_trigger {
+        let from = if record { at_press } else { next };
+        next = menu_after(from, MenuEvent::TriggerClick);
+    }
+    next
+}
+
+#[test]
+fn a_press_on_the_trigger_toggles_the_menu() {
+    for (open, on_trigger, after) in [
+        (true, true, false),
+        (false, true, true),
+        (true, false, false),
+        (false, false, false),
+    ] {
+        assert_eq!(press(open, on_trigger, true), after, "{open} {on_trigger}");
+    }
+    let mut open = false;
+    for n in 1..=10 {
+        open = press(open, true, true);
+        assert_eq!(open, n % 2 == 1, "press {n}");
+    }
+    // The fault: the layer closes and the trigger opens again.
+    assert!(press(true, true, false));
+}

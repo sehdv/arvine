@@ -12,7 +12,8 @@ use crate::refresh::came_back;
 impl ArvineView {
     /// Regaining focus, or being shown again, runs one refresh at once.
     pub(super) fn watch_window(window: &mut Window, cx: &mut Context<Self>) {
-        cx.observe_window_activation(window, |this, window, _cx| {
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.eye_window_active(window.is_window_active(), cx);
             if window.is_window_active() {
                 this.git_focus_gained = true;
                 this.wake.notify();
