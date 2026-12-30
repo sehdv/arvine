@@ -393,6 +393,10 @@ impl ArvineView {
             dirty = true;
         }
 
+        // Asked before the spawns below, which give an ended launch's pane a new shell.
+        dirty |= (self.wiring.edits.messages)
+            .program_ended(|pane| ptys.get(&pane).is_none_or(|s| s.exit_code().is_some()));
+
         for (ws_id, pid, cwd, launch) in missing {
             let env = pane_env(&self.home, Some(&ws_id.to_string()), Some(&pid.to_string()));
             let mut cfg = PtyConfig {
@@ -836,6 +840,7 @@ impl ArvineView {
         if !targets.is_empty() {
             let messages = &mut self.wiring.edits.messages;
             let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
+            messages.program_ended(|pane| ptys.get(&pane).is_none_or(|s| s.exit_code().is_some()));
             for pane_id in targets {
                 if let Some(session) = ptys.get(&pane_id) {
                     session.scroll_to_bottom();
