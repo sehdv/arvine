@@ -1,8 +1,10 @@
 //! The workspaces as a small saved form and back: names, folders and the split layout.
 //! Nothing a pane ran, showed or was told is part of it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +14,9 @@ use super::{clean_workspace_name, PaneId, PaneState, SplitNode, Workspace, Works
 const MAX_SPLIT_DEPTH: usize = 40;
 const MAX_RESTORED_WORKSPACES: usize = 64;
 const MAX_RESTORED_PANES: usize = 256;
+/// Long, so that a sleeping server can wake: a pane whose folder is not found is gone
+/// from the file after the next save.
+const FOLDER_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedLayout {
@@ -72,6 +77,43 @@ fn existing_folder(path: &Path) -> Option<&Path> {
         .then(|| path.ancestors().find(|p| p.is_dir()))?
 }
 
+/// What `lookup` finds for each of the first `MAX_RESTORED_PANES` distinct `folders`, all
+/// asked at once. A folder without an answer within `limit` is left out, and its thread
+/// is left to end by itself: a server that does not answer cannot be interrupted.
+fn find_folders<'a>(
+    folders: impl IntoIterator<Item = &'a Path>,
+    limit: Duration,
+    lookup: impl Fn(&Path) -> Option<PathBuf> + Send + Sync + 'static,
+) -> BTreeMap<PathBuf, PathBuf> {
+    let deadline = Instant::now() + limit;
+    let lookup = Arc::new(lookup);
+    let (sender, answers) = mpsc::channel();
+    let mut asked = BTreeSet::new();
+    for folder in folders {
+        if asked.len() == MAX_RESTORED_PANES {
+            break;
+        }
+        if !asked.insert(folder) {
+            continue;
+        }
+        let (folder, lookup, sender) = (folder.to_path_buf(), lookup.clone(), sender.clone());
+        // A thread that cannot be started drops its sender: the folder is not found.
+        let _ = std::thread::Builder::new().spawn(move || {
+            if let Some(found) = lookup(&folder) {
+                // Fails only when the wait is over.
+                let _ = sender.send((folder, found));
+            }
+        });
+    }
+    // With this one gone, the channel closes as soon as every thread has answered.
+    drop(sender);
+    std::iter::from_fn(|| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        answers.recv_timeout(left).ok()
+    })
+    .collect()
+}
+
 impl WorkspaceManager {
     /// The workspaces in display order. A pane whose folder is not UTF-8 cannot be
     /// written out, so it is left out, and with it a workspace that has no other.
@@ -116,6 +158,17 @@ impl WorkspaceManager {
     pub fn restore_layout(&mut self, saved: &SavedLayout) -> usize {
         let (mut restored, mut pane_count) = (0, 0);
         let (mut first_id, mut active_id) = (None, None);
+        // Every saved folder in the order the panes are rebuilt below.
+        let mut asked = Vec::new();
+        for ws in &saved.workspaces {
+            prune(&ws.layout, 0, &mut |id| {
+                asked.extend(ws.panes.get(&id).map(PathBuf::as_path));
+                Some(id)
+            });
+        }
+        let folders = find_folders(asked, FOLDER_WAIT, |path| {
+            existing_folder(path).map(Path::to_path_buf)
+        });
         for (index, ws) in saved.workspaces.iter().enumerate() {
             if restored == MAX_RESTORED_WORKSPACES {
                 break;
@@ -127,7 +180,7 @@ impl WorkspaceManager {
                 if pane_count == MAX_RESTORED_PANES || ids.contains_key(&old) {
                     return None;
                 }
-                let cwd = existing_folder(ws.panes.get(&old)?)?.to_path_buf();
+                let cwd = folders.get(ws.panes.get(&old)?)?.clone();
                 self.next_pane_id += 1;
                 let id = self.next_pane_id;
                 pane_count += 1;
@@ -200,5 +253,143 @@ impl WorkspaceManager {
             self.bump();
         }
         restored
+    }
+}
+
+#[cfg(test)]
+#[path = "selfcheck_restore_does_not_wait.rs"]
+mod selfcheck;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Instant;
+
+    const LONG: Duration = Duration::from_secs(60);
+    const SOON: Duration = Duration::from_secs(5);
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    fn keys(found: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
+        found.keys().cloned().collect()
+    }
+
+    #[test]
+    fn folders_are_looked_up_at_the_same_time() {
+        let all = paths(&["a", "b", "c", "d", "e", "f", "g", "h"]);
+        let count = all.len();
+        let (started, more) = (Mutex::new(0), Condvar::new());
+        let found = find_folders(all.iter().map(PathBuf::as_path), LONG, move |p| {
+            let mut now = started.lock().expect("lock");
+            *now += 1;
+            more.notify_all();
+            // Times out, instead of hanging, when the others are never started.
+            let waited = more.wait_timeout_while(now, SOON, |now| *now < count);
+            (!waited.expect("lock").1.timed_out()).then(|| p.to_path_buf())
+        });
+        assert_eq!(keys(&found), all);
+    }
+
+    #[test]
+    fn a_folder_that_hangs_is_not_waited_for_past_the_limit() {
+        let all = paths(&["a", "hang1", "b", "hang2", "c"]);
+        let limit = Duration::from_millis(200);
+        let start = Instant::now();
+        let found = find_folders(all.iter().map(PathBuf::as_path), limit, |p| {
+            if p.to_string_lossy().starts_with("hang") {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            Some(p.to_path_buf())
+        });
+        let took = start.elapsed();
+        assert!(took >= limit && took < SOON, "{took:?}");
+        assert_eq!(keys(&found), paths(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn does_not_wait_for_the_limit_once_all_have_answered() {
+        let cases: [(&[&str], &[&str]); 4] = [
+            (&[], &[]),
+            (&["a", "b"], &["a", "b"]),
+            (&["a", "none"], &["a"]),
+            (&["panic", "a"], &["a"]),
+        ];
+        for (asked, expected) in cases {
+            let all = paths(asked);
+            let start = Instant::now();
+            let found = find_folders(all.iter().map(PathBuf::as_path), LONG, |p| {
+                assert!(p != Path::new("panic"), "a lookup that fails");
+                (p != Path::new("none")).then(|| p.to_path_buf())
+            });
+            assert!(start.elapsed() < SOON, "{asked:?}");
+            assert_eq!(keys(&found), paths(expected), "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn looks_up_each_folder_once_and_no_more_than_the_cap() {
+        let many: Vec<String> = (0..MAX_RESTORED_PANES + 5)
+            .map(|i| format!("{i:04}"))
+            .collect();
+        let twice: Vec<&str> = many.iter().flat_map(|n| [n.as_str(); 2]).collect();
+        let first: Vec<&str> = many[..MAX_RESTORED_PANES]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for (asked, expected) in [(vec!["a", "b", "a", "a"], vec!["a", "b"]), (twice, first)] {
+            let all = paths(&asked);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&calls);
+            find_folders(all.iter().map(PathBuf::as_path), SOON, move |p| {
+                seen.lock().expect("lock").push(p.to_path_buf());
+                None
+            });
+            let mut calls = calls.lock().expect("lock").clone();
+            calls.sort();
+            assert_eq!(calls, paths(&expected));
+        }
+    }
+
+    #[test]
+    fn restores_each_pane_in_its_folder_or_the_nearest_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let here = dir.path().to_path_buf();
+        let sub = here.join("sub");
+        std::fs::create_dir(&sub).expect("mkdir");
+        let cases = [
+            (sub.clone(), Some(sub.clone())),
+            (here.join("gone").join("deeper"), Some(here.clone())),
+            (PathBuf::from("src"), None),
+            (sub.clone(), Some(sub.clone())),
+        ];
+        let tree = (2..=4).fold(SplitNode::Leaf(1), |first, id| SplitNode::Split {
+            axis: super::super::SplitAxis::Horizontal,
+            ratio: 0.5,
+            first: Box::new(first),
+            second: Box::new(SplitNode::Leaf(id)),
+        });
+        let saved = SavedLayout {
+            active: 0,
+            workspaces: vec![SavedWorkspace {
+                name: "w".into(),
+                worktree_branch: None,
+                active_pane: 1,
+                layout: tree,
+                panes: (1..).zip(cases.iter().map(|c| c.0.clone())).collect(),
+            }],
+        };
+        let mut mgr = WorkspaceManager::new();
+        assert_eq!(mgr.restore_layout(&saved), 1);
+        let got: Vec<(PaneId, PathBuf)> = mgr.workspaces()[0]
+            .panes
+            .iter()
+            .map(|(id, pane)| (*id, pane.cwd.clone()))
+            .collect();
+        let expected: Vec<(PaneId, PathBuf)> =
+            (1..).zip(cases.into_iter().filter_map(|c| c.1)).collect();
+        assert_eq!(got, expected);
     }
 }

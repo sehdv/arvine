@@ -477,6 +477,15 @@ impl WorkspaceManager {
         let Some(pane) = ws.panes.get_mut(&pane_id) else {
             return false;
         };
+        // `/` or `C:` as a shell reports it on Windows: a restart would drop the pane.
+        let path = if path.is_absolute() {
+            path
+        } else {
+            match std::path::absolute(&path) {
+                Ok(full) => full,
+                Err(_) => return false,
+            }
+        };
         if pane.cwd == path || !path.is_dir() {
             return false;
         }
