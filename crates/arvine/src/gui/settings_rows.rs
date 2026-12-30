@@ -118,14 +118,14 @@ pub fn rows() -> Vec<Row> {
             "Archive the review log when a session is cleared.",
             Control::KeepHistory,
         ),
-        chord("New workspace", S::NewWorkspace),
+        chord("New tab", S::NewWorkspace),
         chord("Split right", S::SplitRight),
         chord("Split down", S::SplitDown),
         chord("Close pane", S::ClosePane),
         chord("Command palette", S::TogglePalette),
         chord("Code Peek", S::CodePeek),
         chord("Git diff", S::ToggleDiff),
-        chord("Workspace Barn", S::ToggleBarn),
+        chord("Barn", S::ToggleBarn),
         chord("Broadcast sync input", S::ToggleSync),
         chord("Zen focus mode", S::ToggleZen),
         chord("Frosted glass", S::ToggleFrost),
@@ -216,14 +216,14 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("New workspace", "Ctrl+Shift+N"),
+                ("New tab", "Ctrl+Shift+N"),
                 ("Split right", "Ctrl+Shift+D"),
                 ("Split down", "Ctrl+Shift+E"),
                 ("Close pane", "Ctrl+Shift+W"),
                 ("Command palette", "Ctrl+Shift+P"),
                 ("Code Peek", "Ctrl+Shift+R"),
                 ("Git diff", "Ctrl+Shift+G"),
-                ("Workspace Barn", "Ctrl+Shift+B"),
+                ("Barn", "Ctrl+Shift+B"),
                 ("Broadcast sync input", "Ctrl+Shift+S"),
                 ("Zen focus mode", "Ctrl+Shift+Z"),
                 ("Frosted glass", "Ctrl+Shift+T"),
@@ -281,6 +281,25 @@ mod tests {
             }
         }
         assert_eq!(titles(Page::Review, "keyboard").len(), 16);
+    }
+
+    #[test]
+    fn no_text_of_any_row_says_workspace() {
+        for r in rows() {
+            let keys = match &r.control {
+                Control::Keys(k) => k.as_str(),
+                _ => "",
+            };
+            for text in [r.title, r.detail, r.page.label(), keys] {
+                assert!(!text.to_lowercase().contains("workspace"), "{text}");
+            }
+        }
+        for page in Page::ALL {
+            assert!(titles(page, "WorkSpace").is_empty(), "{page:?}");
+            assert_eq!(titles(page, "tab"), ["New tab"], "{page:?}");
+            assert_eq!(titles(page, "new tab"), ["New tab"], "{page:?}");
+            assert_eq!(titles(page, "barn"), ["Barn"], "{page:?}");
+        }
     }
 
     #[test]

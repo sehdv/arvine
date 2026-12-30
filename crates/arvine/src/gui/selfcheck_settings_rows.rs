@@ -159,14 +159,14 @@ fn every_key_label_does_what_its_row_says() {
             .collect()
     };
     let want: [(&str, &[AppShortcut]); 14] = [
-        ("New workspace", &[S::NewWorkspace]),
+        ("New tab", &[S::NewWorkspace]),
         ("Split right", &[S::SplitRight]),
         ("Split down", &[S::SplitDown]),
         ("Close pane", &[S::ClosePane]),
         ("Command palette", &[S::TogglePalette]),
         ("Code Peek", &[S::CodePeek]),
         ("Git diff", &[S::ToggleDiff]),
-        ("Workspace Barn", &[S::ToggleBarn]),
+        ("Barn", &[S::ToggleBarn]),
         ("Broadcast sync input", &[S::ToggleSync]),
         ("Zen focus mode", &[S::ToggleZen]),
         ("Frosted glass", &[S::ToggleFrost]),
