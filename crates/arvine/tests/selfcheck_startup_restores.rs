@@ -127,7 +127,7 @@ fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
 #[test]
 fn the_tick_and_the_quit_hook_save() {
     let app = source("src/gui/mod.rs");
-    let tick = between(&app, "// Coarse 2s tick", "cx.observe_window_activation");
+    let tick = between(&app, "// Coarse 2s tick", "Self::watch_window(window, cx);");
     assert!(tick.contains("this.save_layout();"));
     let new = between(&app, "    fn new(", "fn poll_dirty_events");
     assert!(new.contains("startup::save_on_quit("));

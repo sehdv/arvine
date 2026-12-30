@@ -32,7 +32,7 @@ fn every_way_of_closing_the_app_menu_drops_the_name() {
         (
             "a chosen row",
             "menu.rs",
-            "MenuItem::Quit=>cx.quit(),}",
+            "MenuItem::Quit=>self.close_or_ask(Close::Quit,window,cx),}",
             "fnmenu_item_live(",
         ),
         (

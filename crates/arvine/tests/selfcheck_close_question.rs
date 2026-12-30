@@ -59,8 +59,9 @@ fn nothing_else_in_the_gui_closes_or_looks_at_processes() {
     let mut looks = 0;
     for (path, text) in &files {
         looks += text.matches("Running::now()").count();
-        // An OS session end must stay unblockable: nothing hooks the app's quit.
-        assert!(!text.contains("on_app_quit"), "{path}");
+        // An OS session end must stay unblockable: the one hook on the app's quit only saves.
+        let hooks = usize::from(path.ends_with("startup.rs"));
+        assert_eq!(text.matches("on_app_quit(").count(), hooks, "{path}");
         if !path.ends_with("closing.rs") {
             for call in [".quit()", "remove_window()", "on_window_should_close"] {
                 assert!(!text.contains(call), "{path}: {call}");
