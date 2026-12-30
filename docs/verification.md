@@ -15,7 +15,7 @@ Method: a small Node script put the pane in bracketed-paste mode (`ESC[?2004h`),
 
 ### Known failure
 
-`Ctrl+Shift+V` did not paste in this test. The same injected key events did trigger `Ctrl+Shift+N` (a new workspace), so the test input was reaching the window. The Ctrl+Space then `v` route was also tried but is inconclusive because CapsLock was on. The key mapping and the paste function read correctly in the source.
+`Ctrl+Shift+V` did not paste in this test. The same injected key events did trigger `Ctrl+Shift+N` (a new tab), so the test input was reaching the window. The Ctrl+Space then `v` route was also tried but is inconclusive because CapsLock was on. The key mapping and the paste function read correctly in the source.
 
 ### Cause of the failure, and the fix (2026-12-19, `main` at `27f35b8`)
 
