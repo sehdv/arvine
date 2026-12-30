@@ -98,16 +98,19 @@ fn a_shell_asked_for_without_arguments_is_idle() {
     }
 }
 
+/// A program and its arguments.
+type Command<'a> = (&'a str, &'a [&'a str]);
+
 #[test]
 fn any_other_program_is_busy_until_it_ends() {
     // A shell with arguments, and a program that is no shell and waits for input.
     #[cfg(windows)]
-    let (living, ending): ([(&str, &[&str]); 2], (&str, &[&str])) = (
+    let (living, ending): ([Command; 2], Command) = (
         [("cmd.exe", &["/K"]), ("sort", &[])],
         ("cmd.exe", &["/C", "exit"]),
     );
     #[cfg(not(windows))]
-    let (living, ending): ([(&str, &[&str]); 2], (&str, &[&str])) =
+    let (living, ending): ([Command; 2], Command) =
         ([("sh", &["-i"]), ("cat", &[])], ("sh", &["-c", "exit"]));
 
     for (program, args) in living {
