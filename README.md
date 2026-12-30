@@ -46,7 +46,7 @@ While text is selected the pane's picture stands still, even as the program prin
 
 A clipboard image is pasted as a file path (see **Image paste** above).
 
-Pasting wraps the text in `ESC[200~ … ESC[201~` only in panes whose program turned on bracketed-paste mode, and strips any marker sequences from the pasted text first. In other panes each line break is sent as Enter, so a shell runs each complete line.
+Pasting wraps the text in `ESC[200~ … ESC[201~` only in panes whose program turned on bracketed-paste mode, and strips any marker sequences from the pasted text first. In other panes each line break is sent as Enter, so a shell runs each complete line. Arvine asks before it pastes such lines: `Ctrl+Enter` (`Cmd+Enter` on macOS) pastes, `Enter` or `Esc` cancels.
 
 ## Code Peek review gate
 

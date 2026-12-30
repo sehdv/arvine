@@ -321,7 +321,11 @@ impl ArvineView {
         let item = cx.read_from_clipboard();
         if let Some(text) = item.as_ref().and_then(|i| i.text()) {
             self.mouse.selection = None;
-            self.write_active_pty_each(|s| crate::paste::paste_bytes(&text, s.bracketed_paste()));
+            if !self.ask_before_paste(&text, cx) {
+                self.write_active_pty_each(|s| {
+                    crate::paste::paste_bytes(&text, s.bracketed_paste())
+                });
+            }
         } else if let Some(image) = item.and_then(|i| {
             i.into_entries().find_map(|e| match e {
                 gpui::ClipboardEntry::Image(image) => Some(image),

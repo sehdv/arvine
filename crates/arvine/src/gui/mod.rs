@@ -21,6 +21,7 @@ mod pane_diffs;
 mod pane_header;
 mod pane_io;
 mod panels;
+mod paste_question;
 pub mod poll_dirty;
 mod pr_diffs;
 mod pr_list;
@@ -107,6 +108,8 @@ pub(super) struct ArvineView {
     settings_query: String,
     pub(super) dragging_opacity: bool,
     pub(super) sync_input: bool,
+    /// A paste of several lines that waits for an answer.
+    paste_ask: Option<paste_question::Ask>,
     pub(super) zen_mode: bool,
     pub(super) leader_armed: Option<Instant>,
     pub(super) zoomed_pane: Option<PaneId>,
@@ -262,6 +265,7 @@ impl ArvineView {
             settings_query: String::new(),
             dragging_opacity: false,
             sync_input: false,
+            paste_ask: None,
             zen_mode: false,
             leader_armed: None,
             zoomed_pane: None,
@@ -733,28 +737,43 @@ impl ArvineView {
     }
 
     pub(super) fn write_active_pty_each(&mut self, make: impl Fn(&PtySession) -> Vec<u8>) {
-        if self.wiring.tab.shown() {
-            return; // keys, pastes and drops never reach a hidden terminal
+        if let Some((ws, targets)) = self.input_targets() {
+            self.write_panes_each(ws, &targets, make);
         }
-        let targets: Vec<PaneId> = {
-            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ws) = mgr.active_workspace_id() else {
-                return;
-            };
-            let targets: Vec<PaneId> = match mgr.workspace(ws) {
-                Some(w) if self.sync_input => w.panes.keys().copied().collect(),
-                Some(w) => vec![w.active_pane],
-                None => return,
-            };
-            targets.iter().for_each(|&p| mgr.clear_notice(ws, p));
-            targets
-        };
+    }
 
+    /// The panes that input reaches now.
+    pub(super) fn input_targets(&self) -> Option<(WorkspaceId, Vec<PaneId>)> {
+        if self.wiring.tab.shown() {
+            return None; // keys, pastes and drops never reach a hidden terminal
+        }
+        let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+        let ws = mgr.active_workspace_id()?;
+        let w = mgr.workspace(ws)?;
+        let targets = if self.sync_input {
+            w.panes.keys().copied().collect()
+        } else {
+            vec![w.active_pane]
+        };
+        Some((ws, targets))
+    }
+
+    /// Writes to these panes of one workspace; a pane that is gone gets nothing.
+    pub(super) fn write_panes_each(
+        &mut self,
+        ws: WorkspaceId,
+        targets: &[PaneId],
+        make: impl Fn(&PtySession) -> Vec<u8>,
+    ) {
+        {
+            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            targets.iter().for_each(|&p| mgr.clear_notice(ws, p));
+        }
         if !targets.is_empty() {
             let messages = &mut self.wiring.edits.messages;
             let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
             messages.program_ended(|pane| ptys.get(&pane).is_none_or(|s| s.exit_code().is_some()));
-            for pane_id in targets {
+            for pane_id in targets.iter().copied() {
                 if let Some(session) = ptys.get(&pane_id) {
                     session.scroll_to_bottom();
                     messages.write(pane_id, &make(session), |b| session.write_input(b));
@@ -839,6 +858,9 @@ impl ArvineView {
         }
         if self.closing_key(event, window, cx) {
             return; // so does the question before closing
+        }
+        if self.paste_question_key(event, window, cx) {
+            return; // and the question before a paste
         }
         // Behind the settings window a half-typed reason or name waits, and gets no keys.
         if !self.show_view_settings && self.peek_key(event, window, cx) {
@@ -1355,6 +1377,7 @@ impl Render for ArvineView {
         if let Some(menu) = self.render_context_menu(cx) {
             root = root.child(menu);
         }
+        root = root.children(self.render_paste_question(cx));
         root = root.children(self.render_closing_overlay(cx));
         if let Some(overlay) = self.render_approval_overlay() {
             root = root.child(overlay);
