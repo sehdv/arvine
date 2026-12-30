@@ -521,7 +521,9 @@ impl ArvineView {
                             .justify_center()
                             .cursor_pointer()
                             .window_control_area(c.area)
-                            .tooltip(tip_for(t, label.to_string()))
+                            .when(self.wiring.close_ask.is_none(), |el| {
+                                el.tooltip(tip_for(t, label.to_string()))
+                            })
                             .hover(move |s| {
                                 s.bg(if c.danger {
                                     gpui::rgb(0xe81123)
