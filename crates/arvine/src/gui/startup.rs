@@ -61,12 +61,7 @@ fn user_home() -> Option<PathBuf> {
 }
 
 fn open_current_dir(mgr: &mut WorkspaceManager, cwd: PathBuf) -> (WorkspaceId, PaneId) {
-    let name = cwd
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("workspace")
-        .to_string();
-    mgr.create_workspace(name, cwd)
+    mgr.create_workspace(super::tab_name(&cwd), cwd)
 }
 
 /// Shows the folder the app was started in beside the restored workspaces.

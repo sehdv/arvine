@@ -32,6 +32,7 @@ mod settings_overlay;
 mod settings_rows;
 mod sheen;
 mod startup;
+mod tabs;
 mod terminal_element;
 mod tooltips;
 pub mod whole_file;
@@ -39,7 +40,7 @@ mod wiring;
 mod worktrees_view;
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -71,10 +72,13 @@ use crate::theme::{load_ui_prefs, Radius, Space, Theme, UiPrefs};
 const MENUBAR_PX: f32 = 36.0;
 /// Bottom status bar height in px (tall enough for the full layered-glass View logo without squishing).
 pub(super) const STATUS_BAR_PX: f32 = 32.0;
-/// Compact monogram rail width (px); must match gui/panels.rs.
-const SIDEBAR_COMPACT_W_PX: f32 = 48.0;
-/// Expanded workspace sidebar width (px); must match gui/panels.rs.
-const SIDEBAR_W_PX: f32 = 236.0;
+
+/// A new tab's name: the last part of its folder, else the path itself (a drive root).
+pub fn tab_name(cwd: &Path) -> String {
+    let name = cwd.file_name().unwrap_or(cwd.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
 pub(super) struct ArvineView {
     home: PathBuf,
     pub(super) manager: Arc<Mutex<WorkspaceManager>>,
@@ -98,9 +102,6 @@ pub(super) struct ArvineView {
     pub(super) show_menu: bool,
     menu_at_press: bool,
     show_review_flyout: bool,
-    pub(super) show_sidebar: bool,
-    sidebar_hover: bool,
-    sidebar_rest: Option<gpui::Task<()>>,
     pub(super) show_view_settings: bool,
     settings_page: settings_rows::Page,
     settings_query: String,
@@ -139,6 +140,7 @@ pub(super) struct ArvineView {
     approvals: Arc<Approvals>,
     approval_seen: Option<(u64, Instant)>,
     wiring: wiring::Wiring,
+    tab_row: tabs::TabRow,
     eye: eye_mark::EyeMark,
     _ipc: Option<IpcServer>,
     _runtime: Arc<tokio::runtime::Runtime>,
@@ -234,6 +236,7 @@ impl ArvineView {
 
         let mut view = Self {
             wiring: wiring::Wiring::new(&home, prefs),
+            tab_row: Default::default(),
             home,
             manager,
             ptys,
@@ -254,9 +257,6 @@ impl ArvineView {
             show_menu: false,
             menu_at_press: false,
             show_review_flyout: false,
-            show_sidebar: false,
-            sidebar_hover: false,
-            sidebar_rest: None,
             show_view_settings: false,
             settings_page: settings_rows::Page::Appearance,
             settings_query: String::new(),
@@ -531,19 +531,6 @@ impl ArvineView {
         cx.notify();
     }
 
-    pub(super) fn cycle_workspace(&mut self, delta: isize) {
-        self.wiring.tab.leave();
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
-        let cur = mgr
-            .active_workspace_id()
-            .and_then(|a| ids.iter().position(|id| *id == a))
-            .unwrap_or(0);
-        if let Some(next) = crate::menu_state::wrap_index(ids.len(), cur, delta) {
-            let _ = mgr.select_workspace(ids[next]);
-        }
-    }
-
     pub(super) fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         self.show_palette = !self.show_palette;
         self.palette_query.clear();
@@ -562,8 +549,7 @@ impl ArvineView {
         let cwd = cwd::active_pane_cwd(&mgr)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let idx = mgr.workspaces().len() + 1;
-        let (ws_id, _) = mgr.create_workspace(format!("workspace-{idx}"), cwd.clone());
+        let (ws_id, _) = mgr.create_workspace(tab_name(&cwd), cwd.clone());
         if let Ok(git) = inspect_git(&cwd) {
             mgr.set_workspace_git(ws_id, &cwd, git);
         }
@@ -997,14 +983,7 @@ impl ArvineView {
 
     fn sync_pty_sizes(&mut self, window: &Window, layout: &SplitNode) {
         let vp = window.viewport_size();
-        let mut canvas_w = f32::from(vp.width);
-        if !self.zen_mode {
-            canvas_w -= if self.show_sidebar || self.sidebar_hover {
-                SIDEBAR_W_PX
-            } else {
-                SIDEBAR_COMPACT_W_PX
-            };
-        }
+        let canvas_w = f32::from(vp.width);
         let canvas_h = f32::from(vp.height) - MENUBAR_PX - STATUS_BAR_PX;
         // One font for all panes, so any painted grid gives the cell size.
         let cell = self
@@ -1199,13 +1178,7 @@ impl Render for ArvineView {
         let peek = self.wiring.tab.shown();
         let lit = active_ws_id.filter(|_| !peek);
         self.eye_settle(cx);
-        let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
-        let sidebar = if self.show_sidebar || self.sidebar_hover {
-            self.render_sidebar(&workspaces, lit, cx)
-        } else {
-            self.render_compact_sidebar(&workspaces, lit, cx)
-        };
-
+        let menubar = self.render_menubar(&workspaces, lit, window, cx);
         let canvas = match &active_ws {
             _ if peek => self.render_code_peek(cx),
             Some(ws) => {
@@ -1221,7 +1194,7 @@ impl Render for ArvineView {
                 .justify_center()
                 .gap(Space::md())
                 .text_color(t.text_muted())
-                .child("No active workspace.")
+                .child("No open tab.")
                 .child(
                     div()
                         .px(Space::md())
@@ -1238,7 +1211,7 @@ impl Render for ArvineView {
                         .items_center()
                         .gap(Space::xs())
                         .child(icons::icon(icons::PLUS, 14., t.icon()))
-                        .child("New workspace"),
+                        .child("New tab"),
                 )
                 .child(format!(
                     "or press {}",
@@ -1264,32 +1237,34 @@ impl Render for ArvineView {
         }
         let status_left = status_parts.join(" · ");
 
-        let mut body = div().flex_1().min_h(px(0.)).w_full().flex().flex_row();
-        if !self.zen_mode {
-            body = body.child(sidebar);
-        }
-        body = body.child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-                .flex()
-                .flex_col()
-                .relative()
-                .child(
-                    div()
-                        .id("canvas-scroll")
-                        .track_scroll(&self.canvas_scroll.handle)
-                        .flex_1()
-                        .min_h(px(0.))
-                        .scrollbar_width(px(0.))
-                        .overflow_x_scroll()
-                        .overflow_y_hidden()
-                        .flex()
-                        .child(canvas),
-                )
-                .children(self.render_pagination(cx)),
-        );
+        let body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .relative()
+                    .child(
+                        div()
+                            .id("canvas-scroll")
+                            .track_scroll(&self.canvas_scroll.handle)
+                            .flex_1()
+                            .min_h(px(0.))
+                            .scrollbar_width(px(0.))
+                            .overflow_x_scroll()
+                            .overflow_y_hidden()
+                            .flex()
+                            .child(canvas),
+                    )
+                    .children(self.render_pagination(cx)),
+            );
 
         let status_bar = self.render_status_bar(status_left, cx);
 
@@ -1307,13 +1282,6 @@ impl Render for ArvineView {
                 let vp = window.viewport_size();
                 let bottom_edge = f32::from(vp.height) - STATUS_BAR_PX;
                 let in_band = y >= MENUBAR_PX && y <= bottom_edge;
-                let edge = if this.sidebar_hover {
-                    SIDEBAR_W_PX
-                } else {
-                    SIDEBAR_COMPACT_W_PX
-                };
-                let over = in_band && (0.0..=edge).contains(&x);
-                this.hover_sidebar(over, ev.pressed_button.is_some(), window, cx);
                 if this.wiring.code_peek.reason.is_some() {
                     // Typing a deny reason: the panel stays.
                 } else if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {

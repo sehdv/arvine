@@ -41,6 +41,7 @@ static TYPES: LazyLock<HashMap<(&str, &str), Mark>> =
     LazyLock::new(|| TYPE_TABLE.lines().filter_map(type_row).collect());
 
 icons! {
+    AGENT = "bot",
     ARROW_LEFT = "arrow-left",
     ARROW_RIGHT = "arrow-right",
     BARN = "warehouse",
@@ -75,6 +76,7 @@ icons! {
     SPLIT_DOWN = "rows-2",
     SPLIT_RIGHT = "columns-2",
     SYNC = "arrow-left-right",
+    TERMINAL = "square-terminal",
     UNDO = "undo",
     ZEN = "focus",
     ZOOM = "maximize-2",

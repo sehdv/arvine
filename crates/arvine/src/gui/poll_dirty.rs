@@ -19,13 +19,13 @@ pub fn drawn_panes(mgr: &WorkspaceManager, zoomed: Option<PaneId>, peek: bool) -
     }
 }
 
-/// True when the window has something new to show: the sidebar changed, or a drawn pane printed.
-pub fn redraws(drawn: bool, output: bool, sidebar_changed: bool) -> bool {
-    sidebar_changed || (drawn && output)
+/// True when the window has something new to show: the tabs changed, or a drawn pane printed.
+pub fn redraws(drawn: bool, output: bool, tabs_changed: bool) -> bool {
+    tabs_changed || (drawn && output)
 }
 
 /// Applies what a pane's program reported and queues its directory reports.
-/// True when what the sidebar shows of the pane changed.
+/// True when what the tabs show of the pane changed.
 pub fn apply_events(
     ws: WorkspaceId,
     pane: &mut PaneState,

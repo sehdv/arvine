@@ -39,7 +39,7 @@ fn panel_starts_at_44_px_and_scrolls_inside_the_window() {
 #[test]
 fn section_headings_are_in_sentence_case() {
     let menu = menu();
-    for heading in ["Workspace", "Panes", "View", "App"] {
+    for heading in ["Tab", "Panes", "View", "App"] {
         assert!(menu.contains(&format!("(\"{heading}\",&[")), "{heading}");
         let capitals = heading.to_uppercase();
         assert!(!menu.contains(&format!("\"{capitals}\"")), "{capitals}");

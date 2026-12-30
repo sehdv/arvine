@@ -100,8 +100,7 @@ fn every_caller_passes_the_theme_and_keeps_its_size() {
     }
     assert!(calls > 0, "no caller found");
     for (path, call) in [
-        ("src/gui/code_peek_view.rs", "icons::code_peek(20.,t)"),
-        ("src/gui/code_peek_view.rs", "icons::code_peek(16.,t)"),
+        ("src/gui/tabs.rs", "icons::code_peek(12.,t)"),
         ("src/gui/settings_overlay.rs", "icons::code_peek(14.0,t)"),
     ] {
         assert!(squeeze(&read(path)).contains(call), "{path}: {call}");

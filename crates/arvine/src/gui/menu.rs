@@ -1,5 +1,5 @@
 use arvine_mux::review::ReviewMode;
-use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
+use arvine_mux::workspace::{SplitAxis, Workspace, WorkspaceId};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
 use super::closing::Close;
@@ -10,7 +10,7 @@ use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Sec
 use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
 use crate::gui::ArvineView;
 use crate::logo::REST;
-use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
+use crate::menu_state::{menu_after, MenuEvent};
 use crate::shortcuts::{label as chord_label, long_label};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{GlassStyle, Radius, Space};
@@ -39,12 +39,12 @@ type Row = (MenuItem, &'static str, &'static str, Option<AppShortcut>);
 
 const SECTIONS: [(&str, &[Row]); 4] = [
     (
-        "Workspace",
+        "Tab",
         &[
             (
                 MenuItem::NewWorkspace,
                 icons::PLUS,
-                "New Workspace",
+                "New Tab",
                 Some(AppShortcut::NewWorkspace),
             ),
             (
@@ -116,7 +116,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
             (
                 MenuItem::Barn,
                 icons::BARN,
-                "Workspace Barn",
+                "Barn",
                 Some(AppShortcut::ToggleBarn),
             ),
             (
@@ -202,7 +202,8 @@ impl ArvineView {
 
     pub(super) fn render_menubar(
         &self,
-        active_ws: Option<&Workspace>,
+        workspaces: &[Workspace],
+        lit: Option<WorkspaceId>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -231,24 +232,6 @@ impl ArvineView {
                 .tooltip(tip_shortcut(t, label, shortcut))
                 .child(icons::icon(path, 14., t.icon()))
         };
-        let (crumb, agent) = match active_ws {
-            Some(w) => {
-                let branch = w
-                    .git
-                    .as_ref()
-                    .and_then(|g| g.branch.as_deref())
-                    .or(w.worktree_branch.as_deref())
-                    .unwrap_or("local");
-                let agent = match w.panes.get(&w.active_pane).and_then(|p| p.agent) {
-                    Some(AgentKind::Claude) => Some("claude"),
-                    Some(AgentKind::Codex) => Some("codex"),
-                    Some(AgentKind::Agy) => Some("agy"),
-                    None => None,
-                };
-                (crumb_parts(&w.name, branch), agent)
-            }
-            None => (("no workspace".to_string(), String::new()), None),
-        };
         let badge = |label: &'static str| {
             div()
                 .px(px(5.))
@@ -270,10 +253,10 @@ impl ArvineView {
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .child(sheen(px(0.), t.light))
             .child(
                 div()
+                    .min_w(px(0.))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -283,6 +266,7 @@ impl ArvineView {
                         div()
                             .px(Space::sm())
                             .id("tb-menu")
+                            .flex_shrink_0()
                             .h(px(26.))
                             .rounded(Radius::sm())
                             .flex()
@@ -330,66 +314,22 @@ impl ArvineView {
                                     )),
                             ),
                     )
-                    .child(div().w(px(1.)).h(px(16.)).mx(Space::xs()).bg(t.border()))
                     .child(
-                        icon(
-                            icons::SIDEBAR,
-                            self.show_sidebar,
-                            "tb-sidebar",
-                            "Toggle Sidebar",
-                            None,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_sidebar = !this.show_sidebar;
-                                cx.notify();
-                            }),
-                        ),
+                        div()
+                            .flex_shrink_0()
+                            .w(px(1.))
+                            .h(px(16.))
+                            .mx(Space::xs())
+                            .bg(t.border()),
                     )
-                    .child(
-                        icon(
-                            icons::ARROW_LEFT,
-                            false,
-                            "tb-prev",
-                            "Previous Workspace",
-                            None,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.cycle_workspace(-1);
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        icon(icons::ARROW_RIGHT, false, "tb-next", "Next Workspace", None)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.cycle_workspace(1);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        icon(
-                            icons::SEARCH,
-                            self.show_palette,
-                            "tb-palette",
-                            "Command Palette",
-                            long_label(AppShortcut::TogglePalette),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.toggle_palette(cx)),
-                        ),
-                    ),
+                    .child(self.render_tabs(workspaces, lit, cx)),
             )
             .child(
                 div()
-                    .flex_1()
+                    // Never narrower than its badges: the tabs give way instead.
+                    .flex_auto()
+                    .flex_shrink_0()
+                    .min_w(px(48.))
                     .h_full()
                     .flex()
                     .flex_row()
@@ -404,25 +344,29 @@ impl ArvineView {
                     })
                     .text_xs()
                     .text_color(t.text_secondary())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .child(div().font_weight(gpui::FontWeight::BOLD).child(crumb.0))
-                            .child(div().text_color(t.text_secondary()).child(crumb.1)),
-                    )
-                    .when_some(agent, |el, a| {
-                        el.child(div().text_color(t.text_muted()).child(format!("· @{a}")))
-                    })
                     .when(self.sync_input, |el| el.child(badge("SYNC")))
                     .when(self.zoomed_pane.is_some(), |el| el.child(badge("ZOOM"))),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(Space::xs())
+                    .child(
+                        icon(
+                            icons::SEARCH,
+                            self.show_palette,
+                            "tb-palette",
+                            "Command Palette",
+                            long_label(AppShortcut::TogglePalette),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.toggle_palette(cx)),
+                        ),
+                    )
                     .child(
                         icon(
                             icons::SYNC,

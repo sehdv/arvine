@@ -48,7 +48,7 @@ pub(super) enum Action {
     Retry,
 }
 
-/// The Code Peek workspace: whether it has a sidebar entry and whether it fills the canvas.
+/// The Code Peek workspace: whether it has a tab and whether it fills the canvas.
 /// It is not a mux workspace, so nothing in it owns a pane.
 #[derive(Debug, Default)]
 pub(super) struct PeekTab {
