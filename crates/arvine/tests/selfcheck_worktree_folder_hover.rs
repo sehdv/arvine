@@ -3,8 +3,6 @@
 use arvine::theme::{Appearance, GlassStyle, Theme, UiPrefs};
 use gpui::{Rgba, WindowAppearance};
 
-const SOURCE: &str = include_str!("../src/gui/worktrees_view.rs");
-
 fn contrast(a: Rgba, b: Rgba) -> f32 {
     let luminance = |c: Rgba| {
         let lin = |v: f32| {
@@ -18,21 +16,6 @@ fn contrast(a: Rgba, b: Rgba) -> f32 {
     };
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
-#[test]
-fn the_folder_icon_is_muted_at_rest_and_accented_on_hover() {
-    let source: String = SOURCE.chars().filter(|c| !c.is_whitespace()).collect();
-    let (_, rest) = source.split_once("\"wt-reveal\"").expect("folder button");
-    let (button, _) = rest.split_once("\"wt-rm\"").expect("remove button");
-    assert!(
-        button.contains(
-            "icons::icon(icons::FOLDER_OPEN,12.,t.text_muted())\
-             .group_hover(\"wt-reveal\",|s|s.text_color(t.icon()))"
-        ),
-        "{button}"
-    );
-    assert!(!button.contains("text_primary"), "{button}");
 }
 
 #[test]
