@@ -27,7 +27,7 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 - **Image paste**: pasting when the clipboard holds an image and no text saves it as a PNG in the system temp directory and types its path into the pane.
 - **Tool-use feed and gate**: an opt-in hook posts every tool call an agent makes to the barn, with credentials redacted (see [Tool-use feed](#tool-use-feed)), and `arvine hook --gate` lets your own command allow or deny a call (see [Gate](#gate)).
 - **Scriptable**: a loopback IPC server and the CLI below let any shell or agent create tabs, split and close panes, rename tabs and read pane output. The commands call a tab a workspace.
-- **Terminal comfort**: mouse selection with word and line clicks that holds the picture still, wheel scrolling of pane history, a right-click menu, clickable links, bracketed paste, and broadcast input to every pane in a tab.
+- **Terminal comfort**: mouse selection with word and line clicks that holds the picture still, wheel scrolling of pane history, a cursor drawn as a block, bar or underline as the program asks, a right-click menu, clickable links, bracketed paste, and broadcast input to every pane in a tab.
 - **Look**: black and neutral grey or warm off-white, with an optional frosted-glass window (`Ctrl+Shift+T`, remembered in `$ARVINE_HOME/ui.json`), window controls in the title bar and hover tooltips.
 
 ### Mouse
