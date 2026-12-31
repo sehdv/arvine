@@ -45,7 +45,7 @@ impl Pane {
             scrollback_lines,
             ..Default::default()
         })
-        .unwrap();
+        .expect("the session must work");
         let pane = Self {
             session,
             hits: 0,
@@ -67,7 +67,9 @@ impl Pane {
 
     fn send(&self, command: &str) {
         let input = format!("{command}\r");
-        self.session.write_input(input.as_bytes()).unwrap();
+        self.session
+            .write_input(input.as_bytes())
+            .expect("the session must work");
     }
 
     fn hits(&mut self, kind: char, n: usize) {
@@ -187,7 +189,8 @@ fn a_hit_that_is_gone_is_let_go_without_a_jump() {
 
 #[test]
 fn the_users_own_scroll_or_a_resize_ends_the_hold() {
-    let moves: [(&str, fn(&PtySession)); 4] = [
+    type Move = fn(&PtySession);
+    let moves: [(&str, Move); 4] = [
         ("up", |s| {
             s.scroll_up(3);
         }),
@@ -195,7 +198,9 @@ fn the_users_own_scroll_or_a_resize_ends_the_hold() {
             s.scroll_down(3);
         }),
         ("live", PtySession::scroll_to_bottom),
-        ("resize", |s| s.resize(30, 8).unwrap()),
+        ("resize", |s| {
+            s.resize(30, 8).expect("the session must work")
+        }),
     ];
     for (name, act) in moves {
         let mut pane = Pane::new(1000);
@@ -278,7 +283,7 @@ fn a_jump_finds_its_hit_while_output_never_pauses() {
             scrollback_lines: limit,
             ..Default::default()
         })
-        .unwrap();
+        .expect("the session must work");
         let until = Instant::now() + Duration::from_secs(30);
         while !session.tail(20).iter().any(|l| l.len() > 6) {
             assert!(Instant::now() < until, "no output");
