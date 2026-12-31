@@ -138,7 +138,8 @@ fn comments_are_placed_followed_or_marked_changed() {
     let with_long = format!("a\n{long}\n");
     let cut = "q".repeat(200);
     // (file content, side, saved line, quoted, line after, lost)
-    let table: [(&[u8], Side, usize, &str, usize, bool); 8] = [
+    type Row<'a> = (&'a [u8], Side, usize, &'a str, usize, bool);
+    let table: [Row; 8] = [
         (NEW.as_bytes(), Side::New, 2, "is", 2, false),
         (NEW.as_bytes(), Side::Old, 2, "was", 2, false),
         (NEW.as_bytes(), Side::New, 40, "b", 4, false),
@@ -166,7 +167,11 @@ fn comments_are_placed_followed_or_marked_changed() {
             let back = saved(&real, "f", side, line, quoted, "note");
             f.review.take_back(vec![back.clone()]);
             if !first {
-                assert_eq!(f.review.unsent(), [back.clone()], "row {i} waits");
+                assert_eq!(
+                    f.review.unsent(),
+                    std::slice::from_ref(&back),
+                    "row {i} waits"
+                );
                 f.act(Action::Reload);
                 f.act(Action::Select(f.id("f")));
             }
