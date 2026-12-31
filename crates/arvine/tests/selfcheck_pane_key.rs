@@ -413,6 +413,10 @@ fn every_modifier_order_and_case_agrees_with_the_rules() {
                 if key == "tab" && ctrl {
                     continue;
                 }
+                // So are Ctrl+Shift+Up and Down: they jump between prompts.
+                if ["up", "down"].contains(&key.as_str()) && ctrl && shift && !alt {
+                    continue;
+                }
                 let word = format!("{prefix}{written}");
                 let got = match parse(&["4", &word]) {
                     Ok(Command::PaneKey(k)) => Some(k.text),
@@ -424,7 +428,7 @@ fn every_modifier_order_and_case_agrees_with_the_rules() {
             }
         }
     }
-    assert_eq!(cases, 16 * 3 * (105 + 16 * 3) - 11 * 3 * 3);
+    assert_eq!(cases, 16 * 3 * (105 + 16 * 3) - 11 * 3 * 3 - 2 * 3 * 2 * 3);
 }
 
 #[test]
