@@ -241,6 +241,12 @@ pub(super) fn pr_color(t: Theme, state: CheckState) -> gpui::Rgba {
     }
 }
 
+/// The box of a card in the scrolling column. It keeps the height of its lines,
+/// so the column scrolls when the cards do not fit.
+fn card_box() -> Div {
+    div().flex_shrink_0()
+}
+
 /// `wrap` shows a long line on several rows; otherwise it is clipped to one.
 pub(super) fn render_diff_line(t: Theme, line: ParsedDiffLine, wrap: bool) -> gpui::AnyElement {
     let (bg, fg) = match line.kind {
@@ -591,6 +597,8 @@ impl ArvineView {
                     div()
                         .w_full()
                         .h(px(4.))
+                        // Cards do not shrink, so this bar would give up all its height.
+                        .flex_shrink_0()
                         .rounded(Radius::pill())
                         .overflow_hidden()
                         .bg(t.bg_card())
@@ -775,10 +783,10 @@ impl ArvineView {
                                                     icons::icon(
                                                         icons::FOLDER_OPEN,
                                                         12.,
-                                                        t.icon(),
+                                                        t.text_muted(),
                                                     )
                                                     .group_hover("diff-file-open", |s| {
-                                                        s.text_color(t.text_primary())
+                                                        s.text_color(t.icon())
                                                     }),
                                                 ),
                                         ),
@@ -787,7 +795,7 @@ impl ArvineView {
                 )
             })
             .children(rendered_sections.into_iter().enumerate().map(|(idx, (path, lines))| {
-                div()
+                card_box()
                     .id(("diff-file-card", idx))
                     .rounded(Radius::md())
                     .overflow_hidden()
@@ -816,7 +824,7 @@ impl ArvineView {
             }))
             .when(truncated_lines > 0, |el| {
                 el.child(
-                    div()
+                    card_box()
                         .px(Space::sm())
                         .py(px(4.))
                         .rounded(Radius::sm())
@@ -836,6 +844,18 @@ impl ArvineView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_in_the_scrolling_column_never_shrink() {
+        // A card that may shrink is pressed flat instead of the column scrolling.
+        let mut card = card_box();
+        let style = card.style();
+        assert_eq!(style.flex_shrink, Some(0.0));
+        // The lines alone decide the height: nothing caps it or hides the card.
+        assert_eq!(style.size.height, None);
+        assert_eq!(style.max_size.height, None);
+        assert_eq!(style.display, None);
+    }
 
     #[test]
     fn parse_unified_diff_splits_files_and_tracks_hunk_line_numbers() {

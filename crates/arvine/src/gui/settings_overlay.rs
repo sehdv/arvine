@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use arvine_mux::review::{PendingReview, ReviewMode};
 use gpui::{
-    canvas, div, prelude::*, px, Bounds, Context, DispatchPhase, Keystroke, MouseButton,
+    canvas, div, prelude::*, px, relative, Bounds, Context, DispatchPhase, Keystroke, MouseButton,
     MouseMoveEvent, Pixels, Window,
 };
 
@@ -12,6 +12,38 @@ use crate::gui::{icons, panels, tooltips, ArvineView, STATUS_BAR_PX};
 use crate::shortcuts::{is_leader, leader_action, leader_hint, leader_live};
 use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
 use crate::theme::{save_ui_prefs, Appearance, GlassStyle, Radius, Space, Theme};
+
+/// The buttons and the status text. It never shrinks, so the shortcut hint gives way first.
+/// It is never wider than the bar, so a long status text is then cut inside it.
+fn status_left_box() -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(Space::sm())
+        .flex_shrink_0()
+        .max_w(relative(1.))
+}
+
+/// A text of the status bar: cut at its end, on one line, when there is no room.
+fn status_text_box() -> gpui::Div {
+    div().min_w(px(0.)).truncate()
+}
+
+/// A button of the status bar; it keeps its size in any window.
+fn status_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(Space::xs())
+        .h(px(24.))
+        .flex_shrink_0()
+        .rounded(Radius::sm())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(Space::xs())
+        .cursor_pointer()
+}
 
 /// One choice of a segmented control; the caller attaches the click.
 fn segment(
@@ -69,11 +101,7 @@ fn toggle(t: Theme, id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
                 .w(px(14.))
                 .h(px(14.))
                 .rounded(Radius::pill())
-                .bg(if on {
-                    gpui::white().into()
-                } else {
-                    t.text_muted()
-                }),
+                .bg(if on { t.on_accent() } else { t.text_muted() }),
         )
 }
 
@@ -242,22 +270,14 @@ impl ArvineView {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(Space::sm())
             .text_xs()
             .text_color(t.text_muted())
             .child(sheen(px(0.), t.light))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(Space::sm())
+                status_left_box()
                     .child(
-                        div()
-                            .id("status-view-btn")
-                            .px(Space::xs())
-                            .h(px(24.))
-                            .flex_shrink_0()
-                            .rounded(Radius::sm())
+                        status_button("status-view-btn")
                             .bg(if self.show_view_settings {
                                 t.bg_card_active()
                             } else {
@@ -269,11 +289,6 @@ impl ArvineView {
                             } else {
                                 t.border()
                             })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(Space::xs())
-                            .cursor_pointer()
                             .tooltip(tooltips::tip(t, "View Settings".to_string()))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -286,13 +301,15 @@ impl ArvineView {
                             .child("View"),
                     )
                     .child(self.code_peek_button(cx))
-                    .child(status_left),
+                    .child(status_text_box().child(status_left)),
             )
-            .child(if leader_live(self.leader_armed, Instant::now()) {
-                leader_hint()
-            } else {
-                crate::shortcuts::status_hint()
-            })
+            .child(
+                status_text_box().child(if leader_live(self.leader_armed, Instant::now()) {
+                    leader_hint()
+                } else {
+                    crate::shortcuts::status_hint()
+                }),
+            )
             .into_any_element()
     }
 
@@ -300,12 +317,7 @@ impl ArvineView {
         let t = self.theme;
         let shown = self.wiring.tab.shown();
         let pending = self.pending_number();
-        div()
-            .id("status-peek-btn")
-            .px(Space::xs())
-            .h(px(24.))
-            .flex_shrink_0()
-            .rounded(Radius::sm())
+        status_button("status-peek-btn")
             .bg(if shown {
                 t.bg_card_active()
             } else {
@@ -313,11 +325,6 @@ impl ArvineView {
             })
             .border_1()
             .border_color(if shown { t.border_focus() } else { t.border() })
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(Space::xs())
-            .cursor_pointer()
             .tooltip(tooltips::tip(
                 t,
                 crate::shortcuts::tip("Code Peek", Some(AppShortcut::CodePeek)),
@@ -329,7 +336,7 @@ impl ArvineView {
                     this.open_peek(cx);
                 }),
             )
-            .child(icons::code_peek(14.0))
+            .child(icons::code_peek(14.0, t))
             .child("Code Peek")
             .when(pending > 0, |el| {
                 el.child(div().text_color(t.text_muted()).child(pending.to_string()))
@@ -517,7 +524,8 @@ impl ArvineView {
                         .bg(if filled { t.icon() } else { t.border() }),
                 )
         });
-        // Drawn over the steps and centred on its own, taking no width from them.
+        // Drawn over the steps and centred on its own, taking no width from them. Two colours,
+        // as no one colour stands out on both the filled and the empty steps.
         let knob = div()
             .absolute()
             .top(px(4.))
@@ -525,7 +533,9 @@ impl ArvineView {
             .ml(px(-6.))
             .size(px(12.))
             .rounded(Radius::pill())
-            .bg(t.text_primary());
+            .bg(t.text_primary())
+            .border_2()
+            .border_color(t.on_accent());
         // Heard by the window, not by an element: the settings window blocks the root's
         // listeners, and a drag goes on past the track and past the window.
         let view = cx.entity();
@@ -1045,8 +1055,13 @@ mod tests {
         };
         let table = [
             ("fn toggle(", "enum WindowKey", "if on { t.icon() }"),
-            ("fn toggle(", "enum WindowKey", "gpui::white()"),
+            (
+                "fn toggle(",
+                "enum WindowKey",
+                ".bg(if on { t.on_accent() } else { t.text_muted() })",
+            ),
             ("let filled =", "fn render_view_settings", "t.icon()"),
+            ("let knob =", "let view =", ".border_color(t.on_accent())"),
             ("fn view_section(", "fn control(", ".text_size(px(13.))"),
             ("let pages =", "let title =", ".text_size(px(13.))"),
             (
@@ -1061,9 +1076,10 @@ mod tests {
         }
     }
 
-    /// The white knob of a switch that is on, against its orange track.
+    /// The knob of a switch that is on against its track, and the slider knob against the
+    /// steps under it: its ring on the filled ones, its core on the empty ones.
     #[test]
-    fn the_knob_stands_out_on_the_orange_track() {
+    fn the_knobs_stand_out_on_their_tracks() {
         let luminance = |c: gpui::Rgba| {
             let lin = |v: f32| {
                 if v <= 0.04045 {
@@ -1077,8 +1093,17 @@ mod tests {
         for light in [false, true] {
             let mut t = Theme::from_prefs(Default::default());
             t.light = light;
-            let ratio = 1.05 / (luminance(t.icon()) + 0.05);
-            assert!(ratio >= 3.0, "light {light}: {ratio}");
+            let table = [
+                ("on knob", t.on_accent(), t.icon()),
+                ("ring on filled", t.on_accent(), t.icon()),
+                ("core on empty", t.text_primary(), t.border()),
+                ("core in ring", t.text_primary(), t.on_accent()),
+            ];
+            for (what, a, b) in table {
+                let (a, b) = (luminance(a), luminance(b));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 3.0, "{what}, light {light}: {ratio}");
+            }
         }
     }
 
@@ -1141,6 +1166,75 @@ mod tests {
             for x in [0., left, 5000.] {
                 assert_eq!(opacity_at(x, left, width), None, "{width} {x}");
             }
+        }
+    }
+
+    /// The rules of a narrow window: the hint is cut first, then the status text, never a
+    /// button. No layout runs here, so the settings that make the rules are read.
+    #[test]
+    fn status_bar_texts_give_way_and_are_cut_on_one_line() {
+        // The hint and the status text share this box.
+        let mut text = status_text_box();
+        let style = text.style();
+        assert_ne!(style.flex_shrink, Some(0.), "it may give way");
+        assert_eq!(style.min_size.width, Some(px(0.).into()), "down to nothing");
+        assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(style.text.white_space, Some(gpui::WhiteSpace::Nowrap));
+        assert!(matches!(
+            style.text.text_overflow,
+            Some(gpui::TextOverflow::Truncate(_))
+        ));
+    }
+
+    /// In a wide window the boxes are the size of what they hold, as the bare texts were.
+    #[test]
+    fn status_bar_boxes_take_no_size_of_their_own() {
+        for (name, mut el) in [("text", status_text_box()), ("left", status_left_box())] {
+            let style = el.style();
+            assert_eq!(style.size.width, None, "{name}");
+            assert_eq!(style.flex_basis, None, "{name}");
+            assert!(style.flex_grow.unwrap_or(0.) == 0., "{name}");
+        }
+        assert_eq!(status_text_box().style().max_size.width, None);
+    }
+
+    /// The rules above hold only if the bar is built from these boxes. It cannot be built
+    /// without a window, so the source is read.
+    #[test]
+    fn status_bar_is_built_from_the_boxes_that_keep_the_rules() {
+        let src = include_str!("settings_overlay.rs").replace("\r\n", "\n");
+        let src = &src[..src.find("#[cfg(test)]").expect("tests")];
+        let from = src.find("fn render_status_bar(").expect("bar");
+        let body = &src[from..src.find("fn view_section(").expect("end of bar")];
+        let body: String = body.split_whitespace().collect();
+        for (needle, times) in [
+            (".justify_between().gap(Space::sm())", 1),
+            ("status_left_box()", 1),
+            ("status_text_box().child(status_left)", 1),
+            ("status_text_box().child(ifleader_live(", 1),
+            ("status_button(\"status-view-btn\")", 1),
+            ("status_button(\"status-peek-btn\")", 1),
+        ] {
+            assert_eq!(body.matches(needle).count(), times, "{needle}");
+        }
+    }
+
+    #[test]
+    fn status_bar_left_side_gives_way_only_after_the_hint() {
+        let mut left = status_left_box();
+        let style = left.style();
+        assert_eq!(style.flex_shrink, Some(0.), "the hint shrinks first");
+        assert_eq!(
+            style.max_size.width,
+            Some(relative(1.).into()),
+            "never wider than the bar"
+        );
+    }
+
+    #[test]
+    fn status_bar_buttons_never_shrink() {
+        for id in ["status-view-btn", "status-peek-btn"] {
+            assert_eq!(status_button(id).style().flex_shrink, Some(0.), "{id}");
         }
     }
 

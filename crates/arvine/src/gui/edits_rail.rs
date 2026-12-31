@@ -221,14 +221,8 @@ pub(super) fn pill_look(
     label: impl Into<SharedString>,
     primary: bool,
 ) -> Stateful<Div> {
-    // Dark text reads on the accent in both themes.
-    let on_accent = if t.light {
-        t.text_primary()
-    } else {
-        t.bg_dropdown()
-    };
     let (bg, border, text) = if primary {
-        (t.icon(), t.icon(), on_accent)
+        (t.icon(), t.icon(), t.on_accent())
     } else {
         (t.bg_card(), t.border(), t.text_primary())
     };
