@@ -989,8 +989,9 @@ impl Render for StagePage {
                     .overflow_hidden()
                     .child(self.diff_area(cx)),
             );
-        let page = page.children(self.page.note().map(line));
-        page.children(self.undo_line(t, cx)).child(area)
+        // The button first: the reason of a refusal appears and goes without moving it.
+        let page = page.children(self.undo_line(t, cx));
+        page.children(self.page.note().map(line)).child(area)
     }
 }
 
