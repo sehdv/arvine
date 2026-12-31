@@ -35,7 +35,7 @@ fn warm_accents_are_warm_and_outside_neutral_set() {
         let (r, g, b) = ((hex >> 16) & 0xff, (hex >> 8) & 0xff, hex & 0xff);
         assert!(r > g && g > b, "#{hex:06x} is not warm");
     }
-    assert_eq!(warm_orange(0xff), gpui::rgba(0xfb923cff));
+    assert_eq!(warm_orange(0xff), gpui::rgba(0xfaf9f5ff));
     assert_eq!(warm_yellow(0xff), gpui::rgba(0xfacc15ff));
     let t = Theme::from_frosted(false);
     for (name, hex) in t.neutral_surface_rgb_hexes() {

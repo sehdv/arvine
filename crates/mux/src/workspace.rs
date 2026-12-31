@@ -310,6 +310,12 @@ pub struct Workspace {
     pub layout: SplitNode,
     pub panes: BTreeMap<PaneId, PaneState>,
     pub git: Option<GitSummary>,
+    /// Git answered that it cannot read `cwd`.
+    #[serde(skip)]
+    pub git_unreadable: bool,
+    /// The folder `git` was read in.
+    #[serde(skip)]
+    git_cwd: Option<PathBuf>,
     #[serde(default)]
     pub worktrees: Vec<WorktreeInfo>,
     #[serde(default)]
@@ -327,6 +333,8 @@ impl Workspace {
         if let Some(p) = self.panes.get(&self.active_pane) {
             if self.cwd != p.cwd {
                 self.cwd = p.cwd.clone();
+                // `git` stays until git answers for the new directory.
+                self.git_unreadable = false;
                 // They belong to the old directory; a failed re-listing must not keep them.
                 self.worktrees.clear();
                 self.prs.clear();
@@ -388,14 +396,33 @@ impl WorkspaceManager {
     }
 
     pub fn set_workspace_git(&mut self, ws_id: WorkspaceId, cwd: &Path, git: GitSummary) -> bool {
-        if let Some(ws) = self.still_at(ws_id, cwd) {
-            if ws.git.as_ref() != Some(&git) {
-                ws.git = Some(git);
-                self.bump();
-                return true;
-            }
+        let Some(ws) = self.still_at(ws_id, cwd) else {
+            return false;
+        };
+        let changed = ws.git_unreadable || ws.git.as_ref() != Some(&git);
+        ws.git = Some(git);
+        ws.git_cwd = Some(cwd.to_path_buf());
+        ws.git_unreadable = false;
+        if changed {
+            self.bump();
         }
-        false
+        changed
+    }
+
+    /// Git gave no summary of `cwd`. A time-out says nothing about the folder, so it drops only
+    /// the state of another one.
+    pub fn git_failed(&mut self, ws_id: WorkspaceId, cwd: &Path, timed_out: bool) -> bool {
+        let Some(ws) = self.still_at(ws_id, cwd) else {
+            return false;
+        };
+        let stale = !timed_out || ws.git_cwd.as_deref() != Some(cwd);
+        let dropped = stale && ws.git.take().is_some();
+        let marked = !timed_out && !ws.git_unreadable;
+        ws.git_unreadable |= !timed_out;
+        if dropped || marked {
+            self.bump();
+        }
+        dropped || marked
     }
 
     pub fn set_workspace_worktrees(
@@ -512,6 +539,8 @@ impl WorkspaceManager {
             layout: SplitNode::Leaf(pane_id),
             panes,
             git: None,
+            git_unreadable: false,
+            git_cwd: None,
             worktrees: Vec::new(),
             prs: Vec::new(),
             prs_error: None,
@@ -755,6 +784,8 @@ impl WorkspaceManager {
                     layout: SplitNode::Leaf(pane),
                     panes: BTreeMap::from([(pane, state)]),
                     git: None,
+                    git_unreadable: false,
+                    git_cwd: None,
                     worktrees: Vec::new(),
                     prs: Vec::new(),
                     prs_error: None,
@@ -1090,18 +1121,56 @@ pub fn clean_workspace_name(raw: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Guess the agent from a terminal title or command line.
+/// Guess the agent from a terminal title or command line: its name as a word of its own, or
+/// as the program at the end of a path. A folder with the name is not an agent.
+// shortcut: paths are split at spaces, so a folder such as "the claude notes" still counts;
+// telling them apart needs the program and working folder as separate fields.
 pub fn detect_agent_from_hint(hint: &str) -> Option<AgentKind> {
     let lower = hint.to_ascii_lowercase();
-    for token in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
-        match token {
-            "claude" | "claude-code" => return Some(AgentKind::Claude),
-            "codex" | "openai-codex" => return Some(AgentKind::Codex),
-            "agy" | "antigravity" => return Some(AgentKind::Agy),
-            _ => {}
+    lower.split_whitespace().find_map(|word| {
+        // Punctuation around a word goes; a leading dot or dash is part of the name.
+        let keep = |c: char| c.is_alphanumeric() || "-_/\\".contains(c);
+        let lead = |c: char| !keep(c) && c != '.';
+        let word = word.trim_end_matches(|c: char| !keep(c));
+        // An npm package, with or without a version; anything longer is a folder.
+        let scoped = word.trim_start_matches(|c: char| lead(c) && c != '@');
+        for (package, agent) in [
+            ("@openai/codex", AgentKind::Codex),
+            ("@anthropic-ai/claude-code", AgentKind::Claude),
+        ] {
+            let version = scoped.strip_prefix(package);
+            if version
+                .is_some_and(|v| v.is_empty() || v.starts_with('@') && !v.contains(['/', '\\']))
+            {
+                return Some(agent);
+            }
         }
-    }
-    None
+        // tmux titles the terminal `session:index:name`.
+        // shortcut: any such word counts, e.g. grep's `src:12:codex`; telling them apart needs
+        // the title's source.
+        let word = word.trim_start_matches(lead);
+        let word = match word.split(':').collect::<Vec<_>>()[..] {
+            [_, index, name] if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) => {
+                name.trim_start_matches(lead)
+            }
+            _ => word,
+        };
+        let mut parts = word.rsplit(['/', '\\']);
+        let file = parts.next()?;
+        let program = [".exe", ".cmd", ".ps1"]
+            .iter()
+            .find_map(|ext| file.strip_suffix(ext));
+        // A bare file at the end of a path is a folder, unless it sits in a bin folder.
+        if program.is_none() && !matches!(parts.next(), None | Some("bin" | ".bin")) {
+            return None;
+        }
+        match program.unwrap_or(file) {
+            "claude" | "claude-code" => Some(AgentKind::Claude),
+            "codex" | "openai-codex" => Some(AgentKind::Codex),
+            "agy" | "antigravity" => Some(AgentKind::Agy),
+            _ => None,
+        }
+    })
 }
 
 /// `PATH` with `shims` first, under the variable's inherited spelling (`Path` on Windows).

@@ -22,6 +22,7 @@ mod pane_io;
 mod panels;
 mod pr_diffs;
 mod pr_list;
+mod refresh;
 mod rename;
 mod resize;
 mod ring;
@@ -41,7 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arvine_mux::approval::Approvals;
-use arvine_mux::git::{inspect_git, list_pull_requests, list_worktrees};
+use arvine_mux::git::{inspect_git, list_pull_requests, list_worktrees, readable_git};
 use arvine_mux::ipc::IpcServer;
 use arvine_mux::osc::OscEvent;
 use arvine_mux::pane_io::PaneIo;
@@ -60,7 +61,7 @@ use gpui::{
 use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
-use crate::refresh::git_refresh_due;
+use crate::refresh::{git_refresh_due, may_refresh};
 use crate::shortcuts::{is_leader, leader_action, leader_live};
 use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
 use crate::theme::{load_ui_prefs, Radius, Space, Theme, UiPrefs};
@@ -98,6 +99,7 @@ pub(super) struct ArvineView {
     show_review_flyout: bool,
     pub(super) show_sidebar: bool,
     sidebar_hover: bool,
+    sidebar_rest: Option<gpui::Task<()>>,
     pub(super) show_view_settings: bool,
     settings_page: settings_rows::Page,
     settings_query: String,
@@ -126,6 +128,8 @@ pub(super) struct ArvineView {
     wake: Wake,
     git_last: Option<(WorkspaceId, Instant)>,
     git_focus_gained: bool,
+    /// False while the window is minimised: no timed work runs then.
+    shown: bool,
     git_cwd: Option<(WorkspaceId, PathBuf)>,
     /// Bumped by every newer git write, so a late background result is dropped.
     pub(super) git_gen: Arc<AtomicU64>,
@@ -228,7 +232,7 @@ impl ArvineView {
         })
         .detach();
 
-        // Coarse 2s tick, only for what has no event source: the RSS label and the 30s git refresh.
+        // Coarse 2s tick for what has no event source; a minimised window has no use for it.
         let tick_wake = wake.clone();
         cx.spawn(async move |view, cx| loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -238,7 +242,9 @@ impl ArvineView {
                 if this.last_activity.values().any(recent) {
                     cx.notify();
                 }
-                tick_wake.notify();
+                if this.shown || this.launch_exited() {
+                    tick_wake.notify();
+                }
             });
             if ticked.is_err() {
                 break;
@@ -246,14 +252,7 @@ impl ArvineView {
         })
         .detach();
 
-        cx.observe_window_activation(window, |this, window, cx| {
-            this.eye_window_active(window.is_window_active(), cx);
-            if window.is_window_active() {
-                this.git_focus_gained = true;
-                this.wake.notify();
-            }
-        })
-        .detach();
+        Self::watch_window(window, cx);
 
         let mut view = Self {
             wiring: wiring::Wiring::new(&home, prefs),
@@ -279,6 +278,7 @@ impl ArvineView {
             show_review_flyout: false,
             show_sidebar: false,
             sidebar_hover: false,
+            sidebar_rest: None,
             show_view_settings: false,
             settings_page: settings_rows::Page::Appearance,
             settings_query: String::new(),
@@ -310,6 +310,7 @@ impl ArvineView {
             git_last,
             git_gen: Arc::default(),
             git_focus_gained: false,
+            shown: window.is_visible(),
             git_cwd: None,
             last_pty_gens: BTreeMap::new(),
             last_pty_sizes: BTreeMap::new(),
@@ -335,15 +336,7 @@ impl ArvineView {
         }
 
         // a non-keep-open launch that has exited falls back to a plain shell
-        let exited: Vec<(WorkspaceId, PaneId)> = mgr
-            .workspaces()
-            .iter()
-            .flat_map(|ws| ws.panes.keys().map(move |&pid| (ws.id, pid)))
-            .filter(|&(ws, pid)| {
-                mgr.pane_launch(ws, pid).is_some_and(|l| !l.keep_open)
-                    && ptys.get(&pid).is_some_and(|s| s.exit_code().is_some())
-            })
-            .collect();
+        let exited = Self::exited_launches(&mgr, &ptys);
         for (ws, pid) in exited {
             ptys.remove(&pid);
             self.last_pty_gens.remove(&pid);
@@ -390,6 +383,10 @@ impl ArvineView {
             }
             dirty = true;
         }
+
+        // Asked before the spawns below, which give an ended launch's pane a new shell.
+        dirty |= (self.wiring.edits.messages)
+            .program_ended(|pane| ptys.get(&pane).is_none_or(|s| s.exit_code().is_some()));
 
         for (ws_id, pid, cwd, launch) in missing {
             let env = pane_env(&self.home, Some(&ws_id.to_string()), Some(&pid.to_string()));
@@ -468,7 +465,7 @@ impl ArvineView {
         if !cwd_reports.is_empty() {
             cwd::apply_reports(&mut mgr, cwd_reports);
         }
-        if self.last_rss_refresh.elapsed() >= Duration::from_secs(2) {
+        if self.shown && self.last_rss_refresh.elapsed() >= Duration::from_secs(2) {
             self.last_rss_refresh = Instant::now();
             if let Some(bytes) = process_rss_bytes() {
                 if rss_changed(self.last_rss_bytes, bytes) {
@@ -485,7 +482,9 @@ impl ArvineView {
             self.git_last = None;
         }
         dirty |= self.pane_diffs.take_changed();
-        if git_refresh_due(self.git_last, active, self.git_focus_gained, now) {
+        if git_refresh_due(self.git_last, active, self.git_focus_gained, now)
+            && may_refresh(self.shown, self.git_last, active)
+        {
             let target = active.and_then(|id| mgr.workspace(id).map(|w| (id, w.cwd.clone())));
             if let Some((id, cwd)) = target {
                 self.git_last = Some((id, now));
@@ -504,7 +503,7 @@ impl ArvineView {
                         if git_gen.load(Ordering::SeqCst) != gen {
                             return;
                         }
-                        if let Ok(git) = git {
+                        if let Some(git) = readable_git(&mut m, id, &cwd, git) {
                             m.set_workspace_git(id, &cwd, git);
                         }
                         m.set_workspace_worktrees(id, &cwd, wts.unwrap_or_default());
@@ -809,11 +808,11 @@ impl ArvineView {
         }
     }
 
-    fn write_active_pty(&self, data: &[u8]) {
+    fn write_active_pty(&mut self, data: &[u8]) {
         self.write_active_pty_each(|_| data.to_vec());
     }
 
-    pub(super) fn write_active_pty_each(&self, make: impl Fn(&PtySession) -> Vec<u8>) {
+    pub(super) fn write_active_pty_each(&mut self, make: impl Fn(&PtySession) -> Vec<u8>) {
         if self.wiring.tab.shown() {
             return; // keys, pastes and drops never reach a hidden terminal
         }
@@ -832,11 +831,13 @@ impl ArvineView {
         };
 
         if !targets.is_empty() {
+            let messages = &mut self.wiring.edits.messages;
             let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
+            messages.program_ended(|pane| ptys.get(&pane).is_none_or(|s| s.exit_code().is_some()));
             for pane_id in targets {
                 if let Some(session) = ptys.get(&pane_id) {
                     session.scroll_to_bottom();
-                    let _ = session.write_input(&make(session));
+                    messages.write(pane_id, &make(session), |b| session.write_input(b));
                 }
             }
         }
@@ -1374,22 +1375,14 @@ impl Render for ArvineView {
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);
                 let vp = window.viewport_size();
-                let bottom_edge = f32::from(vp.height) - STATUS_BAR_PX;
-                let in_band = y >= MENUBAR_PX && y <= bottom_edge;
-                if !this.zen_mode && !this.show_sidebar && !overlay_open {
-                    let next_hover = if this.sidebar_hover {
-                        in_band && (0.0..=SIDEBAR_W_PX).contains(&x)
-                    } else {
-                        in_band && (0.0..=SIDEBAR_COMPACT_W_PX).contains(&x)
-                    };
-                    if next_hover != this.sidebar_hover {
-                        this.sidebar_hover = next_hover;
-                        cx.notify();
-                    }
-                } else if this.sidebar_hover {
-                    this.sidebar_hover = false;
-                    cx.notify();
-                }
+                let in_band = panels::in_band(y, f32::from(vp.height));
+                let edge = if this.sidebar_hover {
+                    SIDEBAR_W_PX
+                } else {
+                    SIDEBAR_COMPACT_W_PX
+                };
+                let over = in_band && (0.0..=edge).contains(&x);
+                this.hover_sidebar(over, ev.pressed_button.is_some(), window, cx);
                 if this.wiring.code_peek.reason.is_some() {
                     // Typing a deny reason: the panel stays.
                 } else if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
@@ -1482,6 +1475,7 @@ pub fn launch_gui(home: PathBuf) -> Result<(), String> {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             window_background: initial_bg,
                             titlebar: Some(TitlebarOptions {
+                                title: Some("Arvine".into()),
                                 appears_transparent: true,
                                 ..Default::default()
                             }),

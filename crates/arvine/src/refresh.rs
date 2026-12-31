@@ -25,3 +25,18 @@ pub fn git_refresh_due(
         }
     }
 }
+
+/// A minimised window refreshes only a workspace or folder it has not inspected yet (`last` is
+/// none or names another one); time and focus wait until it is shown.
+pub fn may_refresh(
+    shown: bool,
+    last: Option<(WorkspaceId, Instant)>,
+    active: Option<WorkspaceId>,
+) -> bool {
+    shown || last.map(|(ws, _)| ws) != active
+}
+
+/// True on the change from minimised to shown, when what was skipped is run once.
+pub fn came_back(was_shown: bool, shown: bool) -> bool {
+    shown && !was_shown
+}
