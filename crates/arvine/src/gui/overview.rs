@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use arvine_mux::workspace::{AgentKind, Workspace};
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 
+use super::branches;
 use super::commits;
 use super::diff_view::load_error;
 use super::feed_view::{self, parse_feed_entries};
@@ -39,6 +40,7 @@ pub enum Section {
     Prs,
     Barn,
     Commits,
+    Branches,
 }
 
 impl Section {
@@ -49,6 +51,7 @@ impl Section {
             Self::Prs => 2,
             Self::Barn => 4,
             Self::Commits => 6,
+            Self::Branches => 8,
         }
     }
 }
@@ -327,6 +330,8 @@ impl ArvineView {
         let barn_open = open.contains(&Section::Barn);
         let commits_open = open.contains(&Section::Commits);
         let commit_count = self.commits.count();
+        let branches_open = open.contains(&Section::Branches);
+        let branch_count = self.branches.count();
 
         let panes_list: Vec<_> = active_ws
             .map(|w| {
@@ -550,6 +555,37 @@ impl ArvineView {
                             "ov-see-commits",
                             Section::Commits,
                             commits_open,
+                            cx,
+                        ))
+                    }),
+            )
+            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(
+                div()
+                    .p(Space::md())
+                    .flex()
+                    .flex_col()
+                    .gap(Space::xs())
+                    .child(clickable_section_header(
+                        t,
+                        SectionHeaderSpec {
+                            id: "ov-open-branches",
+                            title: "Branches",
+                            icon: icons::BRANCH,
+                            count: branch_count,
+                            highlight: false,
+                            shortcut: None,
+                            section: Section::Branches,
+                        },
+                        cx,
+                    ))
+                    .children(self.render_branch_rows(cx))
+                    .when(has_more(branch_count, branches::PREVIEW), |el| {
+                        el.child(see_all_link(
+                            t,
+                            "ov-see-branches",
+                            Section::Branches,
+                            branches_open,
                             cx,
                         ))
                     }),
@@ -850,8 +886,14 @@ mod tests {
 
     #[test]
     fn sections_map_to_every_other_home_child_in_order() {
-        let sections = [Section::Worktrees, Section::Prs, Section::Barn];
-        assert_eq!(sections.map(Section::home_child), [0, 2, 4]);
+        let sections = [
+            Section::Worktrees,
+            Section::Prs,
+            Section::Barn,
+            Section::Commits,
+            Section::Branches,
+        ];
+        assert_eq!(sections.map(Section::home_child), [0, 2, 4, 6, 8]);
     }
 
     #[test]

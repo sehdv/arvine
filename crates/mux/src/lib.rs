@@ -3,6 +3,7 @@ pub mod agent_context;
 pub mod approval;
 pub mod arrange;
 pub mod barn;
+pub mod branches;
 pub mod commit;
 pub mod commit_tree;
 pub mod edits;

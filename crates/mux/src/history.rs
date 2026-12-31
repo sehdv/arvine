@@ -159,7 +159,7 @@ const DIFF: [&str; 13] = [
 ];
 
 /// Git's output, at most one byte over [`CAP`]. It fails with git's short reason.
-fn git(cwd: &Path, deadline: Instant, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn git(cwd: &Path, deadline: Instant, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut git = Command::new("git");
     git.arg("--no-optional-locks")
         .arg("-C")
@@ -190,7 +190,7 @@ fn git(cwd: &Path, deadline: Instant, args: &[&str]) -> Result<Vec<u8>, String> 
 }
 
 /// Output that was not cut off, as text.
-fn whole(out: Vec<u8>) -> Result<String, String> {
+pub(crate) fn whole(out: Vec<u8>) -> Result<String, String> {
     if out.len() > CAP {
         return Err("git printed too much to show (over 8 MiB)".to_string());
     }
