@@ -10,6 +10,7 @@ use crate::theme::Theme;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WsStatus {
     NeedsInput,
+    Failed,
     Review,
     Finished,
     Working,
@@ -23,6 +24,8 @@ pub(super) fn ws_status(ws: &Workspace, review: bool, working: bool) -> WsStatus
     };
     if unread(NoticeKind::NeedsInput) {
         WsStatus::NeedsInput
+    } else if unread(NoticeKind::Failed) {
+        WsStatus::Failed
     } else if review {
         WsStatus::Review
     } else if unread(NoticeKind::Finished) {
@@ -38,6 +41,7 @@ impl WsStatus {
     pub(super) fn label(self) -> Option<&'static str> {
         match self {
             Self::NeedsInput => Some("needs input"),
+            Self::Failed => Some("failed"),
             Self::Review => Some("review pending"),
             Self::Finished => Some("finished"),
             Self::Working => Some("working"),
@@ -48,6 +52,7 @@ impl WsStatus {
     pub(super) fn color(self, t: Theme) -> Option<Rgba> {
         match self {
             Self::NeedsInput => Some(t.ring_needs_input()),
+            Self::Failed => Some(t.ring_failed()),
             Self::Review => Some(t.ring_review()),
             Self::Finished => Some(t.ring_finished()),
             Self::Working => Some(t.ring_working()),
@@ -93,14 +98,14 @@ mod tests {
 
     #[test]
     fn only_idle_has_no_colour_and_colours_are_solid() {
-        use WsStatus::{Finished, Idle, NeedsInput, Review, Working};
+        use WsStatus::{Failed, Finished, Idle, NeedsInput, Review, Working};
         for appearance in [Appearance::Dark, Appearance::Light] {
             let t = Theme::from_prefs(UiPrefs {
                 appearance,
                 ..UiPrefs::default()
             });
             assert_eq!(Idle.color(t), None);
-            for status in [NeedsInput, Review, Finished, Working] {
+            for status in [NeedsInput, Failed, Review, Finished, Working] {
                 let color = status.color(t).expect("colour");
                 assert_eq!(color.a, 1.0, "{status:?}");
             }

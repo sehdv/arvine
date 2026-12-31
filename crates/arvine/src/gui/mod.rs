@@ -39,6 +39,7 @@ mod settings_rows;
 mod sheen;
 pub mod stage_commit;
 pub mod stage_page;
+pub mod start_failure;
 mod startup;
 mod tabs;
 mod terminal_element;
@@ -154,6 +155,7 @@ pub(super) struct ArvineView {
     pub(super) git_gen: Arc<AtomicU64>,
     last_pty_gens: BTreeMap<PaneId, u64>,
     last_pty_sizes: BTreeMap<PaneId, (u16, u16)>,
+    launches_seen: std::collections::BTreeSet<PaneId>,
     approvals: Arc<Approvals>,
     approval_seen: Option<(u64, Instant)>,
     wiring: wiring::Wiring,
@@ -318,6 +320,7 @@ impl ArvineView {
             git_cwd: None,
             last_pty_gens: BTreeMap::new(),
             last_pty_sizes: BTreeMap::new(),
+            launches_seen: Default::default(),
             approvals,
             approval_seen: None,
             eye: Default::default(),
@@ -344,7 +347,8 @@ impl ArvineView {
         }
 
         // a non-keep-open launch that has exited falls back to a plain shell
-        let exited = Self::exited_launches(&mgr, &ptys);
+        let (exited, raised) = refresh::sweep_launches(&mut mgr, &ptys, &mut self.launches_seen);
+        dirty |= raised;
         for (ws, pid) in exited {
             ptys.remove(&pid);
             self.last_pty_gens.remove(&pid);
@@ -419,7 +423,7 @@ impl ArvineView {
                 Err(err) => {
                     let msg = format!("could not start {program}: {err}");
                     failures.insert(pid, msg.clone());
-                    let _ = mgr.notify_pane(ws_id, pid, Some("could not start".into()), msg);
+                    refresh::could_not_start(&mut mgr, ws_id, pid, launch.as_ref(), msg);
                 }
             }
             dirty = true;
@@ -1202,7 +1206,8 @@ impl ArvineView {
                             .when(pane_dimmed(is_focused, self.sync_input, has_notif), |el| {
                                 el.opacity(t.idle_opacity())
                             })
-                            .child(terminal),
+                            .child(terminal)
+                            .children(self.start_notice(pid, snap.is_some())),
                     )
                     .children(self.render_find_bar(pid, cx))
                     .map(|pane| self.drag_probe(pid, pane))

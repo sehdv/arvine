@@ -22,7 +22,7 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 - **Git diff**: the branch in each tab's tooltip, live `+insertions / -deletions` counters in the pane headers, and a diff view of changed files, each with a file type icon, a button that shows a file in your file explorer and a box that marks it as reviewed until its diff changes. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the tab and its git status in step with where the shell actually is.
 - **Staging**: the switch above the diff page (All changes / Staging) lists staged and unstaged files and stages, unstages or discards a file, a hunk or marked lines (click a line, Shift+click a range); discarding asks first. Below the lists a commit message field and a Commit button commit what is staged (Enter makes a new line, Ctrl+Enter commits); each tab keeps its own message.
 - **Agent activity**: a barn per tab, the hook-fed log of tool use. Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for the CLI.
-- **Tab status**: a dot on each tab shows, most urgent first, that a pane needs input (amber), a review is waiting (purple), a pane finished (green) or a pane is working (blue); no dot means idle. The tooltip says the state in words.
+- **Tab status**: a dot on each tab shows, most urgent first, that a pane needs input (amber), a program failed (red), a review is waiting (purple), a pane finished (green) or a pane is working (blue); no dot means idle. The tooltip says the state in words.
 - **Pane pages**: when pane columns overflow the window, dots at the bottom of the canvas jump between pages.
 - **View and review**: the View button at the bottom left opens View Settings, a searchable window. Its pages set the look (Appearance: Dark by default, Light or Auto to follow the system, surface material and opacity), the review mode and opening the next file by itself (Review) and whether cleared sessions are kept (Edit history), and list the shortcuts (Keyboard). The app menu's Review entry also picks the [Code Peek](#code-peek-review-gate) mode: No review, Light review or Heavy review.
 - **Command palette**: `Ctrl+Shift+P` fuzzy-searches commands, tabs and panes.
@@ -266,7 +266,7 @@ arvine hook --gate --check "node ~/.arvine/check.mjs"
 
 The check can itself run an agent headless (`claude -p`, `codex exec`, `agy --print`) and turn its answer into the exit code.
 
-A pane started without `--keep-open` is replaced by a plain shell when its program ends. Interactive agents (claude, codex, agy) may show a trust or hooks prompt on first start in a folder.
+A pane started without `--keep-open` is replaced by a plain shell when its program ends. A program that ends with an error, or cannot be started, leaves a "failed" notice on its pane. A pane whose program or shell cannot be started also shows the reason in the pane itself. Interactive agents (claude, codex, agy) may show a trust or hooks prompt on first start in a folder.
 
 ## Not built yet
 
