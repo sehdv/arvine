@@ -62,6 +62,8 @@ pub struct Found {
     /// history, a resize, a switch of screens), it jumps by 2^32, past every row: the caller then
     /// does what it does without a hold.
     pub pushed: u64,
+    /// Lines the view was scrolled back, read with the rows.
+    pub scrollback_offset: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -275,21 +277,38 @@ impl PtySession {
     /// resize or clear.
     pub fn find(&self, text: &str) -> Found {
         // The lock is released before the matching.
-        let (rows, pushed) = {
+        let (rows, pushed, scrollback_offset) = {
             let emulator = self.emulator();
-            (find::rows(&emulator), emulator.pushed())
+            (
+                find::rows(&emulator),
+                emulator.pushed(),
+                emulator.scrollback_offset(),
+            )
         };
         Found {
             pushed,
+            scrollback_offset,
             ..find::search(&rows, text)
         }
     }
 
     /// Scrolls so that `row`, as `find` counts it, is visible; false when it is not there.
     pub fn show_row(&self, row: usize) -> bool {
+        self.show(|emu| find::show_row(emu, row))
+    }
+
+    /// Shows a match of an earlier `find` made while the view was held: `row` is its piece's row
+    /// and `pushed` that result's `Found::pushed`. Lines that arrived since are counted in, under
+    /// one lock with the scroll, and the hold stays on. False, with nothing changed, when the row
+    /// can no longer be placed (`pushed` jumped or the hold is off) or has left the history.
+    pub fn show_found(&self, row: usize, pushed: u64) -> bool {
+        self.show(|emu| find::show_found(emu, row, pushed))
+    }
+
+    fn show(&self, scroll: impl FnOnce(&mut Emulator) -> bool) -> bool {
         let mut emu = self.emulator();
         let before = emu.scrollback_offset();
-        let there = find::show_row(&mut emu, row);
+        let there = scroll(&mut emu);
         if emu.scrollback_offset() != before {
             self.generation.fetch_add(1, Ordering::Release);
         }

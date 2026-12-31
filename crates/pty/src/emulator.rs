@@ -238,6 +238,24 @@ impl Emulator {
         self.pushed
     }
 
+    /// Lines that moved into the history since `pushed` was read; None when the hold is off or they
+    /// could not all be tracked.
+    pub fn pushed_since(&self, pushed: u64) -> Option<usize> {
+        let lines = self.pushed.checked_sub(pushed)?;
+        if !self.hold || lines >= LOST {
+            return None;
+        }
+        usize::try_from(lines).ok()
+    }
+
+    /// Runs a `scroll` that is not the user's, so it ends no hold.
+    pub fn keep_hold(&mut self, scroll: impl FnOnce(&mut Self) -> bool) -> bool {
+        let hold = std::mem::replace(&mut self.hold, false);
+        let done = scroll(self);
+        self.hold = hold;
+        done
+    }
+
     /// When the pending synchronized update must be shown; None when there is none.
     pub fn sync_deadline(&self) -> Option<Instant> {
         self.processor.sync_timeout().sync_timeout()
