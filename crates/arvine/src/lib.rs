@@ -29,6 +29,7 @@ pub mod session;
 pub mod shell_init;
 pub mod shim;
 pub mod shortcuts;
+pub mod terminal_font;
 pub mod terminal_input;
 pub mod theme;
 pub mod wheel;
