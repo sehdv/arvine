@@ -20,6 +20,7 @@ pub mod review;
 pub mod show_file;
 pub mod stage;
 pub mod stage_list;
+mod start_failure;
 pub mod syntax;
 pub mod text_diff;
 pub mod undo_commit;

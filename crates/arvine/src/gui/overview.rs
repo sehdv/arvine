@@ -219,6 +219,12 @@ fn see_all_link(
         .into_any_element()
 }
 
+/// The distance from the right edge handed to `hover_after_move`. A held button belongs to a
+/// selection or a drag, so it must not open a closed panel.
+pub(super) fn opening_distance(hovered: bool, held: bool, from_right: Option<f32>) -> Option<f32> {
+    from_right.filter(|_| hovered || !held)
+}
+
 /// Whether the panel is shown after a mouse move. `from_right` is the pointer's distance from
 /// the window's right edge, `None` above or below the panel. A pinned panel ignores the pointer
 /// until it has been inside once.
@@ -817,6 +823,10 @@ impl ArvineView {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_overview_held_button.rs"]
+mod held_button;
 
 #[cfg(test)]
 mod tests {

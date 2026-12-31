@@ -106,9 +106,14 @@ pub fn could_not_start(
     why: String,
 ) {
     match launch {
-        Some(l) => notify_failed(mgr, ws, pane, &l.program, "could not be started".into()),
+        Some(l) => {
+            if let Some(state) = mgr.workspace_mut(ws).and_then(|w| w.panes.get_mut(&pane)) {
+                state.alive = false;
+            }
+            notify_failed(mgr, ws, pane, &l.program, "could not be started".into());
+        }
         None => {
-            let _ = mgr.notify_pane(ws, pane, Some("could not start".into()), why);
+            let _ = mgr.pane_could_not_start(ws, pane, why);
         }
     }
 }

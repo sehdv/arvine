@@ -1441,7 +1441,11 @@ impl Render for ArvineView {
                     let next_ov_hover = overview::hover_after_move(
                         this.overview_hover,
                         &mut this.overview_pinned,
-                        in_band.then_some(vp_w - x),
+                        overview::opening_distance(
+                            this.overview_hover,
+                            ev.pressed_button.is_some(),
+                            in_band.then_some(vp_w - x),
+                        ),
                         panel_w,
                     );
                     if next_ov_hover != this.overview_hover {
