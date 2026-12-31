@@ -664,6 +664,7 @@ impl ArvineView {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/selfcheck_find_hold.rs"]
 mod selfcheck_find_hold;
 #[cfg(test)]
 mod tests;
