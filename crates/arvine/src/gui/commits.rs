@@ -316,7 +316,7 @@ fn note(text: &str) -> Line {
 }
 
 /// A git error on one line, with the whole of it in the tooltip.
-fn error(why: &str) -> Line {
+pub(super) fn error(why: &str) -> Line {
     // shortcut: git's English wording; any other shows as the error itself.
     if why.contains("not a git repository") {
         return note("Not a git repository");
@@ -342,7 +342,7 @@ pub(super) fn clean_path(path: &str) -> String {
 }
 
 /// One line of at most [`MAX_CHARS`] characters, with nothing invisible in it.
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     let mut chars = text.chars();
     let mut out: String = chars.by_ref().take(MAX_CHARS).collect();
     if chars.next().is_some() {
@@ -385,9 +385,19 @@ fn shown(changes: CommitChanges) -> Shown {
     }
 }
 
+/// 0 is a date git could not read.
+fn known(time: i64) -> Option<u64> {
+    u64::try_from(time).ok().filter(|t| *t > 0)
+}
+
+/// How long before `now`, both in unix seconds; empty when the time is unknown.
+pub(super) fn age(time: i64, now: u64) -> String {
+    // A time ahead of the clock counts as now; a huge one would overflow.
+    known(time).map_or_else(String::new, |t| ago(t.min(now) * 1000))
+}
+
 fn row(commit: &Commit, now: u64, open: bool) -> Row {
-    // 0 is a date git could not read.
-    let time = u64::try_from(commit.time).ok().filter(|t| *t > 0);
+    let time = known(commit.time);
     let subject = match clean(&commit.subject) {
         s if s.trim().is_empty() => "(no subject)".to_string(),
         s => s,
@@ -397,8 +407,7 @@ fn row(commit: &Commit, now: u64, open: bool) -> Row {
         id: commit.id.clone(),
         short_id: commit.short_id.clone(),
         subject,
-        // A time ahead of the clock counts as now; a huge one would overflow.
-        age: time.map_or_else(String::new, |t| ago(t.min(now) * 1000)),
+        age: age(commit.time, now),
         tip: format!("{}\n{date}", clean(&commit.author)),
         merge: commit.merge,
         open,

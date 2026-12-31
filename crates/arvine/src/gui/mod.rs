@@ -1,4 +1,5 @@
 mod approval;
+pub mod branches;
 mod canvas;
 mod closing;
 mod code_peek;
@@ -95,6 +96,7 @@ pub(super) struct ArvineView {
     pub(super) overview_expanded: HashSet<overview::Section>,
     pr_diffs: pr_diffs::PrDiffs,
     commits: commits::Commits,
+    branches: branches::Branches,
     pub(super) feed_filter: Option<u64>,
     pub(super) selected_diff_file: Option<String>,
     pub(super) diff_tab: diff_view::DiffTab,
@@ -251,6 +253,7 @@ impl ArvineView {
             overview_expanded: HashSet::new(),
             pr_diffs: Default::default(),
             commits: Default::default(),
+            branches: Default::default(),
             feed_filter: None,
             selected_diff_file: None,
             diff_tab: diff_view::DiffTab::default(),
@@ -1169,6 +1172,7 @@ impl Render for ArvineView {
         self.reveal_focus(active_ws.as_ref(), window);
         self.sync_pr_diffs(active_ws.as_ref(), cx);
         self.sync_commits(active_ws.as_ref(), cx);
+        self.sync_branches(active_ws.as_ref(), cx);
         let peek = self.wiring.tab.shown();
         let lit = active_ws_id.filter(|_| !peek);
         self.eye_settle(cx);
