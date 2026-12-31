@@ -6,6 +6,7 @@ pub mod reviewed;
 
 use reviewed::Reviewed;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::wiring::{changed_lines, peek_tip};
@@ -39,6 +40,40 @@ pub enum DiffTab {
 /// Content width in px used for calculating the diff summary bar.
 const DIFF_DRAWER_W_PX: f32 = 460.0;
 const MAX_RENDERED_LINES: usize = 500;
+
+/// The line limit last raised by a click, for one folder and selected file.
+struct RaisedLimit {
+    cwd: Option<PathBuf>,
+    file: Option<String>,
+    limit: usize,
+}
+
+impl gpui::Global for RaisedLimit {}
+
+/// How many diff lines to draw for this folder and selected file.
+fn limit_for(kept: Option<&RaisedLimit>, cwd: Option<&Path>, file: Option<&str>) -> usize {
+    kept.filter(|k| k.cwd.as_deref() == cwd && k.file.as_deref() == file)
+        .map_or(MAX_RENDERED_LINES, |k| k.limit)
+}
+
+/// The first `limit` lines of the sections, and how many lines are left out.
+fn take_lines(sections: Vec<FileDiffSection>, limit: usize) -> (Vec<FileDiffSection>, usize) {
+    let mut budget = limit;
+    let mut left_out = 0;
+    let mut shown = Vec::new();
+    for mut section in sections {
+        if budget == 0 {
+            left_out += section.lines.len();
+            continue;
+        }
+        let take = section.lines.len().min(budget);
+        left_out += section.lines.len() - take;
+        budget -= take;
+        section.lines.truncate(take);
+        shown.push(section);
+    }
+    (shown, left_out)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
@@ -371,19 +406,13 @@ impl ArvineView {
             .filter(|s| selected_file.is_none_or(|sel| sel == s.path))
             .collect();
 
-        let mut remaining_budget = MAX_RENDERED_LINES;
-        let mut truncated_lines = 0usize;
-        let mut rendered_sections = Vec::new();
-        for section in sections {
-            if remaining_budget == 0 {
-                truncated_lines += section.lines.len();
-                continue;
-            }
-            let take = section.lines.len().min(remaining_budget);
-            truncated_lines += section.lines.len() - take;
-            remaining_budget -= take;
-            rendered_sections.push((section.path.clone(), section.lines[..take].to_vec()));
-        }
+        let kept = cx.try_global::<RaisedLimit>();
+        let limit = limit_for(kept, ws_cwd.as_deref(), selected_file);
+        let (rendered_sections, truncated_lines) =
+            take_lines(sections.into_iter().cloned().collect(), limit);
+        let shown_lines: usize = rendered_sections.iter().map(|s| s.lines.len()).sum();
+        let more_cwd = ws_cwd.clone();
+        let more_file = self.selected_diff_file.clone();
 
         div()
             .id("diff-scroll")
@@ -832,7 +861,8 @@ impl ArvineView {
                         })),
                 )
             })
-            .children(rendered_sections.into_iter().enumerate().map(|(idx, (path, lines))| {
+            .children(rendered_sections.into_iter().enumerate().map(|(idx, section)| {
+                let FileDiffSection { path, lines } = section;
                 card_box()
                     .id(("diff-file-card", idx))
                     .rounded(Radius::md())
@@ -870,9 +900,44 @@ impl ArvineView {
                         .border_1()
                         .border_color(t.border())
                         .text_color(t.text_muted())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(Space::sm())
                         .child(format!(
-                            "Showing first {MAX_RENDERED_LINES} lines ({truncated_lines} more truncated — click a file above to inspect)"
-                        )),
+                            "Showing {shown_lines} of {} lines",
+                            shown_lines + truncated_lines
+                        ))
+                        .child(
+                            div()
+                                .id("diff-show-more")
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(Radius::sm())
+                                .bg(t.bg_header())
+                                .border_1()
+                                .border_color(t.border())
+                                .text_size(px(10.))
+                                .text_color(t.text_secondary())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg_card_active()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        cx.set_global(RaisedLimit {
+                                            cwd: more_cwd.clone(),
+                                            file: more_file.clone(),
+                                            limit: limit + MAX_RENDERED_LINES,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!(
+                                    "Show {} more",
+                                    truncated_lines.min(MAX_RENDERED_LINES)
+                                )),
+                        ),
                 )
             }))
             .into_any_element()
@@ -961,3 +1026,7 @@ copy to new
         assert!((a2 + d2 - 200.0).abs() < 0.01);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_more_diff_lines.rs"]
+mod more_lines;
