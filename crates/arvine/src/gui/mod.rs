@@ -35,6 +35,7 @@ mod startup;
 mod tabs;
 mod terminal_element;
 mod tooltips;
+mod waiting_button;
 pub mod whole_file;
 mod wiring;
 mod worktrees_view;
@@ -100,6 +101,7 @@ pub(super) struct ArvineView {
     pub(super) worktree_creating: bool,
     pub(super) show_palette: bool,
     pub(super) show_menu: bool,
+    waiting_list: std::cell::RefCell<Option<waiting_button::Open>>,
     menu_at_press: bool,
     show_review_flyout: bool,
     pub(super) show_view_settings: bool,
@@ -255,6 +257,7 @@ impl ArvineView {
             worktree_creating: false,
             show_palette: false,
             show_menu: false,
+            waiting_list: Default::default(),
             menu_at_press: false,
             show_review_flyout: false,
             show_view_settings: false,
@@ -840,6 +843,9 @@ impl ArvineView {
         if self.closing_key(event, window, cx) {
             return; // so does the question before closing
         }
+        if self.waiting_key(event, cx) {
+            return;
+        }
         // Behind the settings window a half-typed reason or name waits, and gets no keys.
         if !self.show_view_settings && self.peek_key(event, window, cx) {
             return; // the deny reason never reaches the terminal
@@ -1313,6 +1319,7 @@ impl Render for ArvineView {
                 let overlay_open = this.show_view_settings
                     || this.show_menu
                     || this.show_palette
+                    || this.waiting_list.borrow().is_some()
                     || this.dragging_opacity;
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);

@@ -113,7 +113,7 @@ Press `Ctrl+Space`, then one key. `Esc` or any other key cancels, and the leader
 | Keys | Action |
 |---|---|
 | `Ctrl+Space` `h` / `l` | Shrink / grow split ratio |
-| `Ctrl+Space` `i` | Jump to next unread notification pane |
+| `Ctrl+Space` `i` | Jump to next unread notification pane (the dot and number in the top bar lists them all) |
 | `Ctrl+Space` `m` | Toggle Pane Zoom (100% canvas without losing splits) |
 | `Ctrl+Space` `v` | Paste clipboard into active terminal |
 
