@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use arvine_mux::review::{PendingReview, ReviewMode};
 use gpui::{
-    canvas, div, prelude::*, px, Bounds, Context, DispatchPhase, Keystroke, MouseButton,
+    canvas, div, prelude::*, px, relative, Bounds, Context, DispatchPhase, Keystroke, MouseButton,
     MouseMoveEvent, Pixels, Window,
 };
 
@@ -12,6 +12,38 @@ use crate::gui::{icons, panels, tooltips, ArvineView, STATUS_BAR_PX};
 use crate::shortcuts::{is_leader, leader_action, leader_hint, leader_live};
 use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
 use crate::theme::{save_ui_prefs, Appearance, GlassStyle, Radius, Space, Theme};
+
+/// The buttons and the status text. It never shrinks, so the shortcut hint gives way first.
+/// It is never wider than the bar, so a long status text is then cut inside it.
+fn status_left_box() -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(Space::sm())
+        .flex_shrink_0()
+        .max_w(relative(1.))
+}
+
+/// A text of the status bar: cut at its end, on one line, when there is no room.
+fn status_text_box() -> gpui::Div {
+    div().min_w(px(0.)).truncate()
+}
+
+/// A button of the status bar; it keeps its size in any window.
+fn status_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(Space::xs())
+        .h(px(24.))
+        .flex_shrink_0()
+        .rounded(Radius::sm())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(Space::xs())
+        .cursor_pointer()
+}
 
 /// One choice of a segmented control; the caller attaches the click.
 fn segment(
@@ -242,22 +274,14 @@ impl ArvineView {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(Space::sm())
             .text_xs()
             .text_color(t.text_muted())
             .child(sheen(px(0.), t.light))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(Space::sm())
+                status_left_box()
                     .child(
-                        div()
-                            .id("status-view-btn")
-                            .px(Space::xs())
-                            .h(px(24.))
-                            .flex_shrink_0()
-                            .rounded(Radius::sm())
+                        status_button("status-view-btn")
                             .bg(if self.show_view_settings {
                                 t.bg_card_active()
                             } else {
@@ -269,11 +293,6 @@ impl ArvineView {
                             } else {
                                 t.border()
                             })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(Space::xs())
-                            .cursor_pointer()
                             .tooltip(tooltips::tip(t, "View Settings".to_string()))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -286,13 +305,15 @@ impl ArvineView {
                             .child("View"),
                     )
                     .child(self.code_peek_button(cx))
-                    .child(status_left),
+                    .child(status_text_box().child(status_left)),
             )
-            .child(if leader_live(self.leader_armed, Instant::now()) {
-                leader_hint()
-            } else {
-                crate::shortcuts::status_hint()
-            })
+            .child(
+                status_text_box().child(if leader_live(self.leader_armed, Instant::now()) {
+                    leader_hint()
+                } else {
+                    crate::shortcuts::status_hint()
+                }),
+            )
             .into_any_element()
     }
 
@@ -300,12 +321,7 @@ impl ArvineView {
         let t = self.theme;
         let shown = self.wiring.tab.shown();
         let pending = self.pending_number();
-        div()
-            .id("status-peek-btn")
-            .px(Space::xs())
-            .h(px(24.))
-            .flex_shrink_0()
-            .rounded(Radius::sm())
+        status_button("status-peek-btn")
             .bg(if shown {
                 t.bg_card_active()
             } else {
@@ -313,11 +329,6 @@ impl ArvineView {
             })
             .border_1()
             .border_color(if shown { t.border_focus() } else { t.border() })
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(Space::xs())
-            .cursor_pointer()
             .tooltip(tooltips::tip(
                 t,
                 crate::shortcuts::tip("Code Peek", Some(AppShortcut::CodePeek)),
@@ -1141,6 +1152,75 @@ mod tests {
             for x in [0., left, 5000.] {
                 assert_eq!(opacity_at(x, left, width), None, "{width} {x}");
             }
+        }
+    }
+
+    /// The rules of a narrow window: the hint is cut first, then the status text, never a
+    /// button. No layout runs here, so the settings that make the rules are read.
+    #[test]
+    fn status_bar_texts_give_way_and_are_cut_on_one_line() {
+        // The hint and the status text share this box.
+        let mut text = status_text_box();
+        let style = text.style();
+        assert_ne!(style.flex_shrink, Some(0.), "it may give way");
+        assert_eq!(style.min_size.width, Some(px(0.).into()), "down to nothing");
+        assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(style.text.white_space, Some(gpui::WhiteSpace::Nowrap));
+        assert!(matches!(
+            style.text.text_overflow,
+            Some(gpui::TextOverflow::Truncate(_))
+        ));
+    }
+
+    /// In a wide window the boxes are the size of what they hold, as the bare texts were.
+    #[test]
+    fn status_bar_boxes_take_no_size_of_their_own() {
+        for (name, mut el) in [("text", status_text_box()), ("left", status_left_box())] {
+            let style = el.style();
+            assert_eq!(style.size.width, None, "{name}");
+            assert_eq!(style.flex_basis, None, "{name}");
+            assert!(style.flex_grow.unwrap_or(0.) == 0., "{name}");
+        }
+        assert_eq!(status_text_box().style().max_size.width, None);
+    }
+
+    /// The rules above hold only if the bar is built from these boxes. It cannot be built
+    /// without a window, so the source is read.
+    #[test]
+    fn status_bar_is_built_from_the_boxes_that_keep_the_rules() {
+        let src = include_str!("settings_overlay.rs").replace("\r\n", "\n");
+        let src = &src[..src.find("#[cfg(test)]").expect("tests")];
+        let from = src.find("fn render_status_bar(").expect("bar");
+        let body = &src[from..src.find("fn view_section(").expect("end of bar")];
+        let body: String = body.split_whitespace().collect();
+        for (needle, times) in [
+            (".justify_between().gap(Space::sm())", 1),
+            ("status_left_box()", 1),
+            ("status_text_box().child(status_left)", 1),
+            ("status_text_box().child(ifleader_live(", 1),
+            ("status_button(\"status-view-btn\")", 1),
+            ("status_button(\"status-peek-btn\")", 1),
+        ] {
+            assert_eq!(body.matches(needle).count(), times, "{needle}");
+        }
+    }
+
+    #[test]
+    fn status_bar_left_side_gives_way_only_after_the_hint() {
+        let mut left = status_left_box();
+        let style = left.style();
+        assert_eq!(style.flex_shrink, Some(0.), "the hint shrinks first");
+        assert_eq!(
+            style.max_size.width,
+            Some(relative(1.).into()),
+            "never wider than the bar"
+        );
+    }
+
+    #[test]
+    fn status_bar_buttons_never_shrink() {
+        for id in ["status-view-btn", "status-peek-btn"] {
+            assert_eq!(status_button(id).style().flex_shrink, Some(0.), "{id}");
         }
     }
 
