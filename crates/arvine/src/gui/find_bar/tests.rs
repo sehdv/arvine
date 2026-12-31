@@ -139,6 +139,12 @@ fn print(session: &PtySession, lines: usize, total: &mut usize) {
         .expect("the running program must take input");
     *total += lines;
     wait_for(session, &format!("hit {}.", *total - 1));
+    // The break after the last line may arrive after its text.
+    let until = Instant::now() + Duration::from_secs(30);
+    while session.snapshot().cursor_col != 0 {
+        assert!(Instant::now() < until, "no line break");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The text of the line the view shows as the current match.
