@@ -137,7 +137,7 @@ pub enum SplitNode {
     },
 }
 
-fn h_split(first: SplitNode, second: SplitNode) -> SplitNode {
+pub(crate) fn h_split(first: SplitNode, second: SplitNode) -> SplitNode {
     SplitNode::Split {
         axis: SplitAxis::Horizontal,
         ratio: 0.5,
@@ -184,7 +184,7 @@ impl SplitNode {
     }
 
     /// Tallest column if `target` were split down: target counts 2, other leaves 1.
-    fn stack_height_if_split_down(&self, target: PaneId) -> usize {
+    pub(crate) fn stack_height_if_split_down(&self, target: PaneId) -> usize {
         match self {
             SplitNode::Leaf(id) => {
                 if *id == target {
@@ -212,7 +212,7 @@ impl SplitNode {
         }
     }
 
-    fn contains(&self, id: PaneId) -> bool {
+    pub(crate) fn contains(&self, id: PaneId) -> bool {
         match self {
             SplitNode::Leaf(x) => *x == id,
             SplitNode::Split { first, second, .. } => first.contains(id) || second.contains(id),
@@ -238,7 +238,7 @@ impl SplitNode {
         true
     }
 
-    fn split_leaf(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
+    pub(crate) fn split_leaf(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
         match self {
             SplitNode::Leaf(id) if *id == target => {
                 *self = SplitNode::Split {
@@ -257,7 +257,7 @@ impl SplitNode {
         }
     }
 
-    fn remove_leaf(&mut self, target: PaneId) -> RemoveOutcome {
+    pub(crate) fn remove_leaf(&mut self, target: PaneId) -> RemoveOutcome {
         match self {
             SplitNode::Leaf(id) if *id == target => RemoveOutcome::RemovedSelf,
             SplitNode::Leaf(_) => RemoveOutcome::NotFound,
@@ -288,7 +288,7 @@ impl SplitNode {
     }
 }
 
-enum RemoveOutcome {
+pub(crate) enum RemoveOutcome {
     RemovedSelf,
     Collapsed,
     NotFound,
@@ -330,7 +330,7 @@ pub struct Workspace {
 
 impl Workspace {
     /// Workspace directory (crumb, git summary, diff) tracks the active pane's live cwd.
-    fn follow_active_cwd(&mut self) {
+    pub(crate) fn follow_active_cwd(&mut self) {
         if let Some(p) = self.panes.get(&self.active_pane) {
             if self.cwd != p.cwd {
                 self.cwd = p.cwd.clone();
@@ -386,7 +386,7 @@ impl WorkspaceManager {
         self.wake.clone()
     }
 
-    fn bump(&mut self) {
+    pub(crate) fn bump(&mut self) {
         self.revision += 1;
         self.wake.notify();
     }
