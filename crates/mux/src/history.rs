@@ -1,5 +1,6 @@
 //! The last commits of a folder, and what one of them changed.
 
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -33,24 +34,169 @@ pub struct CommitChanges {
 /// Blocking. The newest `limit` commits from HEAD.
 pub fn recent_commits(cwd: &Path, limit: usize) -> Result<Vec<Commit>, String> {
     let deadline = Instant::now() + TIMEOUT;
+    if !has_commit(cwd, deadline)? {
+        return Ok(Vec::new());
+    }
+    log(cwd, deadline, &[&count(limit), "HEAD"])
+}
+
+/// Blocking. The newest `limit` commits from HEAD that have `text` in the message
+/// or in the author's name, or whose id starts with it (4 or more hex digits).
+///
+/// The text is plain text. Upper and lower case are the same, for non-ASCII
+/// letters as git does it, which can depend on the system and its locale.
+pub fn find_commits(cwd: &Path, text: &str, limit: usize) -> Result<Vec<Commit>, String> {
+    let text = text.trim();
+    // git would read a text of several lines as several patterns.
+    if text.is_empty() || text.contains(['\n', '\r', '\0']) {
+        return Ok(Vec::new());
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    if !has_commit(cwd, deadline)? || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let count = count(limit);
+    let search = |args: &[&str]| {
+        let all = [&[&count, "-i", "--no-notes"], args, &["HEAD"]].concat();
+        log(cwd, deadline, &all)
+    };
+    // git ignores the case of non-ASCII letters only for fixed text. It reads
+    // fixed text wrongly after `\E`, so that goes as a regular expression.
+    // shortcut: with `\E` the case of such letters counts; drop the rule when
+    // no git in use has that fault.
+    let fixed = !text.is_ascii() && !text.contains("\\E");
+    let (mode, pattern) = if fixed {
+        ("--fixed-strings", text.to_string())
+    } else {
+        ("--basic-regexp", escape(text))
+    };
+    let mut runs = vec![search(&[mode, &format!("--grep={pattern}")])?];
+    // A name has no angle bracket.
+    if !text.contains(['<', '>']) {
+        // Only a regular expression can stop before the email address.
+        let end = if fixed { "" } else { "[^<]*<" };
+        let mut found = search(&[mode, &format!("--author={pattern}{end}")])?;
+        if fixed {
+            // shortcut: an address that has the text takes a place of the
+            // limit; ask git for more when such addresses show up.
+            let wanted = fold(text);
+            found.retain(|c| fold(&c.author).contains(&wanted));
+        }
+        runs.push(found);
+    }
+    if text.len() >= 4 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        runs.push(find_by_id(
+            cwd,
+            deadline,
+            &text.to_ascii_lowercase(),
+            limit,
+        )?);
+    }
+    Ok(newest(runs, limit))
+}
+
+/// `text` as a basic regular expression that means only itself.
+fn escape(text: &str) -> String {
+    let mut pattern = String::new();
+    for c in text.chars() {
+        if matches!(c, '.' | '[' | '\\' | '*' | '^' | '$') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// One form for all cases of each letter, also of the three Greek sigmas.
+fn fold(text: &str) -> String {
+    let lower = text.chars().flat_map(char::to_lowercase);
+    let upper = lower.flat_map(char::to_uppercase);
+    upper.flat_map(char::to_lowercase).collect()
+}
+
+/// The most commits of one id search that are checked for being part of HEAD.
+const ID_CHECKS: usize = 64;
+
+/// The commits of HEAD whose id starts with `start`, the newest first.
+fn find_by_id(
+    cwd: &Path,
+    deadline: Instant,
+    start: &str,
+    limit: usize,
+) -> Result<Vec<Commit>, String> {
+    let disambiguate = format!("--disambiguate={start}");
+    let objects = whole(git(cwd, deadline, &["rev-parse", &disambiguate])?)?;
+    let objects: Vec<&str> = objects.lines().collect();
+    let mut commits = Vec::new();
+    // A command line holds only so many ids.
+    for some in objects.chunks(300) {
+        commits.extend(log(cwd, deadline, &[&["--no-walk"], some].concat())?);
+    }
+    // A tag leads to a commit with another id.
+    commits.retain(|c| c.id.starts_with(start));
+    commits.sort_by_key(|c| std::cmp::Reverse(c.time));
+    let mut found = Vec::new();
+    // shortcut: one git run for each commit, so only the newest ID_CHECKS are
+    // checked; check them in one run when a start of 4 digits fits more.
+    for commit in commits.into_iter().take(ID_CHECKS) {
+        if found.len() == limit {
+            break;
+        }
+        let args = ["merge-base", "--is-ancestor", &commit.id, "HEAD"];
+        match git(cwd, deadline, &args) {
+            Ok(_) => found.push(commit),
+            Err(e) if e == GIT_TIMED_OUT => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(found)
+}
+
+/// One list of at most `limit` commits: the newer head of the runs goes first, so
+/// that each run keeps git's order.
+fn newest(runs: Vec<Vec<Commit>>, limit: usize) -> Vec<Commit> {
+    let mut runs: Vec<_> = runs.into_iter().map(VecDeque::from).collect();
+    let mut taken = HashSet::new();
+    let mut out = Vec::new();
+    while out.len() < limit {
+        // Of equal times the first run wins.
+        let heads = runs.iter_mut().rev().filter(|run| !run.is_empty());
+        let Some(run) = heads.max_by_key(|run| run.front().map(|c| c.time)) else {
+            break;
+        };
+        if let Some(commit) = run.pop_front() {
+            if taken.insert(commit.id.clone()) {
+                out.push(commit);
+            }
+        }
+    }
+    out
+}
+
+/// Whether HEAD has a commit: not so for a new branch, an error for a broken one
+/// or outside a repository.
+fn has_commit(cwd: &Path, deadline: Instant) -> Result<bool, String> {
     // Outside a repository the next command fails like one without a commit.
     git(cwd, deadline, &["rev-parse", "--git-dir"])?;
     let head = ["rev-parse", "-q", "--verify", "HEAD^{commit}"];
     match git(cwd, deadline, &head) {
-        Err(e) if e == GIT_TIMED_OUT => return Err(e),
-        Err(_) if unborn(cwd, deadline)? => return Ok(Vec::new()),
-        Err(_) => return Err("HEAD does not lead to a commit".to_string()),
-        Ok(_) => {}
+        Err(e) if e == GIT_TIMED_OUT => Err(e),
+        Err(_) if unborn(cwd, deadline)? => Ok(false),
+        Err(_) => Err("HEAD does not lead to a commit".to_string()),
+        Ok(_) => Ok(true),
     }
-    // git reads the count as a 32-bit number.
-    let count = format!("-n{}", limit.min(i32::MAX as usize));
+}
+
+/// git reads the count as a 32-bit number.
+fn count(limit: usize) -> String {
+    format!("-n{}", limit.min(i32::MAX as usize))
+}
+
+/// The commits that `git log` lists for `args`, with the names as written.
+fn log(cwd: &Path, deadline: Instant, args: &[&str]) -> Result<Vec<Commit>, String> {
     let format = "--format=%H%x00%h%x00%an%x00%ct%x00%P%x00%s";
-    let out = whole(git(
-        cwd,
-        deadline,
-        &[&LOG[..], &[&count, format, "HEAD", "--"]].concat(),
-    )?)?;
-    Ok(parse_log(&out))
+    let args = [&LOG[..], &["--no-mailmap", format], args, &["--"]].concat();
+    Ok(parse_log(&whole(git(cwd, deadline, &args)?)?))
 }
 
 /// Records of six NUL-ended fields; one that was cut off is left out.

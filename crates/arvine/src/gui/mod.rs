@@ -880,6 +880,9 @@ impl ArvineView {
         if self.waiting_key(event, cx) {
             return;
         }
+        if self.search_key(event, cx) {
+            return; // the typed text never reaches the pane
+        }
         // Behind the settings window a half-typed reason or name waits, and gets no keys.
         if !self.show_view_settings && self.peek_key(event, window, cx) {
             return; // the deny reason never reaches the terminal
@@ -1422,8 +1425,12 @@ impl Render for ArvineView {
                 let vp = window.viewport_size();
                 let bottom_edge = f32::from(vp.height) - STATUS_BAR_PX;
                 let in_band = y >= MENUBAR_PX && y <= bottom_edge;
-                if this.wiring.code_peek.reason.is_some() || this.message_has_keys(cx) {
-                    // Typing a deny reason or a commit message: the panel stays.
+                if this.message_has_keys(cx)
+                    || this
+                        .commits
+                        .keeps_panel(this.wiring.code_peek.reason.is_some())
+                {
+                    // Typing a deny reason, a commit message or a search: the panel stays.
                 } else if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
                     let vp_w = f32::from(vp.width);
                     let mut panel_w = overview::overview_panel_width(this.overview_page) + 20.0;

@@ -554,15 +554,18 @@ impl ArvineView {
                         cx,
                     ))
                     .children(self.render_commit_rows(cx))
-                    .when(has_more(commit_count, commits::PREVIEW), |el| {
-                        el.child(see_all_link(
-                            t,
-                            "ov-see-commits",
-                            Section::Commits,
-                            commits_open,
-                            cx,
-                        ))
-                    }),
+                    .when(
+                        !self.commits.shows_hits() && has_more(commit_count, commits::PREVIEW),
+                        |el| {
+                            el.child(see_all_link(
+                                t,
+                                "ov-see-commits",
+                                Section::Commits,
+                                commits_open,
+                                cx,
+                            ))
+                        },
+                    ),
             )
             .child(section_divider(t))
             .child(
