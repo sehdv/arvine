@@ -69,6 +69,8 @@ pub(super) struct CanvasScroll {
     seen: Option<(WorkspaceId, PaneId, bool)>,
     /// The pane the mouse moved the focus to since the last render.
     pub(super) hovered: Option<PaneId>,
+    /// A pane was asked to be brought into view since the last render.
+    asked: bool,
     /// Frames waited for the pane of a focus move that has not been scrolled to yet.
     pending: Option<u8>,
     /// The focused pane as the last frame painted it.
@@ -76,6 +78,22 @@ pub(super) struct CanvasScroll {
     /// The painted frame that later sizes are compared with, with the scroll asked for since.
     last: Rc<Cell<Option<Frame>>>,
     clicks: Rc<Clicks>,
+}
+
+impl CanvasScroll {
+    /// Asks for the focused pane to be brought into view at the next render.
+    pub(super) fn ask(&mut self) {
+        self.asked = true;
+    }
+
+    /// Starts an asked for reveal, also when a hover or a held press belongs to the pane.
+    // shortcut: a hover that moves the focus on before the next render is scrolled to as well;
+    // keep the asked pane in `asked` if that is ever seen.
+    fn take_ask(&mut self) {
+        if std::mem::take(&mut self.asked) {
+            self.pending = Some(0);
+        }
+    }
 }
 
 /// The left button on the panes.
@@ -266,7 +284,7 @@ impl ArvineView {
 
     /// Brings the focused pane into view again at the next render.
     pub(super) fn reveal_again(&mut self) {
-        self.canvas_scroll.pending = Some(0);
+        self.canvas_scroll.ask();
     }
 
     /// Scrolls the focused pane into view when the focus moves or the pane is clicked, as soon
@@ -282,6 +300,7 @@ impl ArvineView {
         let Some(ws) = ws.filter(|_| !self.wiring.tab.shown()) else {
             self.canvas_scroll.seen = None;
             self.canvas_scroll.pending = None;
+            self.canvas_scroll.asked = false;
             self.canvas_scroll.last.set(None);
             self.canvas_scroll.clicks.clicked.set(None);
             return;
@@ -292,6 +311,7 @@ impl ArvineView {
         if self.canvas_scroll.seen != seen {
             self.canvas_scroll.seen = seen;
             self.canvas_scroll.pending = awaited(hovered, ws.active_pane);
+            self.canvas_scroll.take_ask();
             self.canvas_scroll.last.set(None);
             // What is painted now predates the move: read the frame this render draws.
             window.request_animation_frame();
@@ -300,6 +320,7 @@ impl ArvineView {
         if self.canvas_scroll.clicks.clicked.take() == Some(ws.active_pane) {
             self.reveal_again();
         }
+        self.canvas_scroll.take_ask();
         let painted = painted
             .filter(|&(id, f)| id == ws.active_pane && f.view > 0.0)
             .map(|(_, f)| f);
@@ -666,6 +687,42 @@ mod tests {
             (at(200.0, 10.0), false),
         ] {
             assert_eq!(is_click(at(10.0, 10.0), up), want, "{up:?}");
+        }
+    }
+
+    #[test]
+    fn an_asked_for_reveal_beats_the_wait_and_lasts_one_render() {
+        // (asked, hovered or pressed, what a focus move to pane 1 waits for)
+        for (asked, hovered, want) in [
+            (false, None, Some(0)),
+            (false, Some(1), None),
+            (false, Some(2), Some(0)),
+            // Restore: the press is still held on the pane.
+            (true, Some(1), Some(0)),
+            (true, None, Some(0)),
+            (true, Some(2), Some(0)),
+        ] {
+            let mut scroll = CanvasScroll::default();
+            if asked {
+                scroll.ask();
+                scroll.ask();
+            }
+            scroll.pending = awaited(hovered, 1);
+            scroll.take_ask();
+            assert_eq!(scroll.pending, want, "{asked} {hovered:?}");
+            // The next render: a hover onto the pane does not scroll.
+            scroll.pending = awaited(Some(1), 1);
+            scroll.take_ask();
+            assert_eq!(scroll.pending, None, "{asked} {hovered:?}");
+        }
+        // Asked again for the pane that has the focus: nothing else set `pending`.
+        for asked in [false, true] {
+            let mut scroll = CanvasScroll::default();
+            if asked {
+                scroll.ask();
+            }
+            scroll.take_ask();
+            assert_eq!(scroll.pending, asked.then_some(0), "{asked}");
         }
     }
 

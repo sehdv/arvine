@@ -555,6 +555,7 @@ impl ArvineView {
         }
         if self.zoomed_pane.is_some() {
             self.zoomed_pane = None;
+            self.reveal_again();
         } else {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
             self.zoomed_pane = mgr
@@ -743,6 +744,7 @@ impl ArvineView {
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ws_id, pane_id)) = mgr.next_unread_pane() {
             let _ = mgr.focus_pane(ws_id, pane_id);
+            self.canvas_scroll.ask();
         }
         drop(mgr);
         window.focus(&self.focus_handle, cx);
@@ -803,6 +805,7 @@ impl ArvineView {
                 let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = mgr.focus_pane(ws_id, pane_id);
                 drop(mgr);
+                self.reveal_again();
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }

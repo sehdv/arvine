@@ -568,6 +568,7 @@ impl ArvineView {
                                         let _ = mgr.focus_pane(ws_id, pid);
                                         drop(mgr);
                                         this.wiring.tab.leave();
+                                        this.reveal_again();
                                         window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     }),
