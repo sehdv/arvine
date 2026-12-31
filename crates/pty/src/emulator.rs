@@ -151,6 +151,9 @@ impl Emulator {
             grid
         });
         let primary = self.take_grid();
+        if alternate.is_none() {
+            self.marks.resized();
+        }
         // Sets the tabs and the scroll region; the grids it resizes here are empty.
         self.term.resize(Size::new(cols, rows));
         *self.term.grid_mut() = reflow::resized(primary, &size, self.scrollback_lines);
@@ -160,6 +163,18 @@ impl Emulator {
             grid.resize(false, size.rows, size.cols);
             *self.term.grid_mut() = grid;
         }
+    }
+
+    /// To set when input is sent to the program; takes no lock of the emulator.
+    pub fn input(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.marks.input()
+    }
+
+    /// Input is going to the program, as a session says it.
+    #[cfg(test)]
+    pub fn typed(&mut self) {
+        self.input()
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Takes the active grid and leaves an empty one.

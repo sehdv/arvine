@@ -109,6 +109,8 @@ pub struct PtySession {
     writer: SharedWriter,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     emulator: Arc<Mutex<Emulator>>,
+    /// Tells the emulator that input was sent, without its lock.
+    input: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<OscEvent>>>,
     alive: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
@@ -179,11 +181,9 @@ impl PtySession {
                 .map_err(|e| format!("take pty writer: {e}"))?,
         ));
 
-        let emulator = Arc::new(Mutex::new(Emulator::new(
-            config.cols,
-            config.rows,
-            config.scrollback_lines,
-        )));
+        let emulator = Emulator::new(config.cols, config.rows, config.scrollback_lines);
+        let input = emulator.input();
+        let emulator = Arc::new(Mutex::new(emulator));
         let events = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let generation = Arc::new(AtomicU64::new(1));
@@ -210,6 +210,7 @@ impl PtySession {
             writer,
             child: Mutex::new(child),
             emulator,
+            input,
             events,
             alive,
             generation,
@@ -225,6 +226,9 @@ impl PtySession {
     }
 
     pub fn write_input(&self, bytes: &[u8]) -> Result<(), String> {
+        // Typed, pasted or sent by a command: the terminal's own replies and resizes do not
+        // come this way.
+        self.input.store(true, Ordering::SeqCst);
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         w.write_all(bytes).map_err(|e| format!("write pty: {e}"))?;
         w.flush().map_err(|e| format!("flush pty: {e}"))?;
