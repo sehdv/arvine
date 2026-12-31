@@ -1382,8 +1382,7 @@ impl Render for ArvineView {
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);
                 let vp = window.viewport_size();
-                let bottom_edge = f32::from(vp.height) - STATUS_BAR_PX;
-                let in_band = y >= MENUBAR_PX && y <= bottom_edge;
+                let in_band = panels::in_band(y, f32::from(vp.height));
                 let edge = if this.sidebar_hover {
                     SIDEBAR_W_PX
                 } else {

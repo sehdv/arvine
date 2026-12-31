@@ -10,7 +10,7 @@ use gpui::{
 use super::sheen::sheen;
 use crate::gui::canvas::agent_breakdown;
 use crate::gui::tooltips::tip;
-use crate::gui::{feed_view, icons, ArvineView};
+use crate::gui::{feed_view, icons, ArvineView, MENUBAR_PX, SIDEBAR_COMPACT_W_PX, STATUS_BAR_PX};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
@@ -34,6 +34,16 @@ fn hover_step(open: bool, waiting: bool, over: bool, allowed: bool) -> HoverStep
         (false, false) if waiting => HoverStep::Cancel,
         _ => HoverStep::Keep,
     }
+}
+
+/// Whether `y` is between the menu bar and the status bar.
+pub(super) fn in_band(y: f32, viewport_h: f32) -> bool {
+    y >= MENUBAR_PX && y <= viewport_h - STATUS_BAR_PX
+}
+
+/// Whether the pointer is over the strip of the shut sidebar.
+fn over_strip(x: f32, y: f32, viewport_h: f32) -> bool {
+    in_band(y, viewport_h) && (0.0..=SIDEBAR_COMPACT_W_PX).contains(&x)
 }
 
 /// Detailed layered-glass vector icon for the bottom-bar View settings button.
@@ -718,8 +728,14 @@ impl ArvineView {
                     cx.background_executor().timer(HOVER_REST).await;
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.sidebar_rest = None;
-                        // A keyboard overlay or leaving the window sends no move.
-                        if window.is_window_hovered() && this.may_hover_open() {
+                        // A keyboard overlay, leaving the window or a jump onto
+                        // a floating panel sends no move.
+                        let at = window.mouse_position();
+                        let height = f32::from(window.viewport_size().height);
+                        if window.is_window_hovered()
+                            && this.may_hover_open()
+                            && over_strip(f32::from(at.x), f32::from(at.y), height)
+                        {
                             this.sidebar_hover = true;
                             cx.notify();
                         }
@@ -839,7 +855,10 @@ impl ArvineView {
 
 #[cfg(test)]
 mod tests {
-    use super::{hover_step, palette_heading, workspace_initials, workspaces_label, HoverStep};
+    use super::{
+        hover_step, in_band, over_strip, palette_heading, workspace_initials, workspaces_label,
+        HoverStep,
+    };
     use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 
     #[test]
@@ -971,6 +990,56 @@ mod tests {
             let [open, waiting, over, allowed] = state;
             assert_eq!(hover_step(open, waiting, over, allowed), want, "{case}");
         }
+    }
+
+    #[test]
+    fn only_a_pointer_over_the_closed_strip_is_over_it() {
+        // x, y, viewport height
+        for (at, want, case) in [
+            ([24.0, 400.0, 800.0], true, "middle"),
+            ([900.0, 400.0, 800.0], false, "jumped to the Overview"),
+            ([0.0, 400.0, 800.0], true, "left edge"),
+            ([48.0, 400.0, 800.0], true, "right edge"),
+            ([48.5, 400.0, 800.0], false, "past the right edge"),
+            ([-1.0, 400.0, 800.0], false, "left of the window"),
+            ([24.0, 36.0, 800.0], true, "top edge"),
+            ([24.0, 35.5, 800.0], false, "menu bar"),
+            ([24.0, 768.0, 800.0], true, "bottom edge"),
+            ([24.0, 768.5, 800.0], false, "status bar"),
+            ([24.0, 500.0, 400.0], false, "below a short window"),
+            ([24.0, 900.0, 1000.0], true, "low in a tall window"),
+        ] {
+            let [x, y, height] = at;
+            assert_eq!(over_strip(x, y, height), want, "{case}");
+        }
+    }
+
+    /// Against the bounds the root handler had: a 36 px menu bar, a 32 px
+    /// status bar and a 48 px strip.
+    #[test]
+    fn the_band_and_the_strip_end_at_the_bars_and_the_width() {
+        const N: f32 = f32::NAN;
+        const I: f32 = f32::INFINITY;
+        let xs = [
+            -I, -1e9, -48., -0.5, -0., 0., 0.5, 24., 47.5, 48., 48.5, 236., 900., 1e9, I, N,
+        ];
+        let ys = [
+            -I, -1., 0., 35.5, 36., 36.5, 368., 368.5, 400., 767.5, 768., 768.5, 968., 968.5, I, N,
+        ];
+        let heights = [-5., 0., 32., 67., 68., 400., 800., 1000., 2160., I, N];
+        let mut cases = 0;
+        for height in heights {
+            for y in ys {
+                let band = y >= 36. && y <= height - 32.;
+                assert_eq!(in_band(y, height), band, "y {y}, height {height}");
+                for x in xs {
+                    let strip = band && x >= 0. && x <= 48.;
+                    assert_eq!(over_strip(x, y, height), strip, "{x}, {y}, {height}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 16 * 16 * 11);
     }
 
     #[test]
