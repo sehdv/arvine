@@ -141,7 +141,7 @@ fn menu_max_height(viewport_h: f32) -> f32 {
 }
 
 /// The number on the top bar's Code Peek button: nothing when no edit waits.
-fn peek_count(pending: usize) -> Option<String> {
+pub(super) fn peek_count(pending: usize) -> Option<String> {
     match pending {
         0 => None,
         1..=9 => Some(pending.to_string()),
@@ -415,6 +415,7 @@ impl ArvineView {
                             }),
                         ),
                     )
+                    .children(self.waiting_button(window, cx))
                     .child(
                         icon(icons::CODE_PEEK, peek_shown, "tb-peek", peek_tip, peek_keys)
                             .relative()
