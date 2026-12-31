@@ -310,6 +310,12 @@ pub struct Workspace {
     pub layout: SplitNode,
     pub panes: BTreeMap<PaneId, PaneState>,
     pub git: Option<GitSummary>,
+    /// Git answered that it cannot read `cwd`.
+    #[serde(skip)]
+    pub git_unreadable: bool,
+    /// The folder `git` was read in.
+    #[serde(skip)]
+    git_cwd: Option<PathBuf>,
     #[serde(default)]
     pub worktrees: Vec<WorktreeInfo>,
     #[serde(default)]
@@ -327,6 +333,8 @@ impl Workspace {
         if let Some(p) = self.panes.get(&self.active_pane) {
             if self.cwd != p.cwd {
                 self.cwd = p.cwd.clone();
+                // `git` stays until git answers for the new directory.
+                self.git_unreadable = false;
                 // They belong to the old directory; a failed re-listing must not keep them.
                 self.worktrees.clear();
                 self.prs.clear();
@@ -388,14 +396,33 @@ impl WorkspaceManager {
     }
 
     pub fn set_workspace_git(&mut self, ws_id: WorkspaceId, cwd: &Path, git: GitSummary) -> bool {
-        if let Some(ws) = self.still_at(ws_id, cwd) {
-            if ws.git.as_ref() != Some(&git) {
-                ws.git = Some(git);
-                self.bump();
-                return true;
-            }
+        let Some(ws) = self.still_at(ws_id, cwd) else {
+            return false;
+        };
+        let changed = ws.git_unreadable || ws.git.as_ref() != Some(&git);
+        ws.git = Some(git);
+        ws.git_cwd = Some(cwd.to_path_buf());
+        ws.git_unreadable = false;
+        if changed {
+            self.bump();
         }
-        false
+        changed
+    }
+
+    /// Git gave no summary of `cwd`. A time-out says nothing about the folder, so it drops only
+    /// the state of another one.
+    pub fn git_failed(&mut self, ws_id: WorkspaceId, cwd: &Path, timed_out: bool) -> bool {
+        let Some(ws) = self.still_at(ws_id, cwd) else {
+            return false;
+        };
+        let stale = !timed_out || ws.git_cwd.as_deref() != Some(cwd);
+        let dropped = stale && ws.git.take().is_some();
+        let marked = !timed_out && !ws.git_unreadable;
+        ws.git_unreadable |= !timed_out;
+        if dropped || marked {
+            self.bump();
+        }
+        dropped || marked
     }
 
     pub fn set_workspace_worktrees(
@@ -512,6 +539,8 @@ impl WorkspaceManager {
             layout: SplitNode::Leaf(pane_id),
             panes,
             git: None,
+            git_unreadable: false,
+            git_cwd: None,
             worktrees: Vec::new(),
             prs: Vec::new(),
             prs_error: None,
@@ -755,6 +784,8 @@ impl WorkspaceManager {
                     layout: SplitNode::Leaf(pane),
                     panes: BTreeMap::from([(pane, state)]),
                     git: None,
+                    git_unreadable: false,
+                    git_cwd: None,
                     worktrees: Vec::new(),
                     prs: Vec::new(),
                     prs_error: None,
