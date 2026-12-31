@@ -144,15 +144,47 @@ fn hides(c: char) -> bool {
         )
 }
 
+/// Whether the joiner (U+200D) at byte `i` of `line` builds an emoji: it stands between two
+/// emoji, U+FE0F may stand before it. In a run of joiners none does: it could hide data.
+/// The diff view decides the same in `marked_as_hidden`, gui/edits_diff/colour.rs.
+fn joins_emoji(line: &str, i: usize) -> bool {
+    // Emoji and skin tones, by block.
+    // shortcut: a joiner between two plain symbols of these blocks stays unmarked; take
+    // Unicode's emoji list if one ever hides there.
+    let emoji = |c: Option<char>| {
+        matches!(
+            c,
+            Some(
+                '\u{2194}'..='\u{2195}'
+                | '\u{2600}'..='\u{27bf}'
+                | '\u{2b00}'..='\u{2bff}'
+                | '\u{1f300}'..='\u{1faff}',
+            )
+        )
+    };
+    let mut before = line[..i].chars().rev();
+    let last = match before.next() {
+        Some('\u{fe0f}') => before.next(),
+        c => c,
+    };
+    emoji(last) && emoji(line[i..].chars().nth(1))
+}
+
 /// `line` as it is shown; `cut` is set when it is too long.
 fn shown(line: &str, cut: &mut bool) -> String {
-    let mut chars = line.chars().flat_map(|c| match c {
+    let mut chars = line.char_indices().flat_map(|(i, c)| match c {
         '\t' => std::iter::repeat_n(' ', 4),
+        '\u{200d}' if joins_emoji(line, i) => std::iter::repeat_n(c, 1),
         c if hides(c) => std::iter::repeat_n(char::REPLACEMENT_CHARACTER, 1),
         c => std::iter::repeat_n(c, 1),
     });
-    let text = chars.by_ref().take(MAX_CHARS).collect();
+    let mut text: String = chars.by_ref().take(MAX_CHARS).collect();
     *cut |= chars.next().is_some();
+    // Only the length limit can leave a kept joiner last: what it joined is not shown.
+    if text.ends_with('\u{200d}') {
+        text.pop();
+        text.push(char::REPLACEMENT_CHARACTER);
+    }
     text
 }
 

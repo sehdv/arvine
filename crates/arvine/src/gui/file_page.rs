@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use gpui::{
     div, prelude::*, px, uniform_list, AnyElement, Context, Div, KeyDownEvent, Keystroke,
-    ListHorizontalSizingBehavior, ScrollStrategy, UniformListScrollHandle, Window,
+    ListHorizontalSizingBehavior, Pixels, Rgba, ScrollStrategy, UniformListScrollHandle, Window,
 };
 
 use super::code_peek_diff::visible;
@@ -104,6 +104,13 @@ impl FilePage {
             }
         };
         true
+    }
+
+    /// How far the lines are scrolled sideways.
+    fn sideways(&self) -> f32 {
+        self.open.as_ref().map_or(0., |open| {
+            pinned_at(open.scroll.0.borrow().base_handle.offset().x)
+        })
     }
 
     /// Moves the lines by one key.
@@ -240,35 +247,71 @@ fn button(t: Theme, id: &'static str) -> gpui::Stateful<Div> {
 }
 
 /// One numbered line; `marked` is the line the page was opened at.
-fn line_row(t: Theme, row: usize, line: &str, numbers: f32, marked: bool) -> Div {
+/// `at` is how far the lines are scrolled sideways.
+fn line_row(t: Theme, row: usize, line: &str, numbers: f32, marked: bool, at: f32) -> Div {
     div()
         .w_full()
         .h(px(ROW))
         .flex()
         .items_center()
-        .gap(Space::md())
         .pr(Space::md())
-        .border_l_2()
-        .border_color(gpui::transparent_black())
-        .when(marked, |el| {
-            el.bg(t.bg_card_active()).border_color(t.border_focus())
-        })
-        .child(
-            div()
-                .w(px(numbers))
-                .ml(Space::sm())
-                .flex_shrink_0()
-                .flex()
-                .justify_end()
-                .text_color(t.text_muted())
-                .child((row + 1).to_string()),
-        )
+        .when(marked, |el| el.bg(t.bg_card_active()))
+        // Holds the room of the number; the one seen is drawn last, above the text.
+        .child(number_cell(t, numbers, String::new(), marked).invisible())
         .child(
             div()
                 .whitespace_nowrap()
                 .text_color(t.text_primary())
                 .child(line.to_string()),
         )
+        .child(pinned_cell(t, row, numbers, marked, at))
+}
+
+/// The number of a line with the edge of the marked one.
+fn number_cell(t: Theme, numbers: f32, number: String, marked: bool) -> Div {
+    div()
+        .h(px(ROW))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .pl(Space::sm())
+        .pr(Space::md())
+        .border_l_2()
+        .border_color(gpui::transparent_black())
+        .when(marked, |el| el.border_color(t.border_focus()))
+        .child(
+            div()
+                .w(px(numbers))
+                .flex()
+                .justify_end()
+                .text_color(t.text_muted())
+                .child(number),
+        )
+}
+
+/// The number cell at the left edge of a list scrolled `at` pixels sideways.
+fn pinned_cell(t: Theme, row: usize, numbers: f32, marked: bool, at: f32) -> Div {
+    number_cell(t, numbers, (row + 1).to_string(), marked)
+        .absolute()
+        .top_0()
+        .left(px(at))
+        // Only then is there text under it.
+        .when(at > 0., |el| {
+            let solid = Rgba {
+                a: 1.,
+                ..t.bg_floating()
+            };
+            el.bg(if marked {
+                solid.blend(t.bg_card_active())
+            } else {
+                solid
+            })
+        })
+}
+
+/// Where the number cell stands in its row for the list's sideways offset, which is 0 or less.
+fn pinned_at(offset: Pixels) -> f32 {
+    (-f32::from(offset)).max(0.)
 }
 
 impl ArvineView {
@@ -408,9 +451,10 @@ impl ArvineView {
                     let Some(Content::Shown { lines, .. }) = shown else {
                         return Vec::new();
                     };
+                    let at = this.file_page.sideways();
                     let rows = lines.iter().enumerate().skip(range.start).take(range.len());
                     rows.map(|(row, line)| {
-                        line_row(this.theme, row, line, numbers, marked == Some(row))
+                        line_row(this.theme, row, line, numbers, marked == Some(row), at)
                     })
                     .collect()
                 });
@@ -466,3 +510,7 @@ impl ArvineView {
 #[cfg(test)]
 #[path = "../../tests/unit/selfcheck_file_page.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_file_page_sideways.rs"]
+mod sideways;
