@@ -57,7 +57,8 @@ fn width(ch: char) -> usize {
 #[test]
 fn matches_are_given_in_cells() {
     // (output, needle, matches). 10 columns, 3 rows: row 2 is the top of the screen.
-    let table: &[(&str, &str, &[&[(usize, u16, u16)]])] = &[
+    type Pieces<'a> = &'a [(usize, u16, u16)];
+    let table: &[(&str, &str, &[Pieces])] = &[
         // Case.
         (
             "abc ABC Abc",

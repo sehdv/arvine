@@ -115,7 +115,7 @@ fn counting(scrollback_lines: usize) -> PtySession {
         scrollback_lines,
         ..Default::default()
     })
-    .unwrap();
+    .expect("node must start in a pseudo-terminal");
     wait_for(&session, "ready");
     session
 }
@@ -136,7 +136,7 @@ fn wait_for(session: &PtySession, text: &str) {
 fn print(session: &PtySession, lines: usize, total: &mut usize) {
     session
         .write_input(format!("{lines}\r").as_bytes())
-        .unwrap();
+        .expect("the running program must take input");
     *total += lines;
     wait_for(session, &format!("hit {}.", *total - 1));
 }

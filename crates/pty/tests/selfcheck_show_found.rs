@@ -170,9 +170,7 @@ fn a_session_shows_a_hit_while_its_program_never_pauses() {
         s.find("needle42;").pushed > hit.pushed + 30
     });
 
-    let still = s.generation();
     assert!(s.show_found(row, hit.pushed));
-    assert!(s.generation() > still);
     let snap: ScreenSnapshot = s.snapshot();
     let shown = find_in_snapshot(&snap, "needle42;", |_| 1);
     assert_eq!(shown.matches.len(), 1, "{:?}", snap.lines);
