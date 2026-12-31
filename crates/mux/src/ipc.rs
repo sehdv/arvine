@@ -10,6 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 use crate::approval::{Approvals, Decision};
+use crate::arrange::Side;
 use crate::barn::BarnEntry;
 use crate::git::allocate_worktree;
 use crate::pane_io::PaneIo;
@@ -40,6 +41,17 @@ pub struct AgentSend {
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 const AGENT_SEND_MAX: usize = 8192;
 const NOTICE_MAX: usize = 200;
+
+/// Where `PlacePane` puts a pane: at a side of the target, or in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    LeftOf,
+    RightOf,
+    Above,
+    Below,
+    SwapWith,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -117,6 +129,13 @@ pub enum IpcCommand {
         pane_id: PaneId,
         to_workspace: Option<WorkspaceId>,
         name: Option<String>,
+    },
+    /// Moves `pane_id` beside `target` in the same workspace, or swaps the two.
+    PlacePane {
+        workspace_id: WorkspaceId,
+        pane_id: PaneId,
+        target: PaneId,
+        place: Place,
     },
     /// A `git` or `gh` call seen by a pane's shim; `args` excludes the program.
     Shim {
@@ -421,6 +440,11 @@ fn fix_workspace(manager: &Arc<Mutex<WorkspaceManager>>, mut cmd: IpcCommand) ->
             ..
         }
         | IpcCommand::MovePane {
+            workspace_id: w,
+            pane_id: p,
+            ..
+        }
+        | IpcCommand::PlacePane {
             workspace_id: w,
             pane_id: p,
             ..
@@ -933,6 +957,31 @@ fn dispatch_locked(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> I
                     workspace_id: dest,
                     pane_id,
                 },
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
+        IpcCommand::PlacePane {
+            workspace_id,
+            pane_id,
+            target,
+            place,
+        } => {
+            if pane_id == target {
+                return err("a pane cannot be placed next to itself");
+            }
+            let side = match place {
+                Place::LeftOf => Some(Side::Left),
+                Place::RightOf => Some(Side::Right),
+                Place::Above => Some(Side::Above),
+                Place::Below => Some(Side::Below),
+                Place::SwapWith => None,
+            };
+            let done = match side {
+                Some(side) => mgr.place_pane(workspace_id, pane_id, target, side),
+                None => mgr.swap_panes(workspace_id, pane_id, target),
+            };
+            match done {
+                Ok(_) => IpcResponse::Ok,
                 Err(message) => IpcResponse::Error { message },
             }
         }
