@@ -67,7 +67,7 @@ use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::refresh::{git_refresh_due, may_refresh};
 use crate::shortcuts::{is_leader, leader_action, leader_live};
 use crate::terminal_input::{map_keystroke, tab_step, AppShortcut, InputAction};
-use crate::theme::{load_ui_prefs, Radius, Space, Theme, UiPrefs};
+use crate::theme::{load_ui_prefs, pane_dimmed, Radius, Space, Theme, UiPrefs};
 
 /// Menubar height in px; matches gui/menu.rs.
 const MENUBAR_PX: f32 = 36.0;
@@ -1176,6 +1176,9 @@ impl ArvineView {
                             .font_family("Consolas")
                             .text_xs()
                             .text_color(t.text_primary())
+                            .when(pane_dimmed(is_focused, self.sync_input, has_notif), |el| {
+                                el.opacity(t.idle_opacity())
+                            })
                             .child(terminal),
                     )
                     .map(|pane| self.measured(pid, is_focused, pane))
