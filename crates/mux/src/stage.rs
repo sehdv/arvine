@@ -144,6 +144,11 @@ fn act(action: Action, cwd: &Path, path: &str, part: &Part, seen: Seen) -> Resul
     if action == Action::Discard && diff.status == "A" && !diff.untracked {
         return Err("cannot discard an intent-to-add file".into());
     }
+    // A link to a folder counts as that folder, as a junction does on Windows. "is_dir"
+    // follows the link, and nothing else that is untracked and has a diff leads to a folder.
+    if action == Action::Discard && diff.untracked && repo.top.join(path).is_dir() {
+        return Err(format!("is a folder: {path}"));
+    }
     if action == Action::Discard && !diff.untracked {
         repo.nothing_in_the_way(path)?;
     }
