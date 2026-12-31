@@ -1,12 +1,14 @@
 //! The row of tabs, one per workspace, for the top bar.
 
 use std::cell::Cell;
+use std::f32::consts::PI;
 
 use arvine_mux::git::GitSummary;
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{
-    canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, AnyElement,
-    Bounds, Context, Div, MouseButton, MouseDownEvent, Rgba, ScrollHandle, Stateful,
+    canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, radians, size,
+    AnyElement, Bounds, Context, Div, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollHandle,
+    Stateful, TransformationMatrix,
 };
 
 use super::ring::WsStatus;
@@ -15,7 +17,7 @@ use super::{icons, ArvineView};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
 
-/// Width of the fade over an edge of the row that hides tabs.
+/// Width of the fade over an edge of the row that hides tabs, and of the chevron on it.
 const FADE: f32 = 12.;
 /// How far a layout may be off by rounding.
 const SLACK: f32 = 0.5;
@@ -74,12 +76,25 @@ fn hidden(offset: f32, max: f32) -> (bool, bool) {
     (-offset > SLACK, max + offset > SLACK)
 }
 
-/// Fades the edges of the row that hide tabs. It is painted after the row's layout, so it is never
-/// a frame behind, and it takes no clicks.
+/// Where the chevron of an edge goes. Its lines stay in the middle third, within a tab's padding,
+/// so a tab that ends at the edge keeps its close button and status dot clear.
+fn edge_mark(row: Bounds<Pixels>, right: bool) -> Bounds<Pixels> {
+    let x = if right {
+        row.right() - px(FADE)
+    } else {
+        row.left()
+    };
+    let y = row.center().y - px(FADE / 2.);
+    Bounds::new(point(x, y), size(px(FADE), px(FADE)))
+}
+
+/// Fades the edges of the row that hide tabs and marks them with a chevron, as the fade alone does
+/// not show over empty space. It is painted after the row's layout, so it is never a frame behind,
+/// and it takes no clicks.
 fn edge_fades(t: Theme, scroll: ScrollHandle) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, _| {
+        move |bounds, _, window, cx| {
             let (left, right) = hidden(
                 f32::from(scroll.offset().x),
                 f32::from(scroll.max_offset().x),
@@ -101,6 +116,21 @@ fn edge_fades(t: Theme, scroll: ScrollHandle) -> impl IntoElement {
                         linear_color_stop(clear, 1.),
                     );
                     window.paint_quad(fill(Bounds::new(origin, strip), fade));
+                    let at_right = origin == far;
+                    let mark = edge_mark(bounds, at_right);
+                    // There is no left chevron: the right one, turned half round its centre.
+                    let turn = if at_right {
+                        TransformationMatrix::unit()
+                    } else {
+                        let centre = mark.center().scale(window.scale_factor());
+                        TransformationMatrix::unit()
+                            .translate(centre + centre)
+                            .rotate(radians(PI))
+                    };
+                    let path = icons::CHEVRON_RIGHT.into();
+                    let color = t.list_icon().into();
+                    // A missing icon leaves the fade; there is nothing to undo.
+                    let _ = window.paint_svg(mark, path, None, turn, color, cx);
                 }
             }
         },
@@ -452,6 +482,28 @@ mod tests {
         // A row that was never drawn shows nothing.
         assert!(!in_view((0., 0.), (0., 0.)));
         assert!(!in_view((0., 0.), (0., 84.)));
+    }
+
+    #[test]
+    fn a_chevron_sits_on_its_edge_clear_of_what_a_tab_shows_there() {
+        for (left, width, height) in [(0., 12., 26.), (8., 84., 26.), (140.5, 900., 30.)] {
+            let row = Bounds::new(point(px(left), px(5.)), size(px(width), px(height)));
+            for right in [false, true] {
+                let mark = edge_mark(row, right);
+                assert_eq!(mark.size, size(px(12.), px(12.)));
+                assert_eq!(mark.center().y, row.center().y);
+                // The chevron's lines: the middle third, measured from the row's edge.
+                let (near, far) = if right {
+                    let ink = mark.right() - px(4.);
+                    (row.right() - ink, row.right() - (mark.left() + px(4.)))
+                } else {
+                    let ink = mark.left() + px(4.);
+                    (ink - row.left(), mark.right() - px(4.) - row.left())
+                };
+                // Close button and icon start one padding inside a tab that ends at the edge.
+                assert!(near >= px(0.) && far <= Space::sm(), "{width} {right}");
+            }
+        }
     }
 
     #[test]
