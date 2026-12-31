@@ -252,7 +252,7 @@ fn the_old_rows_are_all_still_there_around_the_two_new_ones() {
     assert_eq!(old[..3], ["Theme", "Surface", "Opacity"]);
     assert_eq!(old[3], "Commit and merge review");
     let all = rows();
-    for query in ["text size", "INSTALLED", "terminal", "how large"] {
+    for query in ["text size", "INSTALLED", "terminal font", "how large"] {
         let found = visible(&all, Page::Keyboard, query);
         assert!(!found.is_empty(), "{query}");
         assert!(
