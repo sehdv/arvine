@@ -50,9 +50,18 @@ pub fn recent_commits(cwd: &Path, limit: usize) -> Result<Vec<Commit>, String> {
         deadline,
         &[&LOG[..], &[&count, format, "HEAD", "--"]].concat(),
     )?)?;
-    let fields: Vec<&str> = out.split('\0').collect();
-    Ok(fields
-        .chunks_exact(6)
+    Ok(parse_log(&out))
+}
+
+/// Records of six NUL-ended fields; one that was cut off is left out.
+fn parse_log(out: &str) -> Vec<Commit> {
+    let mut fields: Vec<&str> = out.split('\0').collect();
+    // What follows the last NUL is no field.
+    fields.pop();
+    fields
+        .as_chunks::<6>()
+        .0
+        .iter()
         .map(|f| {
             Commit {
                 id: f[0].to_string(),
@@ -64,7 +73,7 @@ pub fn recent_commits(cwd: &Path, limit: usize) -> Result<Vec<Commit>, String> {
                 merge: f[4].contains(' '),
             }
         })
-        .collect())
+        .collect()
 }
 
 /// Whether HEAD names a branch that has no commit yet, rather than a broken one.
@@ -186,4 +195,53 @@ fn whole(out: Vec<u8>) -> Result<String, String> {
         return Err("git printed too much to show (over 8 MiB)".to_string());
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(id: &str, author: &str, time: i64, subject: &str, merge: bool) -> Commit {
+        Commit {
+            id: id.to_string(),
+            short_id: format!("s{id}"),
+            author: author.to_string(),
+            time,
+            subject: subject.to_string(),
+            merge,
+        }
+    }
+
+    #[test]
+    fn parse_log_reads_whole_records_in_order() {
+        // As git prints them with -z: a NUL after every field and every record.
+        let first = "a\0sa\0Ann\x007\0p q\0one\0";
+        let second = "b\0sb\0Bob\x005\0p\0two\0";
+        let one = commit("a", "Ann", 7, "one", true);
+        let two = commit("b", "Bob", 5, "two", false);
+        let both = format!("{first}{second}");
+        assert_eq!(parse_log(&both), [one.clone(), two]);
+        // A record cut off anywhere before its last NUL.
+        for cut in [
+            "c",
+            "c\0sc",
+            "c\0sc\0Cy\x003\0p",
+            "c\0sc\0Cy\x003\0p\0",
+            "c\0sc\0Cy\x003\0p\0thr",
+        ] {
+            let got = parse_log(&format!("{first}{cut}"));
+            assert_eq!(got, std::slice::from_ref(&one), "{cut:?}");
+            assert_eq!(parse_log(cut), [], "{cut:?}");
+        }
+        assert_eq!(parse_log(""), []);
+    }
+
+    #[test]
+    fn parse_log_keeps_empty_fields_in_their_place() {
+        // No author, unreadable time, no parent, no subject; then a full one.
+        let out = "a\0sa\0\0\0\0\0b\0sb\0Bob\x00soon\0\0two\0";
+        let empty = commit("a", "", 0, "", false);
+        let next = commit("b", "Bob", 0, "two", false);
+        assert_eq!(parse_log(out), [empty, next]);
+    }
 }
