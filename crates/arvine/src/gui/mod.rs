@@ -32,6 +32,7 @@ mod ring;
 mod settings_overlay;
 mod settings_rows;
 mod sheen;
+pub mod start_failure;
 mod startup;
 mod tabs;
 mod terminal_element;
@@ -1109,7 +1110,8 @@ impl ArvineView {
                             .font_family("Consolas")
                             .text_xs()
                             .text_color(t.text_primary())
-                            .child(terminal),
+                            .child(terminal)
+                            .children(self.start_notice(pid, snap.is_some())),
                     )
                     .map(|pane| self.measured(pid, is_focused, pane))
             }
