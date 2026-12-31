@@ -1014,26 +1014,68 @@ mod tests {
         }
     }
 
-    /// Against the bounds the root handler had: a 36 px menu bar, a 32 px
-    /// status bar and a 48 px strip.
+    // Edges, both sides of them and broken values.
+    const YS: [f32; 16] = [
+        f32::NEG_INFINITY,
+        -1.,
+        0.,
+        35.5,
+        36.,
+        36.5,
+        368.,
+        368.5,
+        400.,
+        767.5,
+        768.,
+        768.5,
+        968.,
+        968.5,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    const HEIGHTS: [f32; 11] = [
+        -5.,
+        0.,
+        32.,
+        67.,
+        68.,
+        400.,
+        800.,
+        1000.,
+        2160.,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+
+    /// The band the root handler had: a 36 px menu bar and a 32 px status bar.
+    fn old_band(y: f32, height: f32) -> bool {
+        (36. ..=height - 32.).contains(&y)
+    }
+
     #[test]
-    fn the_band_and_the_strip_end_at_the_bars_and_the_width() {
+    fn the_band_ends_at_the_bars() {
+        let mut cases = 0;
+        for height in HEIGHTS {
+            for y in YS {
+                assert_eq!(in_band(y, height), old_band(y, height), "{y}, {height}");
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 16 * 11);
+    }
+
+    #[test]
+    fn the_strip_ends_at_the_bars_and_its_width() {
         const N: f32 = f32::NAN;
         const I: f32 = f32::INFINITY;
         let xs = [
             -I, -1e9, -48., -0.5, -0., 0., 0.5, 24., 47.5, 48., 48.5, 236., 900., 1e9, I, N,
         ];
-        let ys = [
-            -I, -1., 0., 35.5, 36., 36.5, 368., 368.5, 400., 767.5, 768., 768.5, 968., 968.5, I, N,
-        ];
-        let heights = [-5., 0., 32., 67., 68., 400., 800., 1000., 2160., I, N];
         let mut cases = 0;
-        for height in heights {
-            for y in ys {
-                let band = y >= 36. && y <= height - 32.;
-                assert_eq!(in_band(y, height), band, "y {y}, height {height}");
+        for height in HEIGHTS {
+            for y in YS {
                 for x in xs {
-                    let strip = band && x >= 0. && x <= 48.;
+                    let strip = old_band(y, height) && (0. ..=48.).contains(&x);
                     assert_eq!(over_strip(x, y, height), strip, "{x}, {y}, {height}");
                     cases += 1;
                 }
