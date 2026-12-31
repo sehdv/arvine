@@ -248,9 +248,14 @@ impl Page {
         list.iter().find(|f| f.path == choice.path)
     }
 
+    /// Whether the stage, unstage and discard buttons work now.
+    fn ready(&self) -> bool {
+        self.hold == Hold::Free && !self.committing() && matches!(self.diff, Some(Ok(_)))
+    }
+
     /// The job a button press asks for. None: the button is inert now.
     pub fn press(&mut self, act: Act, target: Target) -> Option<Job> {
-        if self.hold != Hold::Free || self.committing() {
+        if !self.ready() {
             return None;
         }
         let (_, cwd) = self.place.as_ref()?;
@@ -684,7 +689,12 @@ impl StagePage {
     }
 
     fn button(&self, act: Act, target: Target, cx: &mut Context<Self>) -> Stateful<Div> {
-        pill_look(self.theme, act.label(), act.label(), false)
+        let t = self.theme;
+        pill_look(t, act.label(), act.label(), false)
+            // Muted like the Commit button while a press would do nothing.
+            .when(!self.page.ready(), |b| {
+                b.text_color(t.text_muted()).opacity(0.5).cursor_default()
+            })
             .flex_shrink_0()
             .py(px(0.))
             .on_mouse_down(
@@ -1047,5 +1057,8 @@ impl ArvineView {
 
 #[cfg(test)]
 mod selfcheck_stage_heights;
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_stage_ready.rs"]
+mod selfcheck_stage_ready;
 #[cfg(test)]
 mod tests;
