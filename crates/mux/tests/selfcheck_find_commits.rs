@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::slice;
 
 use arvine_mux::history::{find_commits, recent_commits};
 
@@ -278,13 +279,13 @@ fn ids_are_found_by_their_start() {
         assert!(ids(repo.path(), text, 9).contains(&first), "{text}");
     }
     assert_eq!(ids(repo.path(), start, 9), [mention.clone(), first.clone()]);
-    assert_eq!(ids(repo.path(), start, 1), [mention.clone()]);
-    assert_eq!(ids(repo.path(), &first, 9), [first.clone()]);
+    assert_eq!(ids(repo.path(), start, 1), slice::from_ref(&mention));
+    assert_eq!(ids(repo.path(), &first, 9), slice::from_ref(&first));
     // Too short, inside the id, past its end, and no commit of HEAD.
     let past = format!("{first}0");
     let none = [&first[8..20], &past, &unreachable, &tree, &blob, &tag];
     // Three digits are only a text, here one of the message that names the id.
-    assert_eq!(ids(repo.path(), &first[..3], 9), [mention.clone()]);
+    assert_eq!(ids(repo.path(), &first[..3], 9), slice::from_ref(&mention));
     for text in none {
         assert_eq!(ids(repo.path(), text, 9), [""; 0], "{text}");
     }
@@ -385,7 +386,7 @@ fn shallow_clone_is_searched_to_its_edge() {
     let source = format!("file:///{}", path.trim_start_matches('/'));
     let target = at.to_string_lossy();
     repo.git(&["clone", "-q", "--depth", "1", &source, &target]);
-    assert_eq!(ids(&at, "plum", 9), [new.clone()]);
+    assert_eq!(ids(&at, "plum", 9), slice::from_ref(&new));
     assert_eq!(ids(&at, &new[..10], 9), [new]);
     assert_eq!(ids(&at, &old, 9), [""; 0]);
 }
@@ -441,8 +442,8 @@ fn settings_and_replace_refs_change_nothing() {
     let args = ["commit-tree", "-p", &one, "-m", "mango", &tree];
     let other = run(repo.path(), &args, b"", "Nora", 20);
     repo.git(&["replace", &two, &other]);
-    assert_eq!(ids(repo.path(), "mango", 9), [two.clone()]);
-    assert_eq!(ids(repo.path(), "Nora", 9), [two.clone()]);
+    assert_eq!(ids(repo.path(), "mango", 9), slice::from_ref(&two));
+    assert_eq!(ids(repo.path(), "Nora", 9), slice::from_ref(&two));
     assert_eq!(ids(repo.path(), "axb", 9), [""; 0]);
     assert_eq!(ids(repo.path(), &two[..10], 9), [two]);
 }
@@ -592,7 +593,11 @@ fn names_with_odd_letters_after_the_match_are_found() {
         let id = run(repo.path(), &args, &text, "Cora", 1);
         repo.git(&["update-ref", "HEAD", &id]);
         for wanted in ["Quokka", "quok"] {
-            assert_eq!(ids(repo.path(), wanted, 9), [id.clone()], "{tail:?}");
+            assert_eq!(
+                ids(repo.path(), wanted, 9),
+                slice::from_ref(&id),
+                "{tail:?}"
+            );
         }
     }
 }
@@ -630,7 +635,7 @@ fn long_texts_and_other_folders() {
     let long = "w.".repeat(3000);
     let first = repo.by("Cora", 10, &long);
     let second = repo.by("Cora", 20, "kiwi");
-    assert_eq!(ids(repo.path(), &long, 9), [first.clone()]);
+    assert_eq!(ids(repo.path(), &long, 9), slice::from_ref(&first));
     for count in [41, 64, 65, 500] {
         assert_eq!(ids(repo.path(), &"a".repeat(count), 9), [""; 0], "{count}");
     }
@@ -645,8 +650,16 @@ fn long_texts_and_other_folders() {
     repo.git(&["worktree", "add", "-q", "--detach", &linked_at]);
     repo.git(&["clone", "-q", "--bare", ".", &bare_at]);
     for folder in [repo.path(), &under, &linked, &bare] {
-        assert_eq!(ids(folder, "kiwi", 9), [second.clone()], "{folder:?}");
-        assert_eq!(ids(folder, &first[..12], 9), [first.clone()], "{folder:?}");
+        assert_eq!(
+            ids(folder, "kiwi", 9),
+            slice::from_ref(&second),
+            "{folder:?}"
+        );
+        assert_eq!(
+            ids(folder, &first[..12], 9),
+            slice::from_ref(&first),
+            "{folder:?}"
+        );
     }
     repo.git(&["checkout", "-q", "--orphan", "empty"]);
     for text in ["kiwi", &first[..12]] {
@@ -670,9 +683,9 @@ fn a_cut_off_parent_is_not_found_and_more_settings_change_nothing() {
         repo.git(&["config", key, value]);
     }
     assert_eq!(ids(repo.path(), "fig", 9), [new.clone(), old.clone()]);
-    assert_eq!(ids(repo.path(), &old[..10], 9), [old.clone()]);
+    assert_eq!(ids(repo.path(), &old[..10], 9), slice::from_ref(&old));
     repo.git(&["branch", &old[..10], &new]);
-    assert_eq!(ids(repo.path(), &old[..10], 9), [old.clone()]);
+    assert_eq!(ids(repo.path(), &old[..10], 9), slice::from_ref(&old));
     repo.git(&["replace", "--graft", &new]);
     for text in ["fig", &old[..10], &old] {
         let got = ids(repo.path(), text, 9);
@@ -687,7 +700,7 @@ fn sha256_ids_are_found() {
     let id = repo.by("Cora", 10, "one");
     assert_eq!(id.len(), 64);
     for text in [&id[..4], &id[..40], &id[..41], &id] {
-        assert_eq!(ids(repo.path(), text, 9), [id.clone()], "{text}");
+        assert_eq!(ids(repo.path(), text, 9), slice::from_ref(&id), "{text}");
     }
 }
 
