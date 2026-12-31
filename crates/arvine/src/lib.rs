@@ -23,6 +23,7 @@ pub mod paste;
 pub mod paste_image;
 pub mod refresh;
 pub mod rename;
+pub mod repo_files;
 pub mod resize;
 pub mod selection;
 pub mod session;
