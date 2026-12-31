@@ -195,7 +195,8 @@ fn list_tells_empty_missing_and_broken_apart() {
 #[test]
 fn list_and_message_keep_any_subject_and_author_whole() {
     let repo = Repo::new();
-    let cases: [(&[u8], &str, &[u8], &str, &str); 6] = [
+    type Case<'a> = (&'a [u8], &'a str, &'a [u8], &'a str, &'a str);
+    let cases: [Case; 6] = [
         (b"a", "", b"", "a", ""),
         (b"a", "", b"\"q\" %x00 %s\ttab\n", "a", "\"q\" %x00 %s\ttab"),
         (
