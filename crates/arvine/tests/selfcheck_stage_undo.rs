@@ -500,7 +500,8 @@ fn a_discard_is_taken_back_for_any_bytes_name_and_tab_folder() {
     let limit = vec![0; LIMIT as usize];
     let crlf: &[u8] = b"one\r\ntwo\r\n";
     // Path, what HEAD holds (none: untracked), what stands there before the discard.
-    let cases: [(&str, Option<&[u8]>, &[u8]); 8] = [
+    type Case<'a> = (&'a str, Option<&'a [u8]>, &'a [u8]);
+    let cases: [Case; 8] = [
         ("sub/deep/er/new", None, b"nested\n"),
         ("empty", None, b""),
         ("\u{fc} \u{65e5} name.txt", None, b"text\n"),
