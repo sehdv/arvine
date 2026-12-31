@@ -25,7 +25,7 @@ mod panels;
 pub mod poll_dirty;
 mod pr_diffs;
 mod pr_list;
-mod refresh;
+pub mod refresh;
 mod rename;
 mod resize;
 mod ring;
@@ -138,6 +138,7 @@ pub(super) struct ArvineView {
     pub(super) git_gen: Arc<AtomicU64>,
     last_pty_gens: BTreeMap<PaneId, u64>,
     last_pty_sizes: BTreeMap<PaneId, (u16, u16)>,
+    launches_seen: std::collections::BTreeSet<PaneId>,
     approvals: Arc<Approvals>,
     approval_seen: Option<(u64, Instant)>,
     wiring: wiring::Wiring,
@@ -293,6 +294,7 @@ impl ArvineView {
             git_cwd: None,
             last_pty_gens: BTreeMap::new(),
             last_pty_sizes: BTreeMap::new(),
+            launches_seen: Default::default(),
             approvals,
             approval_seen: None,
             eye: Default::default(),
@@ -318,7 +320,8 @@ impl ArvineView {
         }
 
         // a non-keep-open launch that has exited falls back to a plain shell
-        let exited = Self::exited_launches(&mgr, &ptys);
+        let (exited, raised) = refresh::sweep_launches(&mut mgr, &ptys, &mut self.launches_seen);
+        dirty |= raised;
         for (ws, pid) in exited {
             ptys.remove(&pid);
             self.last_pty_gens.remove(&pid);
@@ -393,7 +396,7 @@ impl ArvineView {
                 Err(err) => {
                     let msg = format!("could not start {program}: {err}");
                     failures.insert(pid, msg.clone());
-                    let _ = mgr.notify_pane(ws_id, pid, Some("could not start".into()), msg);
+                    refresh::could_not_start(&mut mgr, ws_id, pid, launch.as_ref(), msg);
                 }
             }
             dirty = true;

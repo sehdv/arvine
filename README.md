@@ -258,7 +258,7 @@ arvine hook --gate --check "node ~/.arvine/check.mjs"
 
 The check can itself run an agent headless (`claude -p`, `codex exec`, `agy --print`) and turn its answer into the exit code.
 
-A pane started without `--keep-open` is replaced by a plain shell when its program ends. Interactive agents (claude, codex, agy) may show a trust or hooks prompt on first start in a folder.
+A pane started without `--keep-open` is replaced by a plain shell when its program ends. A program that ends with an error, or cannot be started, leaves a "failed" notice on its pane. Interactive agents (claude, codex, agy) may show a trust or hooks prompt on first start in a folder.
 
 ## Not built yet
 
