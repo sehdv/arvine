@@ -368,6 +368,8 @@ pub struct WorkspaceManager {
     active_workspace: Option<WorkspaceId>,
     order: Vec<WorkspaceId>,
     workspaces: BTreeMap<WorkspaceId, Workspace>,
+    #[serde(skip)]
+    closed: Vec<restore::ClosedWorkspace>,
 }
 
 impl WorkspaceManager {
@@ -575,6 +577,7 @@ impl WorkspaceManager {
     }
 
     pub fn close_workspace(&mut self, ws_id: WorkspaceId) -> Result<(), String> {
+        self.remember_closed(ws_id);
         if self.workspaces.remove(&ws_id).is_none() {
             return Err(format!("workspace {ws_id} not found"));
         }
