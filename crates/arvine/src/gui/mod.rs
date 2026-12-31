@@ -746,6 +746,7 @@ impl ArvineView {
                 self.file_search.close();
                 cx.notify();
             }
+            "tab" => self.tab_palette_group(ks.modifiers, cx),
             "up" => {
                 self.select_palette(self.palette_row().saturating_sub(1));
                 cx.notify();

@@ -141,7 +141,7 @@ impl FileSearch {
 }
 
 /// The name to search for and the line to open at; none when the name is under two characters.
-fn name_and_line(query: &str) -> Option<(&str, Option<u32>)> {
+pub(super) fn name_and_line(query: &str) -> Option<(&str, Option<u32>)> {
     let (name, line) = repo_files::split_line(query.trim());
     (name.trim().chars().count() >= 2).then_some((name, line))
 }
