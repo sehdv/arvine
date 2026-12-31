@@ -5,8 +5,8 @@ use std::cell::Cell;
 use arvine_mux::git::GitSummary;
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Div, MouseButton, MouseDownEvent, ScrollHandle,
-    Stateful,
+    canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, AnyElement,
+    Bounds, Context, Div, MouseButton, MouseDownEvent, Rgba, ScrollHandle, Stateful,
 };
 
 use super::ring::WsStatus;
@@ -15,8 +15,10 @@ use super::{icons, ArvineView};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
 
-/// Pane icons a tab shows before it counts the rest.
-const MAX_ICONS: usize = 4;
+/// Width of the fade over an edge of the row that hides tabs.
+const FADE: f32 = 12.;
+/// How far a layout may be off by rounding.
+const SLACK: f32 = 0.5;
 /// Hover group of one tab: its close button shows with it.
 const TAB_GROUP: &str = "tab";
 
@@ -35,21 +37,82 @@ pub(super) struct TabRow {
 }
 
 impl TabRow {
-    /// The item to scroll into view: only when the lit tab or its place changed.
-    fn scroll_target(&self, lit: Option<(Lit, usize)>) -> Option<usize> {
+    /// The item to scroll into view: when the lit tab or its place changed, or when it was in
+    /// view as last laid out, so that it stays there. A row scrolled away from it is left alone.
+    fn scroll_target(&self, lit: Option<(Lit, usize)>, seen: bool) -> Option<usize> {
         let before = self.shown.replace(lit);
-        lit.filter(|_| before != lit).map(|(_, at)| at)
+        lit.filter(|_| seen || before != lit).map(|(_, at)| at)
+    }
+
+    /// Whether the item at `at` was in view, as last laid out and scrolled since.
+    fn seen(&self, at: usize) -> bool {
+        let view = self.scroll.bounds();
+        let offset = self.scroll.offset().x;
+        self.scroll.bounds_for_item(at).is_some_and(|tab| {
+            in_view(
+                (f32::from(view.left()), f32::from(view.right())),
+                (
+                    f32::from(tab.left() + offset),
+                    f32::from(tab.right() + offset),
+                ),
+            )
+        })
     }
 }
 
-/// The icons of a tab, from whether each pane runs an agent, and how many panes have none.
-fn pane_icons(agents: impl Iterator<Item = bool>) -> (Vec<&'static str>, usize) {
-    let mut shown: Vec<_> = agents
-        .map(|agent| if agent { icons::AGENT } else { icons::TERMINAL })
-        .collect();
-    let more = shown.len().saturating_sub(MAX_ICONS);
-    shown.truncate(MAX_ICONS);
-    (shown, more)
+/// Whether nothing of a tab is cut off, both given as left and right edges. A tab wider than the
+/// row is in view when both start together.
+fn in_view(view: (f32, f32), tab: (f32, f32)) -> bool {
+    let width = view.1 - view.0;
+    let right = tab.1.min(tab.0 + width);
+    width > 0. && tab.0 >= view.0 - SLACK && right <= view.1 + SLACK
+}
+
+/// Whether tabs are hidden to the left and to the right, from the row's offset (zero or less) and
+/// the farthest it scrolls.
+fn hidden(offset: f32, max: f32) -> (bool, bool) {
+    (-offset > SLACK, max + offset > SLACK)
+}
+
+/// Fades the edges of the row that hide tabs. It is painted after the row's layout, so it is never
+/// a frame behind, and it takes no clicks.
+fn edge_fades(t: Theme, scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let (left, right) = hidden(
+                f32::from(scroll.offset().x),
+                f32::from(scroll.max_offset().x),
+            );
+            // Opaque also over frosted glass, or the tabs would show through.
+            let solid = Rgba {
+                a: 1.,
+                ..t.bg_menubar()
+            };
+            let clear = Rgba { a: 0., ..solid };
+            let strip = size(px(FADE), bounds.size.height);
+            let far = point(bounds.right() - px(FADE), bounds.top());
+            // 90 degrees runs left to right, 270 right to left.
+            for (shown, origin, angle) in [(left, bounds.origin, 90.), (right, far, 270.)] {
+                if shown {
+                    let fade = linear_gradient(
+                        angle,
+                        linear_color_stop(solid, 0.),
+                        linear_color_stop(clear, 1.),
+                    );
+                    window.paint_quad(fill(Bounds::new(origin, strip), fade));
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// The icon of a tab, from whether its active pane runs an agent, and how many other panes it has.
+fn tab_icon(agent: bool, panes: usize) -> (&'static str, usize) {
+    let icon = if agent { icons::AGENT } else { icons::TERMINAL };
+    (icon, panes.saturating_sub(1))
 }
 
 /// The branch git last reported, else the one the workspace's worktree was made for.
@@ -66,11 +129,11 @@ fn tab_tip(name: &str, branch: Option<&str>, status: WsStatus) -> String {
     tip
 }
 
-/// A tab's least width: 84 px, or more where its icons and counts would be cut off or leave no
-/// start of the name. `extra` is the width of what follows the icons before the name.
-fn min_width(icons: usize, extra: f32) -> f32 {
-    // Padding, close button and gap, 24 px of name; each icon with its gap.
-    (60. + 16. * icons as f32 + extra).max(84.)
+/// A tab's least width: 84 px, or more where its count would be cut off or leave no start of the
+/// name. `extra` is the width of what follows the icon before the name.
+fn min_width(extra: f32) -> f32 {
+    // Padding, close button and gap, the icon and its gap, 24 px of name.
+    (76. + extra).max(84.)
 }
 
 /// The frame of a tab.
@@ -142,7 +205,8 @@ impl ArvineView {
                 Some((Lit::Workspace(id), at))
             })
         };
-        if let Some(item) = self.tab_row.scroll_target(at) {
+        let seen = at.is_some_and(|(_, at)| self.tab_row.seen(at));
+        if let Some(item) = self.tab_row.scroll_target(at, seen) {
             self.tab_row.scroll.scroll_to_item(item);
         }
         div()
@@ -152,18 +216,25 @@ impl ArvineView {
             .gap(Space::xs())
             .child(
                 div()
-                    .id("tab-scroll")
+                    .relative()
                     .min_w(px(0.))
-                    .overflow_x_scroll()
-                    .track_scroll(&self.tab_row.scroll)
                     .flex()
-                    .items_center()
-                    .gap(Space::xs())
-                    .children(workspaces.iter().map(|ws| {
-                        let is_lit = lit == Some(ws.id);
-                        self.render_tab(ws, is_lit, self.status_of(ws, &in_review), cx)
-                    }))
-                    .children(self.render_peek_tab(cx)),
+                    .child(
+                        div()
+                            .id("tab-scroll")
+                            .min_w(px(0.))
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tab_row.scroll)
+                            .flex()
+                            .items_center()
+                            .gap(Space::xs())
+                            .children(workspaces.iter().map(|ws| {
+                                let is_lit = lit == Some(ws.id);
+                                self.render_tab(ws, is_lit, self.status_of(ws, &in_review), cx)
+                            }))
+                            .children(self.render_peek_tab(cx)),
+                    )
+                    .child(edge_fades(t, self.tab_row.scroll.clone())),
             )
             .child(
                 div()
@@ -199,14 +270,25 @@ impl ArvineView {
         let t = self.theme;
         let ws_id = ws.id;
         let ws_name = ws.name.clone();
-        let (pane_icons, more) = pane_icons(ws.panes.values().map(|p| p.agent.is_some()));
+        let active = ws.panes.get(&ws.active_pane);
+        let agent = active.is_some_and(|p| p.agent.is_some());
+        let (icon, more) = tab_icon(agent, ws.panes.len());
         let icon_color = if lit { t.icon() } else { t.text_muted() };
         let editing = matches!(&self.rename_edit, Some(e) if e.ws == ws_id);
         let label = self.sidebar_label(ws_id, &ws.name);
         let branch = tab_branch(ws.git.as_ref(), ws.worktree_branch.as_deref());
         let count = if more > 0 { 24. } else { 0. };
-        let dot = if status.color(t).is_some() { 10. } else { 0. };
-        tab(t, lit, min_width(pane_icons.len(), count + dot))
+        // The dot sits on the icon's corner, so a tab is as wide with it as without.
+        let dot = status.color(t).map(|color| {
+            div()
+                .absolute()
+                .top(px(-2.))
+                .right(px(-2.))
+                .size(px(6.))
+                .rounded_full()
+                .bg(color)
+        });
+        tab(t, lit, min_width(count))
             .id(("tab", ws_id))
             .on_mouse_down(
                 MouseButton::Left,
@@ -226,24 +308,21 @@ impl ArvineView {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| {
-                    this.close_workspace_by_id(ws_id, window, cx);
+                    this.ask_or_close_workspace_by_id(ws_id, window, cx);
                 }),
             )
             .child(
                 tab_body()
                     .id(("tab-body", ws_id))
                     .tooltip(tip(t, tab_tip(&ws.name, branch, status)))
-                    .children(
-                        pane_icons
-                            .into_iter()
-                            .map(|path| icons::icon(path, 12., icon_color).flex_shrink_0()),
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(icons::icon(icon, 12., icon_color))
+                            .children(dot),
                     )
                     .children((more > 0).then(|| div().flex_shrink_0().child(format!("+{more}"))))
-                    .children(
-                        status.color(t).map(|color| {
-                            div().size(px(6.)).flex_shrink_0().rounded_full().bg(color)
-                        }),
-                    )
                     .child(div().min_w(px(0.)).map(|el| {
                         if editing {
                             // Right-aligned overflow keeps the caret in view.
@@ -265,7 +344,7 @@ impl ArvineView {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.close_workspace_by_id(ws_id, window, cx);
+                            this.ask_or_close_workspace_by_id(ws_id, window, cx);
                         }),
                     ),
             )
@@ -281,7 +360,7 @@ impl ArvineView {
         let pending = Some(self.pending_number()).filter(|n| *n > 0);
         // "12 pending" and its gap.
         let count = if pending.is_some() { 64. } else { 0. };
-        let entry = tab(t, lit, min_width(1, count))
+        let entry = tab(t, lit, min_width(count))
             .id("tab-peek")
             .on_mouse_down(
                 MouseButton::Left,
@@ -325,56 +404,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_icon_per_pane_up_to_four_then_a_count() {
-        const A: bool = true;
-        const S: bool = false;
-        let (a, s) = (icons::AGENT, icons::TERMINAL);
-        let cases: [(&[bool], &[&str], usize); 8] = [
-            (&[], &[], 0),
-            (&[S], &[s], 0),
-            (&[A], &[a], 0),
-            (&[A, S, S, A], &[a, s, s, a], 0),
-            (&[S, A, A, S], &[s, a, a, s], 0),
-            (&[A, A, A, A, A], &[a, a, a, a], 1),
-            (&[S, S, S, S, A], &[s, s, s, s], 1),
-            (&[A, S, A, S, A, S, A, S, A], &[a, s, a, s], 5),
-        ];
-        for (panes, shown, more) in cases {
-            let got = pane_icons(panes.iter().copied());
-            assert_eq!(got, (shown.to_vec(), more), "{panes:?}");
-        }
-    }
-
-    #[test]
-    fn every_pane_is_an_icon_or_counted() {
-        for n in 0..=40usize {
-            for every in 1..=4 {
-                let panes: Vec<bool> = (0..n).map(|i| i % every == 0).collect();
-                let (shown, more) = pane_icons(panes.iter().copied());
-                assert_eq!(
-                    (shown.len(), shown.len() + more),
-                    (n.min(4), n),
-                    "{panes:?}"
-                );
-                for (path, agent) in shown.iter().zip(&panes) {
-                    assert_eq!(*path == icons::AGENT, *agent, "{panes:?}");
-                }
+    fn a_tab_shows_its_active_panes_icon_and_counts_the_others() {
+        for agent in [true, false] {
+            let icon = if agent { icons::AGENT } else { icons::TERMINAL };
+            assert_eq!(tab_icon(agent, 0), (icon, 0), "no panes");
+            for panes in 1..=40 {
+                assert_eq!(tab_icon(agent, panes), (icon, panes - 1), "{agent} {panes}");
             }
         }
     }
 
     #[test]
     fn a_tab_is_never_too_narrow_for_its_marks() {
-        for n in 0..=4usize {
-            for extra in [0., 10., 24., 34., 64.] {
-                let width = min_width(n, extra);
-                // Padding 16, close button 16 and its gap 4, then the marks.
-                let marks = 36. + 16. * n as f32 + extra;
-                assert!((84. ..=220.).contains(&width), "{n} {extra}: {width}");
-                assert!(width >= marks + 24., "{n} {extra}: {width}");
-            }
+        for extra in [0., 24., 34., 64.] {
+            let width = min_width(extra);
+            // Padding 16, close button 16 and its gap 4, the icon and its gap 16.
+            let marks = 52. + extra;
+            assert!((84. ..=220.).contains(&width), "{extra}: {width}");
+            assert!(width >= marks + 24., "{extra}: {width}");
         }
-        assert_eq!(min_width(1, 0.), 84.);
+        assert_eq!(min_width(0.), 84.);
+    }
+
+    #[test]
+    fn a_tab_is_in_view_only_when_none_of_it_is_cut_off() {
+        let view = (100., 300.);
+        let cases = [
+            ((100., 200.), true),
+            ((150., 250.), true),
+            ((200., 300.), true),
+            // Rounding in the layout does not count as cut off.
+            ((99.7, 180.), true),
+            ((220., 300.3), true),
+            // Cut at an edge, or wholly outside.
+            ((90., 190.), false),
+            ((250., 350.), false),
+            ((0., 90.), false),
+            ((310., 400.), false),
+            // Wider than the row: in view when they start together.
+            ((100., 400.), true),
+            ((60., 360.), false),
+            ((130., 430.), false),
+        ];
+        for (tab, want) in cases {
+            assert_eq!(in_view(view, tab), want, "{tab:?}");
+        }
+        // A row that was never drawn shows nothing.
+        assert!(!in_view((0., 0.), (0., 0.)));
+        assert!(!in_view((0., 0.), (0., 84.)));
+    }
+
+    #[test]
+    fn an_edge_is_marked_only_when_tabs_are_hidden_past_it() {
+        // Offset (zero or less) and the largest scroll, then what is hidden left and right.
+        let cases = [
+            (0., 0., (false, false)),
+            (0., 0.3, (false, false)),
+            (0., 200., (false, true)),
+            (-0.3, 200., (false, true)),
+            (-80., 200., (true, true)),
+            (-199.7, 200., (true, false)),
+            (-200., 200., (true, false)),
+        ];
+        for (offset, max, want) in cases {
+            assert_eq!(hidden(offset, max), want, "{offset} of {max}");
+        }
     }
 
     #[test]
@@ -435,22 +529,29 @@ mod tests {
         ];
         for before in states {
             for after in states {
-                let row = TabRow::default();
-                row.scroll_target(before);
-                let want = after.filter(|_| after != before).map(|(_, at)| at);
-                assert_eq!(row.scroll_target(after), want, "{before:?} -> {after:?}");
-                assert_eq!(row.scroll_target(after), None, "{after:?} again");
+                for seen in [true, false] {
+                    let row = TabRow::default();
+                    row.scroll_target(before, false);
+                    let place = after.map(|(_, at)| at);
+                    let want = place.filter(|_| seen || after != before);
+                    let got = row.scroll_target(after, seen);
+                    assert_eq!(got, want, "{before:?} -> {after:?}, {seen}");
+                    // Drawn again: followed while in view, else left alone.
+                    assert_eq!(row.scroll_target(after, seen), place.filter(|_| seen));
+                }
             }
         }
     }
 
+    /// What is lit, and the item to scroll to.
+    type Step = (Option<(Lit, usize)>, Option<usize>);
+
     #[test]
-    fn scrolls_only_when_the_lit_tab_or_its_place_changes() {
+    fn a_tab_out_of_view_is_scrolled_to_only_when_it_or_its_place_changes() {
         let tab = |id, at| Some((Lit::Workspace(id), at));
         let peek = |at| Some((Lit::Peek, at));
-        // Each step: what is lit, and the item to scroll to.
-        let runs: [&[(Option<(Lit, usize)>, Option<usize>)]; 7] = [
-            // First show, then drawn again (a hand scroll in between is left alone).
+        let runs: [&[Step]; 7] = [
+            // First show, then drawn again with the lit tab scrolled away by hand.
             &[(tab(1, 3), Some(3)), (tab(1, 3), None), (tab(1, 3), None)],
             // Another tab, and back.
             &[
@@ -486,7 +587,8 @@ mod tests {
         for (run, steps) in runs.iter().enumerate() {
             let row = TabRow::default();
             for (step, (lit, want)) in steps.iter().enumerate() {
-                assert_eq!(row.scroll_target(*lit), *want, "run {run} step {step}");
+                let got = row.scroll_target(*lit, false);
+                assert_eq!(got, *want, "run {run} step {step}");
             }
         }
     }

@@ -119,6 +119,14 @@ pub fn rows() -> Vec<Row> {
             Control::KeepHistory,
         ),
         chord("New tab", S::NewWorkspace),
+        keys(
+            "Next or previous tab",
+            format!(
+                "{} / {}",
+                long_label(S::NextTab).unwrap_or_default(),
+                long_label(S::PreviousTab).unwrap_or_default()
+            ),
+        ),
         chord("Split right", S::SplitRight),
         chord("Split down", S::SplitDown),
         chord("Close pane", S::ClosePane),
@@ -175,13 +183,13 @@ mod tests {
             ("Appearance", icons::GLASS, 3),
             ("Review", icons::CHECK, 2),
             ("Edit history", icons::FILE_TEXT, 1),
-            ("Keyboard", icons::SETTINGS, 17),
+            ("Keyboard", icons::SETTINGS, 18),
         ];
         for (page, (label, icon, count)) in Page::ALL.into_iter().zip(want) {
             assert_eq!((page.label(), page.icon()), (label, icon));
             assert_eq!(titles(page, "").len(), count, "{label}");
         }
-        assert_eq!(rows().len(), 23);
+        assert_eq!(rows().len(), 24);
     }
 
     #[test]
@@ -218,6 +226,7 @@ mod tests {
             got,
             [
                 ("New tab", "Ctrl+Shift+N"),
+                ("Next or previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
                 ("Split right", "Ctrl+Shift+D"),
                 ("Split down", "Ctrl+Shift+E"),
                 ("Close pane", "Ctrl+Shift+W"),
@@ -282,7 +291,7 @@ mod tests {
                 assert_eq!(titles(page, query), want, "{query:?} on {page:?}");
             }
         }
-        assert_eq!(titles(Page::Review, "keyboard").len(), 17);
+        assert_eq!(titles(Page::Review, "keyboard").len(), 18);
     }
 
     #[test]
@@ -298,7 +307,8 @@ mod tests {
         }
         for page in Page::ALL {
             assert!(titles(page, "WorkSpace").is_empty(), "{page:?}");
-            assert_eq!(titles(page, "tab"), ["New tab"], "{page:?}");
+            let tabs = ["New tab", "Next or previous tab"];
+            assert_eq!(titles(page, "tab"), tabs, "{page:?}");
             assert_eq!(titles(page, "new tab"), ["New tab"], "{page:?}");
             assert_eq!(titles(page, "barn"), ["Barn"], "{page:?}");
         }
