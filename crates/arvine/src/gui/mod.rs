@@ -16,6 +16,7 @@ pub mod eye_mark;
 pub mod feed_view;
 mod find_bar;
 mod icons;
+mod image_diff_view;
 mod keep_comments;
 mod menu;
 mod mouse;
@@ -106,6 +107,7 @@ pub(super) struct ArvineView {
     pr_diffs: pr_diffs::PrDiffs,
     commits: commits::Commits,
     branches: branches::Branches,
+    image_diffs: image_diff_view::ImageDiffs,
     pub(super) feed_filter: Option<u64>,
     pub(super) selected_diff_file: Option<String>,
     pub(super) diff_tab: diff_view::DiffTab,
@@ -278,6 +280,7 @@ impl ArvineView {
             pr_diffs: Default::default(),
             commits: Default::default(),
             branches: Default::default(),
+            image_diffs: Default::default(),
             feed_filter: None,
             selected_diff_file: None,
             diff_tab: diff_view::DiffTab::default(),
@@ -1281,6 +1284,7 @@ impl Render for ArvineView {
         self.sync_find_bar(cx);
         self.sync_commits(active_ws.as_ref(), cx);
         self.sync_branches(active_ws.as_ref(), cx);
+        self.sync_image_diff(active_ws.as_ref(), window, cx);
         let peek = self.wiring.tab.shown();
         let lit = active_ws_id.filter(|_| !peek);
         self.eye_settle(cx);
