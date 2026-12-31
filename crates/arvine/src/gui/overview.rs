@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use arvine_mux::workspace::{AgentKind, Workspace};
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 
+use super::commits;
 use super::diff_view::load_error;
 use super::feed_view::{self, parse_feed_entries};
 use super::icons;
@@ -37,6 +38,7 @@ pub enum Section {
     Worktrees,
     Prs,
     Barn,
+    Commits,
 }
 
 impl Section {
@@ -46,6 +48,7 @@ impl Section {
             Self::Worktrees => 0,
             Self::Prs => 2,
             Self::Barn => 4,
+            Self::Commits => 6,
         }
     }
 }
@@ -322,6 +325,8 @@ impl ArvineView {
         let wt_open = open.contains(&Section::Worktrees);
         let prs_open = open.contains(&Section::Prs);
         let barn_open = open.contains(&Section::Barn);
+        let commits_open = open.contains(&Section::Commits);
+        let commit_count = self.commits.count();
 
         let panes_list: Vec<_> = active_ws
             .map(|w| {
@@ -516,6 +521,37 @@ impl ArvineView {
                     })
                     .when(has_more(barn_total, 3), |el| {
                         el.child(see_all_link(t, "ov-see-barn", Section::Barn, barn_open, cx))
+                    }),
+            )
+            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(
+                div()
+                    .p(Space::md())
+                    .flex()
+                    .flex_col()
+                    .gap(Space::xs())
+                    .child(clickable_section_header(
+                        t,
+                        SectionHeaderSpec {
+                            id: "ov-open-commits",
+                            title: "Commits",
+                            icon: icons::DIFF,
+                            count: commit_count,
+                            highlight: false,
+                            shortcut: None,
+                            section: Section::Commits,
+                        },
+                        cx,
+                    ))
+                    .children(self.render_commit_rows(cx))
+                    .when(has_more(commit_count, commits::PREVIEW), |el| {
+                        el.child(see_all_link(
+                            t,
+                            "ov-see-commits",
+                            Section::Commits,
+                            commits_open,
+                            cx,
+                        ))
                     }),
             )
             .child(div().h(px(1.)).w_full().bg(t.border()))
