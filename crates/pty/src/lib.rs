@@ -63,6 +63,26 @@ impl Default for PtyConfig {
     }
 }
 
+/// The shape the program asked the cursor to have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Bar,
+    Underline,
+}
+
+// The emulator converts with `into`, so that tests can compile its source without naming this enum.
+impl From<alacritty_terminal::vte::ansi::CursorShape> for CursorShape {
+    fn from(shape: alacritty_terminal::vte::ansi::CursorShape) -> Self {
+        use alacritty_terminal::vte::ansi::CursorShape as Asked;
+        match shape {
+            Asked::Beam => Self::Bar,
+            Asked::Underline => Self::Underline,
+            Asked::Block | Asked::HollowBlock | Asked::Hidden => Self::Block,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenSnapshot {
     pub cols: u16,
@@ -75,6 +95,8 @@ pub struct ScreenSnapshot {
     pub cursor_col: u16,
     /// False while the program has the cursor hidden.
     pub cursor_visible: bool,
+    /// Block unless the program asked otherwise. No blinking: an idle window stays idle.
+    pub cursor_shape: CursorShape,
     pub scrollback_offset: usize,
     pub alive: bool,
 }

@@ -510,6 +510,7 @@ mod tests {
             cursor_row: 0,
             cursor_col: 0,
             cursor_visible: true,
+            cursor_shape: arvine_pty::CursorShape::Block,
             scrollback_offset: 0,
             alive: true,
         };

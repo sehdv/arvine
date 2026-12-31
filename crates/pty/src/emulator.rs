@@ -8,7 +8,7 @@ use alacritty_terminal::grid::{Dimensions, Grid, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode, MIN_COLUMNS, MIN_SCREEN_LINES};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape as AnsiShape, NamedColor, Processor};
 
 use crate::{xterm256_to_rgb, CellColor, ScreenSnapshot, StyledSpan};
 
@@ -192,6 +192,7 @@ impl Emulator {
 
     pub fn snapshot(&self, alive: bool) -> ScreenSnapshot {
         let cursor = &self.term.grid().cursor;
+        let shape = self.term.cursor_style().shape;
         ScreenSnapshot {
             cols: self.cols,
             rows: self.rows,
@@ -201,7 +202,9 @@ impl Emulator {
             cursor_row: cursor.point.line.0 as u16,
             // One past the last column while the next char is due to wrap.
             cursor_col: cursor.point.column.0 as u16 + u16::from(cursor.input_needs_wrap),
-            cursor_visible: self.term.mode().contains(TermMode::SHOW_CURSOR),
+            cursor_visible: self.term.mode().contains(TermMode::SHOW_CURSOR)
+                && shape != AnsiShape::Hidden,
+            cursor_shape: shape.into(),
             scrollback_offset: self.scrollback_offset(),
             alive,
         }
@@ -788,6 +791,18 @@ mod tests {
         assert!(visible(&e));
         let _ = e.advance(b"\x1b[?25l\x1bc");
         assert!(visible(&e));
+    }
+
+    #[test]
+    fn a_shape_no_sequence_asks_for_reads_as_block() {
+        use alacritty_terminal::vte::ansi::Handler;
+        for (asked, visible) in [(AnsiShape::HollowBlock, true), (AnsiShape::Hidden, false)] {
+            let mut e = emu(8, 3, "\x1b[5 q");
+            e.term.set_cursor_shape(asked);
+            let snap = e.snapshot(true);
+            assert_eq!(snap.cursor_shape, AnsiShape::Block.into(), "{asked:?}");
+            assert_eq!(snap.cursor_visible, visible, "{asked:?}");
+        }
     }
 
     #[test]
