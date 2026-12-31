@@ -316,6 +316,7 @@ fn every_kind_of_change_git_reports_drops_the_tick() {
             ("user.email", "t@example.com"),
             ("commit.gpgsign", "false"),
             ("core.autocrlf", "false"),
+            ("core.filemode", "false"),
         ] {
             git(repo, &["config", k, v]);
         }
