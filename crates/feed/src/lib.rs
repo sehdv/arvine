@@ -743,10 +743,12 @@ fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
                 .chars()
                 .next_back()
                 .is_some_and(char::is_alphanumeric);
-            if prev_alnum {
-                continue;
-            }
-            if tail.shaped(&run[p..]) {
+            let found = if prev_alnum {
+                tail.glued(&run[p..])
+            } else {
+                tail.shaped(&run[p..])
+            };
+            if found {
                 let off = run[..p].chars().count();
                 out.push((start + off, i));
                 break;
@@ -803,6 +805,49 @@ impl Tail {
             }
             _ => false,
         }
+    }
+
+    /// The stricter check for a suffix `w` right after a letter or digit, where the short prefixes
+    /// are part of ordinary words ("task-list-2024"): only shapes no word or identifier has.
+    fn glued(&self, w: &str) -> bool {
+        let alnum = |b: &[u8]| b.iter().all(u8::is_ascii_alphanumeric);
+        let digit = |b: &[u8]| b.iter().any(u8::is_ascii_digit);
+        let body = |b: &[u8]| {
+            b.get(..20).is_some_and(|t| {
+                t.iter()
+                    .all(|&x| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'-' | b'.'))
+            })
+        };
+        // shortcut: a gh?_ or npm_ token with letters or digits stuck to its end stays unmasked;
+        // loosen the exact length only if such text turns up.
+        ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_"]
+            .iter()
+            .filter_map(|p| w.strip_prefix(p))
+            .any(|b| {
+                b.as_bytes().get(..36).is_some_and(|t| {
+                    alnum(t) && digit(t) && !b[36..].starts_with(char::is_alphanumeric)
+                })
+            })
+            || w.strip_prefix("github_pat_")
+                .and_then(|b| b.as_bytes().get(..82))
+                .is_some_and(|t| {
+                    alnum(&t[..22]) && t[22] == b'_' && alnum(&t[23..]) && digit(t)
+                })
+            // shortcut: with a letter outside ASCII later in the run, the digit must be among the
+            // first 20; track where each stretch ends if a longer token needs more.
+            || self.body_secret(w, "glpat-", 20)
+            || w.strip_prefix("glpat-")
+                .and_then(|b| b.as_bytes().get(..20))
+                .is_some_and(|t| body(t) && digit(t))
+            // The kind ("api03-"): 3 to 5 lowercase letters and 2 digits.
+            || w.strip_prefix("sk-ant-").is_some_and(|b| {
+                let b = b.as_bytes();
+                let n = b.iter().take(6).take_while(|x| x.is_ascii_lowercase()).count();
+                (3..=5).contains(&n)
+                    && matches!(b.get(n..n + 3), Some([x, y, b'-'])
+                        if x.is_ascii_digit() && y.is_ascii_digit())
+                    && body(&b[n + 3..])
+            })
     }
 
     /// Whether `w`, a suffix of the run, has a known credential shape.
