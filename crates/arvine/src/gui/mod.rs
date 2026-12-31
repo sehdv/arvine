@@ -65,7 +65,7 @@ use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::refresh::{git_refresh_due, may_refresh};
-use crate::shortcuts::{is_leader, leader_action, leader_live};
+use crate::shortcuts::{is_leader, leader_action, leader_live, prompt_key, PromptKey};
 use crate::terminal_input::{map_keystroke, tab_step, AppShortcut, InputAction};
 use crate::theme::{load_ui_prefs, Radius, Space, Theme, UiPrefs};
 
@@ -990,6 +990,42 @@ impl ArvineView {
             AppShortcut::CopyBuffer => self.copy_selection_or_buffer(cx),
             AppShortcut::PasteClipboard => self.paste_clipboard(cx),
             AppShortcut::Find => self.open_find(cx),
+            AppShortcut::PreviousPrompt | AppShortcut::NextPrompt => {
+                // The find bar closes when focus leaves its pane.
+                let elsewhere = self.wiring.tab.shown()
+                    || self.show_menu
+                    || self.show_view_settings
+                    || self.find_bar.is_some()
+                    || self.context_menu_open();
+                let pane = {
+                    let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+                    let ws = mgr.active_workspace_id().and_then(|id| mgr.workspace(id));
+                    ws.map(|w| w.active_pane)
+                };
+                let key = {
+                    let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(session) = pane.and_then(|p| ptys.get(&p)) else {
+                        return;
+                    };
+                    let key = prompt_key(shortcut, session.in_alternate_screen(), elsewhere);
+                    let before = session.scrollback_offset();
+                    match key {
+                        PromptKey::Older => _ = session.previous_prompt(),
+                        PromptKey::Newer => _ = session.next_prompt(),
+                        PromptKey::Send(_) | PromptKey::Nothing => {}
+                    }
+                    if session.scrollback_offset() != before {
+                        self.mouse.selection = None;
+                        cx.notify();
+                    }
+                    key
+                };
+                if let PromptKey::Send(bytes) = key {
+                    self.mouse.selection = None;
+                    self.write_active_pty(bytes);
+                    cx.notify();
+                }
+            }
             AppShortcut::NextTab | AppShortcut::PreviousTab => {
                 let shown = self.wiring.tab.shown();
                 let edits = &self.wiring.edits;

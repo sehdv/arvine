@@ -362,6 +362,10 @@ impl ArvineView {
         }
     }
 
+    pub(super) fn context_menu_open(&self) -> bool {
+        self.mouse.context_menu.is_some()
+    }
+
     /// Esc closes the context menu first; true when it did.
     pub(super) fn escape_closes_menu(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         if self.mouse.context_menu.is_none() || !ev.keystroke.key.eq_ignore_ascii_case("escape") {

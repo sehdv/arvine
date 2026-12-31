@@ -138,6 +138,14 @@ pub fn rows() -> Vec<Row> {
         chord("Zen focus mode", S::ToggleZen),
         chord("Frosted glass", S::ToggleFrost),
         chord("Find in terminal", S::Find),
+        keys(
+            "Previous or next prompt",
+            format!(
+                "{} / {}",
+                long_label(S::PreviousPrompt).unwrap_or_default(),
+                long_label(S::NextPrompt).unwrap_or_default()
+            ),
+        ),
         keys("Zoom pane", leader(S::ToggleZoom)),
         keys("Next unread pane", leader(S::NextUnread)),
         keys("Shrink or grow pane", resize),
@@ -183,13 +191,13 @@ mod tests {
             ("Appearance", icons::GLASS, 3),
             ("Review", icons::CHECK, 2),
             ("Edit history", icons::FILE_TEXT, 1),
-            ("Keyboard", icons::SETTINGS, 18),
+            ("Keyboard", icons::SETTINGS, 19),
         ];
         for (page, (label, icon, count)) in Page::ALL.into_iter().zip(want) {
             assert_eq!((page.label(), page.icon()), (label, icon));
             assert_eq!(titles(page, "").len(), count, "{label}");
         }
-        assert_eq!(rows().len(), 24);
+        assert_eq!(rows().len(), 25);
     }
 
     #[test]
@@ -238,6 +246,7 @@ mod tests {
                 ("Zen focus mode", "Ctrl+Shift+Z"),
                 ("Frosted glass", "Ctrl+Shift+T"),
                 ("Find in terminal", "Ctrl+Shift+F"),
+                ("Previous or next prompt", "Ctrl+Shift+Up / Ctrl+Shift+Down"),
                 ("Zoom pane", "Ctrl+Space M"),
                 ("Next unread pane", "Ctrl+Space I"),
                 ("Shrink or grow pane", "Ctrl+Space H / L"),
@@ -291,7 +300,7 @@ mod tests {
                 assert_eq!(titles(page, query), want, "{query:?} on {page:?}");
             }
         }
-        assert_eq!(titles(Page::Review, "keyboard").len(), 18);
+        assert_eq!(titles(Page::Review, "keyboard").len(), 19);
     }
 
     #[test]
