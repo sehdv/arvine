@@ -117,7 +117,7 @@ impl ArvineView {
 }
 
 #[cfg(test)]
-#[path = "selfcheck_terminal_look.rs"]
+#[path = "../../tests/unit/selfcheck_terminal_look.rs"]
 mod selfcheck;
 
 #[cfg(test)]

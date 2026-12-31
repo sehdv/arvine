@@ -76,7 +76,7 @@ fn painted() -> Grids {
             cell_w: px(6.6),
             line_h: px(19.),
         };
-        grids.borrow_mut().insert(pid.into(), grid);
+        grids.borrow_mut().insert(pid, grid);
     }
     grids
 }
