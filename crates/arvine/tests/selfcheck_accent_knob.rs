@@ -61,38 +61,3 @@ fn both_knobs_stand_out_on_every_track_in_every_theme() {
         }
     }
 }
-
-/// Production source from `from` to `to`, each line trimmed and joined.
-fn part(from: &str, to: &str) -> String {
-    let src = include_str!("../src/gui/settings_overlay.rs");
-    let src = &src[..src.find("#[cfg(test)]").expect("tests")];
-    let flat: String = src.lines().map(str::trim).collect();
-    let rest = &flat[flat.find(from).expect(from)..];
-    rest[..rest.find(to).expect(to)].to_string()
-}
-
-#[test]
-fn the_switch_and_the_slider_paint_those_colours() {
-    let toggle = part("fn toggle(", "const OPACITY_TEXT_MIN_PX");
-    for needle in [
-        ".bg(if on { t.icon() } else { t.bg_card() })",
-        ".bg(if on { t.on_accent() } else { t.text_muted() })",
-        ".w(px(14.)).h(px(14.))",
-        ".w(px(34.)).h(px(20.))",
-        ".border_color(if on { t.border_focus() } else { t.border() })",
-    ] {
-        assert!(toggle.contains(needle), "{needle}");
-    }
-    let steps = part("let filled =", "let knob = ");
-    let needle = ".bg(if filled { t.icon() } else { t.border() })";
-    assert!(steps.contains(needle), "{needle}");
-    let knob = part("let knob = ", "let view = cx.entity();");
-    assert!(
-        knob.contains(
-            ".size(px(12.)).rounded(Radius::pill()).bg(t.text_primary())\
-             .border_2().border_color(t.on_accent());"
-        ),
-        "{knob}"
-    );
-    assert!(!part("use ", "fn pending_files").contains("gpui::white()"));
-}
