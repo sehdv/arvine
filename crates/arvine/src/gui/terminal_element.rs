@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use super::ArvineView;
-use crate::selection::cell_width;
+use crate::selection::{cell_width, char_at_col};
 use crate::theme::Theme;
 
 /// Where a pane's cells were last painted; hit-testing reads exactly what paint used.
@@ -182,6 +182,16 @@ fn cursor_cell(snap: &ScreenSnapshot, show_cursor: bool) -> Option<(usize, usize
         .then(|| (snap.cursor_row.into(), snap.cursor_col.into()))
 }
 
+/// Cells the cursor covers: 2 where a wide character starts, else 1.
+fn cursor_cells(lines: &[String], row: usize, col: usize) -> usize {
+    let wide = lines.get(row).is_some_and(|line| {
+        let at = char_at_col(line, col);
+        // The next column is still the same character only if `col` is the first of two.
+        line.chars().nth(at).is_some() && char_at_col(line, col + 1) == at
+    });
+    1 + usize::from(wide)
+}
+
 /// The part of the cursor's cell that the shape fills.
 fn cursor_rect(shape: CursorShape, cell: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
     if shape == CursorShape::Block {
@@ -280,7 +290,8 @@ fn shaping_input(segments: &[Segment], base: &TextRun) -> (String, Vec<TextRun>)
 
 pub(super) struct TerminalElement {
     rows: Vec<Vec<Segment>>,
-    cursor: Option<(usize, usize)>,
+    /// Row, column and the number of cells it covers.
+    cursor: Option<(usize, usize, usize)>,
     cursor_shape: CursorShape,
     cursor_color: Rgba,
     pid: PaneId,
@@ -306,7 +317,10 @@ impl ArvineView {
         let cursor_shape = snap.map_or(CursorShape::Block, |s| s.cursor_shape);
         TerminalElement {
             rows,
-            cursor: snap.and_then(|s| cursor_cell(s, is_focused)),
+            cursor: snap.and_then(|s| {
+                cursor_cell(s, is_focused)
+                    .map(|(row, col)| (row, col, cursor_cells(&s.lines, row, col)))
+            }),
             cursor_shape,
             cursor_color: cursor_color(cursor_shape, &t),
             pid,
@@ -423,12 +437,12 @@ impl Element for TerminalElement {
             }
             origin = point(origin.x, origin.y + *line_height);
         }
-        if let Some((row, col)) = self.cursor {
+        if let Some((row, col, cells)) = self.cursor {
             let at = point(
                 bounds.origin.x + *cell_w * col as f32,
                 bounds.origin.y + *line_height * row as f32,
             );
-            let cell = Bounds::new(at, size(*cell_w, *line_height));
+            let cell = Bounds::new(at, size(*cell_w * cells as f32, *line_height));
             let area = cursor_rect(self.cursor_shape, cell, window.scale_factor());
             window.paint_quad(gpui::fill(area, self.cursor_color));
         }
@@ -551,6 +565,179 @@ mod tests {
         snap.cursor_visible = true;
         snap.scrollback_offset = 2;
         assert_eq!(cursor_cell(&snap, true), None);
+    }
+
+    /// The rows as the emulator stores them for `ansi`, the text of each row in one string.
+    fn emulated(ansi: &str) -> Vec<String> {
+        arvine_pty::render_ansi_spans(ansi.as_bytes(), 8, 2)
+            .iter()
+            .map(|spans| spans.iter().map(|s| s.text.as_str()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn cursor_is_as_wide_as_a_wide_character() {
+        assert_eq!(cursor_cells(&emulated("a界b"), 0, 0), 1);
+        assert_eq!(cursor_cells(&emulated("a界b"), 0, 1), 2);
+        assert_eq!(cursor_cells(&emulated("a界b"), 0, 2), 1);
+        assert_eq!(cursor_cells(&emulated("a界b"), 0, 3), 1);
+    }
+
+    #[test]
+    fn cursor_width_in_every_kind_of_row() {
+        // What is printed on an 8 by 2 screen, and the columns of row 0 that start a wide one.
+        let cases: [(&str, &[usize]); 14] = [
+            ("", &[]),
+            ("plain", &[]),
+            ("界面", &[0, 2]),
+            // Combining marks and selectors take no column.
+            ("e\u{301}界x", &[1]),
+            ("e\u{301}\u{302}o\u{308}界", &[2]),
+            ("\u{2764}\u{fe0f}界", &[1]),
+            ("界\u{301}a面", &[0, 3]),
+            ("\u{1F469}\u{200D}\u{1F4BB}|", &[0, 2]),
+            // Several spans, the wide character at the start of the second one.
+            ("ab\x1b[31m界c\x1b[0m\u{3000}", &[2, 5]),
+            ("a\tb界", &[]),
+            // The last two columns, also with the next character waiting to wrap.
+            ("abcdef界", &[6]),
+            // No room in the last column: it moves to the next row.
+            ("abcdefg界", &[]),
+            // The other half is overwritten.
+            ("界\x1b[1;2Hz", &[]),
+            ("界\x1b[1;1Hz", &[]),
+        ];
+        for (ansi, wide) in cases {
+            let lines = emulated(ansi);
+            // Past the last column (8) as well, and far beyond the text.
+            for col in (0..=9).chain([500]) {
+                let want = if wide.contains(&col) { 2 } else { 1 };
+                assert_eq!(cursor_cells(&lines, 0, col), want, "{ansi:?} column {col}");
+            }
+        }
+        // Another row than the first, and rows that are not there.
+        let lines = emulated("abcdefg界");
+        assert_eq!(cursor_cells(&lines, 1, 0), 2);
+        assert_eq!(cursor_cells(&lines, 1, 1), 1);
+        assert_eq!(cursor_cells(&lines, 2, 0), 1);
+        assert_eq!(cursor_cells(&[], 0, 0), 1);
+    }
+
+    #[test]
+    fn cursor_width_follows_how_the_emulator_lays_out_any_row() {
+        // What is printed, and the width of each character it puts on the screen.
+        let tokens: [(&str, &[usize]); 12] = [
+            ("a", &[1]),
+            (" ", &[1]),
+            ("é", &[1]),
+            ("e\u{301}", &[1]),
+            ("\u{2764}\u{fe0f}", &[1]),
+            ("界", &[2]),
+            ("\u{3000}", &[2]),
+            ("\u{1F680}", &[2]),
+            ("\u{1F469}\u{200D}\u{1F4BB}", &[2, 2]),
+            ("\u{200B}", &[]),
+            ("\x1b[31m", &[]),
+            ("\x1b[0;7m", &[]),
+        ];
+        let mut inputs = vec![(String::new(), Vec::new())];
+        let mut last = 0;
+        for _ in 0..4 {
+            let end = inputs.len();
+            for i in last..end {
+                for (text, widths) in tokens {
+                    let (mut ansi, mut all): (String, Vec<usize>) = inputs[i].clone();
+                    ansi.push_str(text);
+                    all.extend(widths);
+                    inputs.push((ansi, all));
+                }
+            }
+            last = end;
+        }
+        assert_eq!(inputs.len(), 1 + 12 + 144 + 1728 + 20736);
+        for (ansi, widths) in &inputs {
+            for cols in [2, 3, 8] {
+                let (mut row, mut col, mut wide) = (0, 0, Vec::new());
+                for &width in widths {
+                    if col + width > cols {
+                        (row, col) = (row + 1, 0);
+                    }
+                    if width == 2 {
+                        wide.push((row, col));
+                    }
+                    col += width;
+                }
+                let lines: Vec<String> =
+                    arvine_pty::render_ansi_spans(ansi.as_bytes(), cols as u16, 20)
+                        .iter()
+                        .map(|spans| spans.iter().map(|s| s.text.as_str()).collect())
+                        .collect();
+                for r in 0..=row + 1 {
+                    for c in 0..=cols + 1 {
+                        let want = if wide.contains(&(r, c)) { 2 } else { 1 };
+                        let got = cursor_cells(&lines, r, c);
+                        assert_eq!(got, want, "{ansi:?} on {cols} columns at {r},{c}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_width_matches_what_is_painted_after_edits() {
+        let t = theme();
+        let base = gpui::TextStyle::default().to_run(0);
+        let rows = [
+            "界面界面",
+            "a界面界b",
+            "e\u{301}界x面\u{301}",
+            "abcdefg界",
+            "ab\t界",
+        ];
+        // Over half of a wide character: print, erase, delete and insert.
+        let edits = [
+            "z", "漢", "\u{301}", "\t", "\x1b[K", "\x1b[1K", "\x1b[X", "\x1b[P", "\x1b[@",
+            "\x1b[4hz",
+        ];
+        let (mut cases, mut hits) = (0, 0);
+        for row in rows {
+            for at in 1..=8 {
+                for edit in edits {
+                    let ansi = format!("{row}\x1b[1;{at}H{edit}");
+                    let lines = emulated(&ansi);
+                    let segment = Segment::plain(lines[0].clone(), t.text_primary());
+                    // Paint gives every cell one character; marks sit on top of theirs.
+                    let painted: Vec<char> = shaping_input(&[segment], &base)
+                        .0
+                        .chars()
+                        .filter(|&c| cell_width(c) > 0)
+                        .collect();
+                    assert!(painted.len() <= 8, "{ansi:?}");
+                    for col in 0..=9 {
+                        let wide = painted.get(col).is_some_and(|&c| cell_width(c) == 2);
+                        let got = cursor_cells(&lines, 0, col);
+                        assert_eq!(got, 1 + usize::from(wide), "{ansi:?} column {col}");
+                        assert!(col + got <= 8 || got == 1, "{ansi:?} column {col}");
+                        cases += 1;
+                        hits += usize::from(wide);
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 5 * 8 * 10 * 10);
+        assert!(hits > 500, "{hits}");
+    }
+
+    #[test]
+    fn cursor_bar_stays_the_same_on_a_wide_character() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let (one, two) = (rect(16., 40., 8., 20.), rect(16., 40., 16., 20.));
+            let bar = |cell| cursor_rect(CursorShape::Bar, cell, scale);
+            assert_eq!(bar(two), bar(one), "{scale}");
+            assert_eq!(cursor_rect(CursorShape::Block, two, scale), two);
+            let under = cursor_rect(CursorShape::Underline, two, scale);
+            assert_eq!((under.left(), under.right()), (two.left(), two.right()));
+        }
     }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
