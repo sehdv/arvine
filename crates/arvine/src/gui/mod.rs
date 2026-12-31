@@ -12,6 +12,7 @@ mod edits_diff;
 mod edits_rail;
 pub mod eye_mark;
 pub mod feed_view;
+mod file_page;
 mod icons;
 mod menu;
 mod mouse;
@@ -120,6 +121,7 @@ pub(super) struct ArvineView {
     pub(super) palette_query: String,
     pub(super) palette_selected: usize,
     pub(super) palette_scroll: gpui::ScrollHandle,
+    file_page: file_page::FilePage,
     pub(super) theme: Theme,
     mouse: mouse::MouseState,
     canvas_scroll: canvas::CanvasScroll,
@@ -282,6 +284,7 @@ impl ArvineView {
             palette_query: String::new(),
             palette_selected: 0,
             palette_scroll: gpui::ScrollHandle::new(),
+            file_page: Default::default(),
             theme,
             focus_handle,
             last_mux_revision: 0,
@@ -792,6 +795,9 @@ impl ArvineView {
         if self.closing_key(event, window, cx) {
             return; // so does the question before closing
         }
+        if self.file_page_key(event, cx) {
+            return; // the open file page keeps the key from the pane
+        }
         // Behind the settings window a half-typed reason or name waits, and gets no keys.
         if !self.show_view_settings && self.peek_key(event, window, cx) {
             return; // the deny reason never reaches the terminal
@@ -1265,6 +1271,7 @@ impl Render for ArvineView {
                 let overlay_open = this.show_view_settings
                     || this.show_menu
                     || this.show_palette
+                    || this.file_page.is_open()
                     || this.dragging_opacity;
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);
@@ -1330,6 +1337,7 @@ impl Render for ArvineView {
             root = root.child(self.render_view_settings_popover(cx));
         }
 
+        root = root.children(self.render_file_page(window, cx));
         if self.show_palette {
             root = root.child(self.render_palette_overlay(&workspaces, cx));
         }
