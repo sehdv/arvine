@@ -1208,6 +1208,9 @@ impl Render for ArvineView {
             self.zoomed_pane = None;
             self.cached_snapshots.clear();
         }
+        let open: Vec<WorkspaceId> = workspaces.iter().map(|w| w.id).collect();
+        cx.default_global::<diff_view::reviewed::Reviewed>()
+            .keep_tabs(&open);
 
         self.sync_pages();
         self.reveal_focus(active_ws.as_ref(), window);
