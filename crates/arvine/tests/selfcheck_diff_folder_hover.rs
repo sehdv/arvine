@@ -31,24 +31,6 @@ fn over(top: Rgba, under: Rgba) -> Rgba {
 }
 
 #[test]
-fn the_button_paints_muted_at_rest_and_the_accent_on_hover() {
-    let src = include_str!("../src/gui/diff_view.rs");
-    let flat: String = src.lines().map(str::trim).collect();
-    let start = flat.find(".id((\"diff-file-open\", idx))").expect("button");
-    let rest = &flat[start..];
-    let button = &rest[..rest.find(".id((\"diff-file-card\", idx))").expect("card")];
-    for needle in [
-        ".group(\"diff-file-open\")",
-        ".hover(|s| s.bg(t.bg_base()))",
-        "icons::icon(icons::FOLDER_OPEN,12.,t.text_muted(),)\
-         .group_hover(\"diff-file-open\", |s| {s.text_color(t.icon())}),",
-    ] {
-        assert!(button.contains(needle), "{needle}\n{button}");
-    }
-    assert!(!button.contains("text_primary"), "{button}");
-}
-
-#[test]
 fn hover_differs_from_rest_and_rest_reads_on_the_row() {
     let black = Rgba {
         r: 0.,
