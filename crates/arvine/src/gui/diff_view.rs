@@ -787,8 +787,12 @@ impl ArvineView {
                 )
             })
             .children(rendered_sections.into_iter().enumerate().map(|(idx, (path, lines))| {
+                // Once: a file that changed its kind has two cards.
+                let pictures = (idx == 0).then(|| self.image_diff_pictures(&path)).flatten();
                 div()
                     .id(("diff-file-card", idx))
+                    // Clipped content may be squashed to nothing in a scrolling column.
+                    .when(pictures.is_some(), |card| card.flex_shrink_0())
                     .rounded(Radius::md())
                     .overflow_hidden()
                     .bg(t.bg_base())
@@ -812,6 +816,7 @@ impl ArvineView {
                             .child(icons::file_icon(t, &path))
                             .child(path),
                     )
+                    .children(pictures)
                     .children(lines.into_iter().map(|line| render_diff_line(t, line, false)))
             }))
             .when(truncated_lines > 0, |el| {
