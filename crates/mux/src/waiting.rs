@@ -4,6 +4,19 @@ use std::time::Instant;
 
 use crate::workspace::{NoticeKind, PaneId, WorkspaceId, WorkspaceManager};
 
+/// When a pane's unread notice came. Any two are equal: the time is not part of what a pane
+/// shows, and a pane read back from JSON has none, so it must not make two panes differ.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Since(pub Option<Instant>);
+
+impl PartialEq for Since {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Since {}
+
 /// One pane that waits on the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Waiting {
@@ -29,7 +42,7 @@ impl WorkspaceManager {
                     tab,
                     pane: pane.id,
                     kind: notice.kind,
-                    since: pane.waiting_since,
+                    since: pane.waiting_since.0,
                     title: notice.title.clone(),
                     text: notice.body.clone(),
                 })

@@ -111,7 +111,7 @@ pub struct PaneState {
     pub notification: Option<Notification>,
     /// When the unread notice came. Kept in memory only.
     #[serde(skip)]
-    pub waiting_since: Option<Instant>,
+    pub waiting_since: crate::waiting::Since,
     pub listening_ports: Vec<u16>,
     pub alive: bool,
     #[serde(default)]
@@ -127,7 +127,7 @@ impl PaneState {
             return;
         }
         if self.notification.as_ref().map(|n| n.kind) != Some(kind) {
-            self.waiting_since = Some(Instant::now());
+            self.waiting_since.0 = Some(Instant::now());
         }
         self.notification = Some(Notification { title, body, kind });
     }
@@ -540,7 +540,7 @@ impl WorkspaceManager {
             agent: None,
             spawned_by: None,
             notification: None,
-            waiting_since: None,
+            waiting_since: Default::default(),
             listening_ports: Vec::new(),
             alive: true,
             launch: None,
@@ -634,7 +634,7 @@ impl WorkspaceManager {
                 agent: None,
                 spawned_by: None,
                 notification: None,
-                waiting_since: None,
+                waiting_since: Default::default(),
                 listening_ports: Vec::new(),
                 alive: true,
                 launch: None,
