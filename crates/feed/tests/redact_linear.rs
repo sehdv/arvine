@@ -77,7 +77,7 @@ fn results_match_the_previous_implementation() {
         }
     }
     // Recorded again when a parameter default stopped taking its whole block.
-    assert_eq!(hash, 3_981_262_587_324_702_048);
+    assert_eq!(hash, 11_299_734_840_224_754_763);
 }
 
 #[test]

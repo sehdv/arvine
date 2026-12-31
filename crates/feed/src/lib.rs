@@ -739,11 +739,13 @@ fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
         }
         let tail = Tail::new(&run);
         for (p, _) in run.char_indices() {
-            let prev_alnum = run[..p]
+            // Only ASCII letters and digits are part of a token: one before the start
+            // makes this the inside of a word (`task-` holds `sk-`).
+            let inside_word = run[..p]
                 .chars()
                 .next_back()
-                .is_some_and(char::is_alphanumeric);
-            if prev_alnum {
+                .is_some_and(|x| x.is_ascii_alphanumeric());
+            if inside_word {
                 continue;
             }
             if tail.shaped(&run[p..]) {
