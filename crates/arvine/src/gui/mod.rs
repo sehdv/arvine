@@ -13,6 +13,7 @@ mod edits_rail;
 pub mod eye_mark;
 pub mod feed_view;
 mod icons;
+mod keep_comments;
 mod menu;
 mod mouse;
 use mouse::wire_pane_mouse;
@@ -140,6 +141,7 @@ pub(super) struct ArvineView {
     approvals: Arc<Approvals>,
     approval_seen: Option<(u64, Instant)>,
     wiring: wiring::Wiring,
+    keeper: keep_comments::Keeper,
     tab_row: tabs::TabRow,
     eye: eye_mark::EyeMark,
     _ipc: Option<IpcServer>,
@@ -222,6 +224,7 @@ impl ArvineView {
                     cx.notify();
                 }
                 this.save_layout();
+                this.keep_comments(cx);
                 if this.shown || this.launch_exited() {
                     tick_wake.notify();
                 }
@@ -236,6 +239,7 @@ impl ArvineView {
 
         let mut view = Self {
             wiring: wiring::Wiring::new(&home, prefs),
+            keeper: Default::default(),
             tab_row: Default::default(),
             home,
             manager,
@@ -301,6 +305,7 @@ impl ArvineView {
         view.poll_dirty_events();
         startup::save_on_quit(view.home.clone(), Arc::clone(&view.manager), cx);
         view.eye_look_around(cx);
+        view.start_keeping_comments(cx);
         closing::ask_before_close(window, cx);
         view
     }
