@@ -5,7 +5,9 @@ use arvine_mux::git::inspect_git;
 use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse};
 use arvine_mux::workspace::{NoticeKind, PaneId, SplitAxis, WorkspaceId};
 
-const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] [--kind needs-input|finished] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] [--allow <program>]... | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
+use crate::repo_files::split_line;
+
+const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] [--kind needs-input|finished] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine diff [path] | arvine open [--] <file>[:<line>] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] [--allow <program>]... | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
 
 pub const AGENT_SKILL_MARKDOWN: &str = r#"---
 name: arvine-tools
@@ -90,6 +92,10 @@ pub enum Command {
     },
     Diff {
         path: Option<PathBuf>,
+    },
+    /// `file` as typed; it may end in ":line".
+    Open {
+        file: String,
     },
     Hook {
         json: bool,
@@ -194,6 +200,12 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         ["diff"] => Ok(Command::Diff { path: None }),
         ["diff", p] if !p.starts_with("--") => Ok(Command::Diff {
             path: Some(PathBuf::from(p)),
+        }),
+        ["open", "--", file] if !file.is_empty() => Ok(Command::Open {
+            file: (*file).to_string(),
+        }),
+        ["open", file] if !file.is_empty() && !file.starts_with('-') => Ok(Command::Open {
+            file: (*file).to_string(),
         }),
         ["hook", rest @ ..] if rest.contains(&"--gate") => parse_hook_gate(rest),
         // Lenient on purpose: a hook must never fail an agent over extra arguments.
@@ -725,6 +737,29 @@ pub async fn run_ipc_command(home: &Path, cmd: &Command) -> Result<String, Strin
             }
             other => Err(format!("unexpected response: {other:?}")),
         },
+        Command::Open { file } => {
+            // A file whose own name ends in ":12" is that file, not line 12 of another.
+            // Windows allows no ":" in a name: there it would read a stream, or "C:12" as a drive.
+            let (name, line) = if !cfg!(windows) && Path::new(file).is_file() {
+                (file.as_str(), None)
+            } else {
+                split_line(file)
+            };
+            let pane_id = std::env::var("ARVINE_PANE")
+                .ok()
+                .and_then(|s| s.parse().ok());
+            match client
+                .send(&IpcCommand::ShowFile {
+                    path: abs_path(Path::new(name))?,
+                    line,
+                    pane_id,
+                })
+                .await?
+            {
+                IpcResponse::Ok => Ok(format!("opened {name}")),
+                other => Err(format!("unexpected response: {other:?}")),
+            }
+        }
         _ => Err("not an IPC command".to_string()),
     }
 }

@@ -149,6 +149,7 @@ arvine hook --gate --check <command> [--wait N] [--json]          # Let a comman
 arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] # Run a stdio MCP server exposing pane tools; --tools picks the tool tier; --allow lists a program an agent may launch (repeatable); --max-panes (default 8) and --max-depth (default 3) bound the panes an agent may spawn
 arvine mcp --tools launch --allow <cmd> # Launch tier (also --tools all, which adds run and run_batch): --allow is repeatable and lists each program an agent may start; the GUI asks you before the first launch of each
 arvine diff [path]                                                  # Inspect git diff without requiring GUI
+arvine open [--] <file>                                             # Show a file in the window; "file:12" opens it at line 12
 arvine hook [--json]                                                # Agent hook: post a tool use from stdin to the barn (always exits 0; --json prints {})
 arvine skill                                                        # Print agent-ready SKILL.md for the arvine CLI
 arvine shell-init zsh                                               # Print a prompt snippet that reports the directory (also: bash, fish, powershell)
