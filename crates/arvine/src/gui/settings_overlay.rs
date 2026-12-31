@@ -46,7 +46,7 @@ fn status_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
 }
 
 /// One choice of a segmented control; the caller attaches the click.
-fn segment(
+pub(super) fn segment(
     t: Theme,
     id: &'static str,
     label: &'static str,
@@ -69,7 +69,10 @@ fn segment(
         .child(label)
 }
 
-fn segmented(t: Theme, segments: [gpui::Stateful<gpui::Div>; 3]) -> gpui::Div {
+pub(super) fn segmented(
+    t: Theme,
+    segments: impl IntoIterator<Item = gpui::Stateful<gpui::Div>>,
+) -> gpui::Div {
     div()
         .flex()
         .gap(px(2.))
@@ -471,6 +474,8 @@ impl ArvineView {
                     )
                     .into_any_element()
             }
+            Control::TerminalFont => self.terminal_font_control(cx),
+            Control::TerminalSize => self.terminal_size_control(cx),
             Control::Keys(keys) => div()
                 .px(px(5.))
                 .py(px(1.))

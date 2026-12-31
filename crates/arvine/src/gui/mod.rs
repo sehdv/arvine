@@ -43,6 +43,7 @@ pub mod start_failure;
 mod startup;
 mod tabs;
 mod terminal_element;
+mod terminal_look;
 mod tooltips;
 mod waiting_button;
 pub mod whole_file;
@@ -118,6 +119,7 @@ pub(super) struct ArvineView {
     show_review_flyout: bool,
     pub(super) show_view_settings: bool,
     settings_page: settings_rows::Page,
+    terminal_settings: terminal_look::TerminalSettings,
     settings_query: String,
     pub(super) dragging_opacity: bool,
     pub(super) sync_input: bool,
@@ -259,6 +261,9 @@ impl ArvineView {
             wiring: wiring::Wiring::new(&home, prefs),
             keeper: Default::default(),
             tab_row: Default::default(),
+            terminal_settings: terminal_look::TerminalSettings::load(&home, || {
+                cx.text_system().all_font_names()
+            }),
             home,
             manager,
             ptys,
@@ -1200,8 +1205,7 @@ impl ArvineView {
                             .p(Space::sm())
                             .flex()
                             .flex_col()
-                            .font_family("Consolas")
-                            .text_xs()
+                            .map(|body| self.terminal_settings.dress(body))
                             .text_color(t.text_primary())
                             .when(pane_dimmed(is_focused, self.sync_input, has_notif), |el| {
                                 el.opacity(t.idle_opacity())

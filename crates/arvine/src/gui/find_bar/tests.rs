@@ -412,6 +412,7 @@ fn the_current_mark_wins_and_neighbours_stay_apart() {
 #[test]
 fn a_wrapped_match_is_marked_on_both_rows() {
     let snap = ScreenSnapshot {
+        cursor_shape: arvine_pty::CursorShape::Block,
         cols: 4,
         rows: 2,
         lines: vec!["ab界".into(), "cd".into()],
@@ -824,6 +825,7 @@ fn attack_marks_agree_with_the_emulator_and_the_search() {
         let spans = arvine_pty::render_ansi_spans(colored.as_bytes(), 40, 1);
         let line: String = spans[0].iter().map(|s| s.text.as_str()).collect();
         let snap = ScreenSnapshot {
+            cursor_shape: arvine_pty::CursorShape::Block,
             cols: 40,
             rows: 1,
             lines: vec![line.clone()],
