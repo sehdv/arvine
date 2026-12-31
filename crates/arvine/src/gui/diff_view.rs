@@ -1,6 +1,10 @@
 //! Revamped Git Diff drawer: interactive changed-file filter, ratio bar, and line-numbered hunks.
 
 use super::icons;
+#[path = "reviewed.rs"]
+pub mod reviewed;
+
+use reviewed::Reviewed;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -334,15 +338,30 @@ impl ArvineView {
         let total_del = git.map_or(0, |g| g.deletions);
         let (add_w, del_w) = diff_ratio_widths(total_ins, total_del, DIFF_DRAWER_W_PX - 32.0);
         let selected_file = self.selected_diff_file.as_deref();
-        let parsed = git
-            .map(|g| parse_unified_diff(&g.unified_diff))
-            .unwrap_or_default();
+        let parsed = Rc::new(
+            git.map(|g| parse_unified_diff(&g.unified_diff))
+                .unwrap_or_default(),
+        );
+        let ws_tab = active_ws.map(|w| (w.id, w.cwd.clone()));
+        if let Some((id, cwd)) = &ws_tab {
+            let drawn = git.map(|_| parsed.as_slice());
+            cx.default_global::<Reviewed>().sync(*id, cwd, drawn);
+        }
+        let ticked: Vec<bool> = files
+            .iter()
+            .map(|f| {
+                let state = cx.default_global::<Reviewed>();
+                ws_tab
+                    .as_ref()
+                    .is_some_and(|(id, _)| state.ticked(*id, &f.path))
+            })
+            .collect();
         let peeks: HashMap<String, Rc<Vec<ParsedDiffLine>>> = parsed
             .iter()
             .map(|s| (s.path.clone(), changed_lines(&s.lines)))
             .collect();
-        let sections: Vec<FileDiffSection> = parsed
-            .into_iter()
+        let sections: Vec<&FileDiffSection> = parsed
+            .iter()
             .filter(|s| selected_file.is_none_or(|sel| sel == s.path))
             .collect();
 
@@ -357,10 +376,7 @@ impl ArvineView {
             let take = section.lines.len().min(remaining_budget);
             truncated_lines += section.lines.len() - take;
             remaining_budget -= take;
-            rendered_sections.push((
-                section.path,
-                section.lines.into_iter().take(take).collect::<Vec<_>>(),
-            ));
+            rendered_sections.push((section.path.clone(), section.lines[..take].to_vec()));
         }
 
         div()
@@ -646,7 +662,10 @@ impl ArvineView {
                                     div()
                                         .text_size(px(10.))
                                         .text_color(t.text_muted())
-                                        .child(format!("CHANGED FILES ({file_count})")),
+                                        .child(reviewed::heading(
+                                            ticked.iter().filter(|on| **on).count(),
+                                            file_count,
+                                        )),
                                 )
                                 .when(self.selected_diff_file.is_some(), |row| {
                                     row.child(
@@ -678,6 +697,20 @@ impl ArvineView {
                             let open_path = f.path.clone();
                             let open_cwd = ws_cwd.clone();
                             let peek = peeks.get(&f.path).map(|l| peek_tip(t, f.path.clone(), l.clone()));
+                            let done = ticked[idx];
+                            // A file with no diff section has nothing a tick could be held against.
+                            let tick = ws_tab
+                                .clone()
+                                .filter(|_| parsed.iter().any(|s| s.path == f.path))
+                                .map(|(id, cwd)| {
+                                    let (drawn, path) = (parsed.clone(), f.path.clone());
+                                    let click = cx.listener(move |_, _, _, cx| {
+                                        let state = cx.default_global::<Reviewed>();
+                                        state.toggle(id, &cwd, &path, &drawn);
+                                        cx.notify();
+                                    });
+                                    reviewed::tick_box(t, idx, done, click)
+                                });
                             div()
                                 .id(("diff-file-row", idx))
                                 .when_some(peek, |row, peek| row.tooltip(peek))
@@ -714,6 +747,7 @@ impl ArvineView {
                                         cx.notify();
                                     }),
                                 )
+                                .children(tick)
                                 .child(icons::file_icon(t, &f.path))
                                 .child(
                                     div()
@@ -721,7 +755,11 @@ impl ArvineView {
                                         .min_w(px(0.))
                                         .overflow_hidden()
                                         .font_family("Consolas")
-                                        .text_color(t.text_primary())
+                                        .text_color(if done {
+                                            t.text_muted()
+                                        } else {
+                                            t.text_primary()
+                                        })
                                         .child(f.path),
                                 )
                                 .child(
