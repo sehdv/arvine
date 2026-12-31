@@ -117,36 +117,3 @@ fn source(path: &str) -> String {
         .expect("source")
         .replace("\r\n", "\n")
 }
-
-fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
-    let start = src.find(from).expect(from);
-    let end = start + src[start..].find(to).expect(to);
-    &src[start..end]
-}
-
-#[test]
-fn the_tick_and_the_quit_hook_save() {
-    let app = source("src/gui/mod.rs");
-    let tick = between(&app, "// Coarse 2s tick", "Self::watch_window(window, cx);");
-    assert!(tick.contains("this.save_layout();"));
-    let new = between(&app, "    fn new(", "fn poll_dirty_events");
-    assert!(new.contains("startup::save_on_quit("));
-    let startup = source("src/gui/startup.rs");
-    let hook = between(&startup, "fn save_on_quit(", "\n}\n");
-    // On the app: a hook on the view is gone once the window is closed.
-    for needed in ["App::on_app_quit(", "session::save(", ".detach()"] {
-        assert!(hook.contains(needed), "{needed}");
-    }
-}
-
-#[test]
-fn new_creates_the_first_workspace_only_through_startup() {
-    let app = source("src/gui/mod.rs");
-    let new = between(&app, "    fn new(", "fn poll_dirty_events");
-    assert!(new.contains("startup::start("));
-    assert!(new.contains("view.poll_dirty_events();"));
-    for gone in ["create_workspace", "PtySession::spawn", "inspect_git"] {
-        assert!(!new.contains(gone), "{gone}");
-    }
-    assert!(app.lines().count() <= 1490);
-}

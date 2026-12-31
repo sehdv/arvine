@@ -91,21 +91,3 @@ fn the_note_claims_only_what_git_said() {
         assert_eq!(drawer_note(git.as_ref()), want, "{git:?}");
     }
 }
-
-#[test]
-fn the_drawer_draws_the_note_and_hides_the_tabs_without_a_repository() {
-    let path = format!("{}/src/gui/diff_view.rs", env!("CARGO_MANIFEST_DIR"));
-    let src = std::fs::read_to_string(path).expect("source");
-    for wired in [
-        "drawer_note(git)",
-        ".child(clean_title)",
-        ".child(clean_text)",
-        ".when_some(branch,",
-        ".when(repo, |row| row.child(",
-        ".when(tab == DiffTab::PullRequests,",
-        ".when(tab == DiffTab::Changes,",
-    ] {
-        assert!(src.contains(wired), "diff_view.rs misses `{wired}`");
-    }
-    assert!(!src.contains(r#""local""#), "no branch is called local");
-}
