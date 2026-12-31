@@ -143,8 +143,9 @@ pub struct Discarded {
     path: String,
     before: State,
     left: Mark,
-    /// Whether the discard changed the permissions, so that undo sets the old ones.
-    permissions_changed: bool,
+    /// The permissions the discard left, where it changed them: undo asks for these too,
+    /// and sets the old ones.
+    left_permissions: Option<Permissions>,
 }
 
 impl std::fmt::Debug for Discarded {
@@ -177,16 +178,18 @@ pub fn discard(
         // discard's own, and undo would overwrite it; closing that needs stage.rs to
         // hand back what it wrote.
         let after = State::read(&top.join(path), u64::MAX)?;
-        let permissions_changed = match (&before, &after) {
-            (State::File { permissions: a, .. }, State::File { permissions: b, .. }) => a != b,
-            _ => false,
+        let left_permissions = match (&before, &after) {
+            (State::File { permissions: a, .. }, State::File { permissions: b, .. }) if a != b => {
+                Some(b.clone())
+            }
+            _ => None,
         };
         Some(Discarded {
             left: after.mark(),
             path: path.to_string(),
             top,
             before,
-            permissions_changed,
+            left_permissions,
         })
     }))
 }
@@ -206,8 +209,12 @@ impl Discarded {
             Mark::File { length, .. } => length,
             _ => 0,
         };
+        let permissions_as_left = |now: &State| match (&self.left_permissions, now) {
+            (Some(left), State::File { permissions, .. }) => permissions == left,
+            _ => true,
+        };
         let now = State::read(&full, length)
-            .filter(|now| now.mark() == self.left)
+            .filter(|now| now.mark() == self.left && permissions_as_left(now))
             .ok_or_else(|| format!("{path} has changed since the discard"))?;
         let mut made = Vec::new();
         let done = missing
@@ -232,9 +239,9 @@ impl Discarded {
             // In place, so that the file keeps its permissions.
             (State::File { bytes, permissions }, State::File { bytes: old, .. }) => {
                 fs::write(full, bytes)
-                    .and_then(|()| match self.permissions_changed {
-                        true => fs::set_permissions(full, permissions.clone()),
-                        false => Ok(()),
+                    .and_then(|()| match self.left_permissions {
+                        Some(_) => fs::set_permissions(full, permissions.clone()),
+                        None => Ok(()),
                     })
                     .inspect_err(|_| {
                         let _ = fs::write(full, old);
