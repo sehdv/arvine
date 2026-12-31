@@ -58,7 +58,11 @@ fn bytes_that_are_not_utf8_hide_nothing_around_them() {
         for wanted in ["quokka", "Jürgen", "quokka J"] {
             let found = find_commits(cwd, wanted, 9).expect(wanted);
             let found: Vec<String> = found.into_iter().map(|c| c.id).collect();
-            assert_eq!(found, [id.clone()], "{wanted} in {name:?} {message:?}");
+            assert_eq!(
+                found,
+                std::slice::from_ref(&id),
+                "{wanted} in {name:?} {message:?}"
+            );
         }
     }
 }

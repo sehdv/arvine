@@ -120,6 +120,11 @@ pub fn mode_on_zen_change(entering_zen: bool) -> OverviewMode {
     }
 }
 
+/// The thin line between two parts of the Overview.
+fn section_divider(t: Theme) -> gpui::Div {
+    div().h(px(1.)).w_full().flex_shrink_0().bg(t.border())
+}
+
 fn count_label(t: Theme, count: usize, highlight: bool) -> gpui::AnyElement {
     div()
         .text_size(px(10.))
@@ -409,7 +414,7 @@ impl ArvineView {
                         ))
                     }),
             )
-            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(section_divider(t))
             .child(
                 div()
                     .p(Space::md())
@@ -442,7 +447,7 @@ impl ArvineView {
                         el.child(see_all_link(t, "ov-see-prs", Section::Prs, prs_open, cx))
                     }),
             )
-            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(section_divider(t))
             .child(
                 div()
                     .p(Space::md())
@@ -523,7 +528,7 @@ impl ArvineView {
                         el.child(see_all_link(t, "ov-see-barn", Section::Barn, barn_open, cx))
                     }),
             )
-            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(section_divider(t))
             .child(
                 div()
                     .p(Space::md())
@@ -862,3 +867,7 @@ mod tests {
         assert_eq!((0..9).take(rows_shown(3, true)).count(), 9);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_overview_lines.rs"]
+mod selfcheck_lines;
