@@ -258,6 +258,7 @@ impl WorkspaceManager {
 
 #[cfg(test)]
 #[path = "selfcheck_restore_does_not_wait.rs"]
+#[allow(clippy::type_complexity)]
 mod selfcheck;
 
 #[cfg(test)]
