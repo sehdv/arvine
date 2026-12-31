@@ -3,6 +3,7 @@ extern crate self as arvine;
 
 pub mod capture;
 pub mod cli;
+pub mod comment_store;
 pub mod context_menu;
 pub mod edit_review;
 pub mod gui;
