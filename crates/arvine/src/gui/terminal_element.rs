@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use arvine_mux::workspace::PaneId;
-use arvine_pty::{CellColor, ScreenSnapshot, StyledSpan};
+use arvine_pty::{CellColor, CursorShape, ScreenSnapshot, StyledSpan};
 use gpui::{
     point, px, relative, rgba, size, App, Bounds, Element, ElementId, FontStyle, FontWeight,
     GlobalElementId, InspectorElementId, LayoutId, Pixels, Point, Rgba, ShapedLine, SharedString,
@@ -182,6 +182,41 @@ fn cursor_cell(snap: &ScreenSnapshot, show_cursor: bool) -> Option<(usize, usize
         .then(|| (snap.cursor_row.into(), snap.cursor_col.into()))
 }
 
+/// The part of the cursor's cell that the shape fills.
+fn cursor_rect(shape: CursorShape, cell: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+    if shape == CursorShape::Block {
+        return cell;
+    }
+    // The device pixels the block covers: the window rounds each edge like this, ties toward
+    // zero. A scrolled pane has negative edges.
+    let edge = |v: Pixels| {
+        let v = f32::from(v) * scale;
+        (v.abs() - 0.5).ceil().copysign(v)
+    };
+    let (left, right) = (edge(cell.left()), edge(cell.right()));
+    let (top, bottom) = (edge(cell.top()), edge(cell.bottom()));
+    // A tenth of the line height: about 2 px at the usual font size.
+    let thick = (f32::from(cell.size.height) * scale / 10.0)
+        .round()
+        .max(1.0);
+    let at = |x: f32, y: f32| point(px(x / scale), px(y / scale));
+    if shape == CursorShape::Bar {
+        Bounds::from_corners(at(left, top), at((left + thick).min(right), bottom))
+    } else {
+        Bounds::from_corners(at(left, (bottom - thick).max(top)), at(right, bottom))
+    }
+}
+
+/// A thin line in the translucent block color is too faint in light mode, so it is solid.
+/// shortcut: like the block it vanishes on a cell painted near the text color; pick the color
+/// per cell if programs that paint such cells make it a problem.
+fn cursor_color(shape: CursorShape, t: &Theme) -> Rgba {
+    match shape {
+        CursorShape::Block => t.cursor(),
+        CursorShape::Bar | CursorShape::Underline => t.text_primary(),
+    }
+}
+
 /// Segments per row. A highlighted row wins over styled spans.
 fn screen_rows(
     snap: &ScreenSnapshot,
@@ -246,6 +281,7 @@ fn shaping_input(segments: &[Segment], base: &TextRun) -> (String, Vec<TextRun>)
 pub(super) struct TerminalElement {
     rows: Vec<Vec<Segment>>,
     cursor: Option<(usize, usize)>,
+    cursor_shape: CursorShape,
     cursor_color: Rgba,
     pid: PaneId,
     grids: Grids,
@@ -267,10 +303,12 @@ impl ArvineView {
         if let Some(s) = snap {
             self.mark_matches(pid, s, &mut rows);
         }
+        let cursor_shape = snap.map_or(CursorShape::Block, |s| s.cursor_shape);
         TerminalElement {
             rows,
             cursor: snap.and_then(|s| cursor_cell(s, is_focused)),
-            cursor_color: t.cursor(),
+            cursor_shape,
+            cursor_color: cursor_color(cursor_shape, &t),
             pid,
             grids: Rc::clone(&self.mouse.bounds),
         }
@@ -391,7 +429,8 @@ impl Element for TerminalElement {
                 bounds.origin.y + *line_height * row as f32,
             );
             let cell = Bounds::new(at, size(*cell_w, *line_height));
-            window.paint_quad(gpui::fill(cell, self.cursor_color));
+            let area = cursor_rect(self.cursor_shape, cell, window.scale_factor());
+            window.paint_quad(gpui::fill(area, self.cursor_color));
         }
     }
 }
@@ -491,6 +530,7 @@ mod tests {
             cursor_row: 1,
             cursor_col: 1,
             cursor_visible: true,
+            cursor_shape: arvine_pty::CursorShape::Block,
             scrollback_offset: 0,
             alive: true,
         };
@@ -511,6 +551,186 @@ mod tests {
         snap.cursor_visible = true;
         snap.scrollback_offset = 2;
         assert_eq!(cursor_cell(&snap, true), None);
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn cursor_shapes_at_the_usual_size() {
+        use CursorShape::{Bar, Block, Underline};
+        let cell = rect(10., 40., 8., 20.);
+        for (shape, scale, want) in [
+            (Block, 1., cell),
+            (Bar, 1., rect(10., 40., 2., 20.)),
+            (Underline, 1., rect(10., 58., 8., 2.)),
+            (Bar, 1.5, rect(10., 40., 2., 20.)),
+            (Underline, 2., rect(10., 58., 8., 2.)),
+        ] {
+            assert_eq!(
+                cursor_rect(shape, cell, scale),
+                want,
+                "{shape:?} at {scale}"
+            );
+        }
+        // The lines grow with the font.
+        let large = rect(0., 0., 40., 100.);
+        assert_eq!(cursor_rect(Bar, large, 1.), rect(0., 0., 10., 100.));
+        assert_eq!(cursor_rect(Underline, large, 1.), rect(0., 90., 40., 10.));
+    }
+
+    #[test]
+    fn cursor_lines_stay_on_the_device_pixels_of_their_cell() {
+        let cells = [
+            (0.4, 0.4),
+            (1., 1.),
+            (1., 30.),
+            (3.3, 6.7),
+            (7.8, 17.),
+            (8.4, 21.04),
+            (15.5, 33.3),
+            (90., 200.),
+        ];
+        let cols = 80;
+        for (w, h) in cells {
+            for scale in [1., 1.25, 1.5, 1.75, 2.] {
+                for col in [0, 1, 41, cols - 1, cols] {
+                    for row in [0, 7] {
+                        let cell = rect(3.3 + w * col as f32, 29.7 + h * row as f32, w, h);
+                        let [left, right] = [cell.left(), cell.right()].map(|v| painted(v, scale));
+                        let [top, bottom] = [cell.top(), cell.bottom()].map(|v| painted(v, scale));
+                        let thick = (h * scale / 10.).round().max(1.);
+                        let at = format!("{w}x{h} at {scale}, row {row} col {col}");
+                        assert_eq!(cursor_rect(CursorShape::Block, cell, scale), cell, "{at}");
+                        for (shape, want) in [
+                            (
+                                CursorShape::Bar,
+                                [left, top, (left + thick).min(right), bottom],
+                            ),
+                            (
+                                CursorShape::Underline,
+                                [left, (bottom - thick).max(top), right, bottom],
+                            ),
+                        ] {
+                            let got = cursor_rect(shape, cell, scale);
+                            let got = [got.left(), got.top(), got.right(), got.bottom()]
+                                .map(|v| f32::from(v) * scale);
+                            for (g, want) in got.iter().zip(want) {
+                                assert!((g - want).abs() < 0.01, "{shape:?} {at}: {got:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where the window paints a logical edge: the nearest device pixel, ties toward zero.
+    fn painted(v: Pixels, scale: f32) -> f32 {
+        let v = f32::from(v) * scale;
+        let whole = v.trunc();
+        if (v - whole).abs() > 0.5 {
+            whole + v.signum()
+        } else {
+            whole
+        }
+    }
+
+    /// Scrolled panes give negative origins, and halves are where roundings disagree.
+    #[test]
+    fn cursor_lines_paint_inside_the_block_at_any_origin() {
+        let origins = [
+            -10000.5, -1000.5, -37.5, -20.25, -2.5, -1.5, -0.5, 0., 0.5, 2.5, 10.5, 233.4, 10000.5,
+        ];
+        let sizes = [0.4, 1., 2.5, 5., 8.4, 17., 100.];
+        let mut cases = 0;
+        for x in origins {
+            for y in origins {
+                for w in sizes {
+                    for h in sizes {
+                        for scale in [0.5, 0.75, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.25, 3.] {
+                            let cell = rect(x, y, w, h);
+                            let [left, right] =
+                                [cell.left(), cell.right()].map(|v| painted(v, scale));
+                            let [top, bottom] =
+                                [cell.top(), cell.bottom()].map(|v| painted(v, scale));
+                            let thick = (h * scale / 10.).round().max(1.);
+                            for (shape, want) in [
+                                (
+                                    CursorShape::Bar,
+                                    [left, top, (left + thick).min(right), bottom],
+                                ),
+                                (
+                                    CursorShape::Underline,
+                                    [left, (bottom - thick).max(top), right, bottom],
+                                ),
+                            ] {
+                                let line = cursor_rect(shape, cell, scale);
+                                let got = [line.left(), line.top(), line.right(), line.bottom()]
+                                    .map(|v| painted(v, scale));
+                                assert_eq!(got, want, "{shape:?} {cell:?} at {scale}");
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 13 * 13 * 7 * 7 * 10 * 2);
+    }
+
+    #[test]
+    fn cursor_colors_in_every_look() {
+        use crate::theme::{Appearance, GlassStyle};
+        use gpui::WindowAppearance::{Dark, Light, VibrantDark, VibrantLight};
+        for appearance in [Appearance::Dark, Appearance::Light, Appearance::Auto] {
+            for system in [Dark, Light, VibrantDark, VibrantLight] {
+                for frosted in [false, true] {
+                    for glass_style in [GlassStyle::FrostedLiquid, GlassStyle::Liquid] {
+                        for opacity_pct in 0..=100 {
+                            let mut t = Theme::from_prefs(UiPrefs {
+                                appearance,
+                                frosted,
+                                glass_style,
+                                opacity_pct,
+                                ..UiPrefs::default()
+                            });
+                            t.resolve(system);
+                            let at = format!(
+                                "{appearance:?} {system:?} {frosted} {glass_style:?} {opacity_pct}"
+                            );
+                            assert_eq!(cursor_color(CursorShape::Block, &t), t.cursor(), "{at}");
+                            let pane = t.bg_pane();
+                            let over_black = Rgba {
+                                r: pane.r * pane.a,
+                                g: pane.g * pane.a,
+                                b: pane.b * pane.a,
+                                a: 1.0,
+                            };
+                            for shape in [CursorShape::Bar, CursorShape::Underline] {
+                                let line = cursor_color(shape, &t);
+                                assert_eq!(line.a, 1.0, "{at}");
+                                // Selected cells carry the cursor too.
+                                // A frosted selection is translucent: what shows is its mix with the pane.
+                                let selected = t.selection().0;
+                                let mix = |s: f32, p: f32| s * selected.a + p * (1. - selected.a);
+                                let selected = Rgba {
+                                    r: mix(selected.r, over_black.r),
+                                    g: mix(selected.g, over_black.g),
+                                    b: mix(selected.b, over_black.b),
+                                    a: 1.0,
+                                };
+                                for behind in [pane, over_black, selected] {
+                                    let ratio = contrast(line, behind);
+                                    assert!(ratio >= 3.0, "{shape:?} {at}: {ratio}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -763,6 +983,7 @@ mod cell_filling_glyphs {
             cursor_row: 0,
             cursor_col: 0,
             cursor_visible: true,
+            cursor_shape: arvine_pty::CursorShape::Block,
             scrollback_offset: 0,
             alive: true,
         };
