@@ -6,6 +6,7 @@ pub mod commit_tree;
 pub mod edits;
 pub mod file_tree;
 pub mod git;
+pub mod history;
 pub mod ipc;
 pub mod osc;
 pub mod pane_io;
