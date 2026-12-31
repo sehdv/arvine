@@ -1,4 +1,4 @@
-//! What a minimised window stops doing, and what it does on the way back.
+//! What a minimised window stops doing, what it does on the way back, and which panes have ended.
 
 use std::collections::BTreeMap;
 
@@ -8,6 +8,38 @@ use gpui::{Context, Window};
 
 use super::ArvineView;
 use crate::refresh::came_back;
+
+/// On Windows the end of output may never come, so the exit code is asked too.
+fn runs(session: &PtySession) -> bool {
+    session.is_alive() && session.exit_code().is_none()
+}
+
+/// True while a pane's `alive` does not say what its session does.
+pub fn alive_stale(mgr: &WorkspaceManager, ptys: &BTreeMap<PaneId, PtySession>) -> bool {
+    mgr.workspaces()
+        .iter()
+        .flat_map(|ws| ws.panes.values())
+        .any(|p| ptys.get(&p.id).is_some_and(|s| p.alive != runs(s)))
+}
+
+/// Sets `alive` of every pane that has a session; true if one changed.
+pub fn sync_alive(mgr: &mut WorkspaceManager, ptys: &BTreeMap<PaneId, PtySession>) -> bool {
+    let mut changed = false;
+    let ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
+    for id in ids {
+        let Some(ws) = mgr.workspace_mut(id) else {
+            continue;
+        };
+        for pane in ws.panes.values_mut() {
+            if let Some(session) = ptys.get(&pane.id) {
+                let alive = runs(session);
+                changed |= pane.alive != alive;
+                pane.alive = alive;
+            }
+        }
+    }
+    changed
+}
 
 impl ArvineView {
     /// Regaining focus, or being shown again, runs one refresh at once.
@@ -46,10 +78,11 @@ impl ArvineView {
             .collect()
     }
 
-    /// An exit may send no signal (Windows), so the tick looks for it even while minimised.
+    /// An exit may send no signal (Windows), so the tick looks even while minimised: for a launch
+    /// due to become a shell, and for a pane whose `alive` is out of date.
     pub(super) fn launch_exited(&self) -> bool {
         let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
-        !Self::exited_launches(&mgr, &ptys).is_empty()
+        !Self::exited_launches(&mgr, &ptys).is_empty() || alive_stale(&mgr, &ptys)
     }
 }

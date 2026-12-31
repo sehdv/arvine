@@ -28,7 +28,7 @@ mod paste_question;
 pub mod poll_dirty;
 mod pr_diffs;
 mod pr_list;
-mod refresh;
+pub mod refresh;
 mod rename;
 mod resize;
 mod ring;
@@ -419,6 +419,9 @@ impl ArvineView {
             dirty = true;
         }
 
+        // After the spawns, so a pane that got its new shell is never seen as ended.
+        dirty |= refresh::sync_alive(&mut mgr, &ptys);
+
         let mut cwd_reports = Vec::new();
         let drawn = poll_dirty::drawn_panes(&mgr, self.zoomed_pane, self.wiring.tab.shown());
         let ws_ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
@@ -438,14 +441,9 @@ impl ArvineView {
                         // output after a pause lights the workspace's ring
                         changed = last.is_none_or(|at| at.elapsed() >= canvas::STREAMING);
                     }
-                    let alive = session.is_alive();
                     let events = session.drain_events();
                     if let Some(ws) = mgr.workspace_mut(*ws_id) {
                         if let Some(pane) = ws.panes.get_mut(&pid) {
-                            if pane.alive != alive {
-                                pane.alive = alive;
-                                changed = true;
-                            }
                             changed |=
                                 poll_dirty::apply_events(*ws_id, pane, events, &mut cwd_reports);
                         }
