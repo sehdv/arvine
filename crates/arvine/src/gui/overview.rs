@@ -633,9 +633,12 @@ impl ArvineView {
         let is_home = page == OverviewPage::Home;
         let _ = feed_view::FEED_PREFIX;
 
-        let body = match page {
-            OverviewPage::Home => self.render_overview_home(active_ws, cx),
-            OverviewPage::Diff => self.render_diff_drawer(active_ws, cx),
+        let (body, pictures) = match page {
+            OverviewPage::Home => (self.render_overview_home(active_ws, cx), None),
+            OverviewPage::Diff => (
+                self.render_diff_drawer(active_ws, cx),
+                self.image_diffs.strip(t),
+            ),
         };
 
         div()
@@ -730,6 +733,7 @@ impl ArvineView {
                     ),
             )
             .child(body)
+            .children(pictures)
             .into_any_element()
     }
 }

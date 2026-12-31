@@ -1,4 +1,4 @@
-//! The picture of a changed image file, before and after, in its card of the Git diff panel.
+//! The picture of a changed image file, before and after, under the diff in the Git diff panel.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -8,8 +8,8 @@ use std::time::Duration;
 use arvine_mux::git::repo_toplevel;
 use arvine_mux::workspace::Workspace;
 use gpui::{
-    canvas, div, fill, img, point, prelude::*, px, size, AnyElement, Bounds, Context, Div,
-    ImageFrame, ObjectFit, Pixels, RenderImage, StyledImage, Window,
+    canvas, div, fill, img, point, prelude::*, px, relative, size, Bounds, Context, Div,
+    ImageFrame, ObjectFit, Pixels, RenderImage, Stateful, StyledImage, Window,
 };
 use image::RgbaImage;
 
@@ -55,7 +55,7 @@ struct Pair {
 }
 
 impl Pair {
-    /// Neither side exists: the card stays as it is without pictures.
+    /// Neither side exists: there is nothing to show.
     fn is_empty(&self) -> bool {
         matches!((&self.before, &self.after), (Shown::Absent, Shown::Absent))
     }
@@ -120,6 +120,33 @@ impl ImageDiffs {
         dropped
     }
 
+    /// The strip under the diff: the file's name and its pictures. With nothing to show there
+    /// is no strip, and the panel is as it is without pictures.
+    pub(super) fn strip(&self, t: Theme) -> Option<Stateful<Div>> {
+        let wanted = self.wanted.as_ref()?;
+        let loaded = self.shown.as_ref().filter(|(key, _)| key.same_file(wanted));
+        let pictures = match loaded {
+            None => muted(t, "Loading picture…").py(Space::sm()),
+            Some((_, pair)) if pair.is_empty() => return None,
+            Some((_, pair)) => {
+                let card = card_width();
+                let column = side_width(card);
+                sides_box(side_by_side(card))
+                    .child(side_box(t, &pair.before, false, column))
+                    .child(side_box(t, &pair.after, true, column))
+            }
+        };
+        let name = wanted.path.rsplit('/').next().unwrap_or_default();
+        let title = div()
+            .flex_shrink_0()
+            .pt(Space::sm())
+            .truncate()
+            .font_family("Consolas")
+            .text_color(t.text_primary())
+            .child(name.to_string());
+        Some(strip_box(t).child(title).child(pictures))
+    }
+
     fn take_images(&mut self) -> Vec<Arc<RenderImage>> {
         self.shown
             .take()
@@ -161,8 +188,8 @@ fn wanted_key(
     if lines.is_empty() {
         return None;
     }
-    // shortcut: a renamed or copied picture has no "before" under its new name, so its card
-    // stays without pictures; pass the old path to the load to show them.
+    // shortcut: a renamed or copied picture has no "before" under its new name, so it gets no
+    // pictures; pass the old path to the load to show them.
     let moved = |l: &&str| l.starts_with("rename from ") || l.starts_with("copy from ");
     if lines.iter().any(moved) {
         return None;
@@ -237,7 +264,8 @@ fn absent_text(after: bool) -> &'static str {
     }
 }
 
-/// The inner width of a file's card: the panel less its borders, its padding and the card's.
+/// The width for the pictures: the panel less its borders and the strip's padding, and a
+/// little to spare.
 fn card_width() -> f32 {
     overview_panel_width(OverviewPage::Diff) - 4.0 - 2.0 * f32::from(Space::md())
 }
@@ -273,6 +301,20 @@ fn sides_box(row: bool) -> Div {
     } else {
         sides.flex_col()
     }
+}
+
+/// At most half the panel; a taller pair scrolls here and not with the diff above.
+fn strip_box(t: Theme) -> Stateful<Div> {
+    div()
+        .id("image-diff-strip")
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .max_h(relative(0.5))
+        .overflow_y_scroll()
+        .px(Space::md())
+        .border_t_1()
+        .border_color(t.border())
 }
 
 fn ground_box(t: Theme, width: f32, height: f32) -> Div {
@@ -393,36 +435,12 @@ impl ArvineView {
         })
         .detach();
     }
-
-    /// The pictures for the card of `path`, if it is the wanted one.
-    pub(super) fn image_diff_pictures(&self, path: &str) -> Option<AnyElement> {
-        let t = self.theme;
-        let wanted = self
-            .image_diffs
-            .wanted
-            .as_ref()
-            .filter(|w| w.path == path)?;
-        let Some((_, pair)) = self
-            .image_diffs
-            .shown
-            .as_ref()
-            .filter(|(key, _)| key.same_file(wanted))
-        else {
-            let loading = muted(t, "Loading picture…").p(Space::sm());
-            return Some(loading.into_any_element());
-        };
-        if pair.is_empty() {
-            return None;
-        }
-        let card = card_width();
-        let column = side_width(card);
-        let sides = sides_box(side_by_side(card))
-            .child(side_box(t, &pair.before, false, column))
-            .child(side_box(t, &pair.after, true, column));
-        Some(sides.into_any_element())
-    }
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/selfcheck_image_diff_view.rs"]
 mod selfcheck;
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_image_strip.rs"]
+mod strip_selfcheck;
