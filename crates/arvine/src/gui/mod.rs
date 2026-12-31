@@ -31,6 +31,7 @@ mod ring;
 mod settings_overlay;
 mod settings_rows;
 mod sheen;
+pub mod stage_page;
 mod startup;
 mod tabs;
 mod terminal_element;
@@ -95,6 +96,8 @@ pub(super) struct ArvineView {
     pub(super) feed_filter: Option<u64>,
     pub(super) selected_diff_file: Option<String>,
     pub(super) diff_tab: diff_view::DiffTab,
+    /// The staging page behind the switch above the diff page.
+    stage: gpui::Entity<stage_page::StagePage>,
     pub(super) worktree_input: Option<worktrees_view::WorktreeInput>,
     pub(super) worktree_status: Option<String>,
     pub(super) worktree_creating: bool,
@@ -250,6 +253,7 @@ impl ArvineView {
             feed_filter: None,
             selected_diff_file: None,
             diff_tab: diff_view::DiffTab::default(),
+            stage: cx.new(|_| stage_page::StagePage::new(theme)),
             worktree_input: None,
             worktree_status: None,
             worktree_creating: false,
