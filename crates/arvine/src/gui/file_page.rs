@@ -203,6 +203,16 @@ fn page_size(width: f32, height: f32) -> (f32, f32) {
     ((width * 0.8).min(1100.), (height * 0.8).min(800.))
 }
 
+/// Room below the lines when no footer is, so that the square ground of a number does not paint
+/// over the card's rounded corner.
+fn corner_room(footer: bool) -> Pixels {
+    if footer {
+        px(0.)
+    } else {
+        Radius::lg() - px(1.)
+    }
+}
+
 /// Runs a read, turning a panic in it into a failure the page can show.
 fn caught(read: impl FnOnce() -> Result<Text, String>) -> Result<Text, String> {
     catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| Err("reading it failed".into()))
@@ -469,16 +479,18 @@ impl ArvineView {
             (text, _) => note(text.unwrap_or_default()).flex_1().into_any_element(),
         };
 
+        let footer = open.content.below();
         let page = card(t)
             .id("file-page-card")
             .w(px(width))
             .h(px(height))
+            .pb(corner_room(footer.is_some()))
             .overflow_hidden()
             .child(sheen(Radius::lg() - px(1.), t.light))
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .child(head)
             .child(body)
-            .children(open.content.below().map(|text| {
+            .children(footer.map(|text| {
                 note(text.to_string())
                     .flex_shrink_0()
                     .border_t_1()
@@ -514,3 +526,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../../tests/unit/selfcheck_file_page_sideways.rs"]
 mod sideways;
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_file_page_corner.rs"]
+mod corner;
