@@ -152,7 +152,18 @@ fn matches(rows: &[TextRow], text: &str) -> Found {
     Found {
         matches: newest.into(),
         more,
+        pushed: 0,
+        scrollback_offset: 0,
     }
+}
+
+/// `show_row` for a row that was found while the view was held and `pushed` was as given; the
+/// hold stays on. False, with nothing changed, when the row can no longer be placed.
+pub(crate) fn show_found(emulator: &mut Emulator, row: usize, pushed: u64) -> bool {
+    let row = emulator
+        .pushed_since(pushed)
+        .and_then(|lines| row.checked_add(lines));
+    row.is_some_and(|row| emulator.keep_hold(|emulator| show_row(emulator, row)))
 }
 
 /// Scrolls so that `row` (counted from the last screen row) is visible, about mid-screen if it was
