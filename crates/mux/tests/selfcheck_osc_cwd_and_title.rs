@@ -254,7 +254,9 @@ fn no_report_gives_a_folder_on_another_machine() {
                 panic!("{path:?} gave {event:?}");
             };
             let sep = |c: char| c == '/' || c == '\\';
-            let drive = got.starts_with("C:") && got[2..].starts_with(sep);
+            let drive = got.starts_with(|c: char| c.is_ascii_alphabetic())
+                && got[1..].starts_with(':')
+                && got[2..].starts_with(sep);
             let rooted = got.starts_with('/') && !got[1..].starts_with(sep);
             assert!(drive || rooted, "{path:?} gave {got:?}");
             assert!(!got.contains(char::is_control), "{path:?} gave {got:?}");

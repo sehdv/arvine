@@ -1,3 +1,7 @@
+use arvine_mux::workspace::WorkspaceId;
+
+use crate::menu_state::wrap_index;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppShortcut {
     NewWorkspace,
@@ -20,6 +24,8 @@ pub enum AppShortcut {
     CopyBuffer,
     PasteClipboard,
     Find,
+    NextTab,
+    PreviousTab,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +111,13 @@ pub fn map_keystroke(
                 b"\x7f".to_vec()
             });
         }
+        "tab" if control && !alt => {
+            return InputAction::Shortcut(if shift {
+                AppShortcut::PreviousTab
+            } else {
+                AppShortcut::NextTab
+            });
+        }
         "tab" => {
             return InputAction::WritePty(if shift {
                 b"\x1b[Z".to_vec()
@@ -166,6 +179,26 @@ pub fn map_keystroke(
     }
 
     InputAction::Ignore
+}
+
+/// Where Ctrl+Tab goes, in the order the tabs are drawn: `terminals`, then Code Peek's while
+/// listed. `Some(None)` is Code Peek's tab; `None` means stay.
+pub fn tab_step(
+    terminals: &[WorkspaceId],
+    active: Option<WorkspaceId>,
+    peek_listed: bool,
+    peek_shown: bool,
+    forward: bool,
+) -> Option<Option<WorkspaceId>> {
+    let lit = if peek_shown {
+        Some(terminals.len())
+    } else {
+        terminals.iter().position(|id| Some(*id) == active)
+    };
+    let count = terminals.len() + usize::from(peek_listed);
+    let delta = if forward { 1 } else { -1 };
+    let to = wrap_index(count, lit.unwrap_or(0), delta)?;
+    Some(terminals.get(to).copied())
 }
 
 /// Insert a visible block cursor marker (`█`) at `cursor_col` (in Unicode scalar values),
