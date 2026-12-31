@@ -55,6 +55,7 @@ pub enum NoticeKind {
     NeedsInput,
     #[default]
     Finished,
+    Failed,
 }
 
 /// Wording in unlabelled notices (OSC 9/99/777, `notify` without `--kind`) that waits on the user.
@@ -115,11 +116,11 @@ pub struct PaneState {
 }
 
 impl PaneState {
-    /// Raises a notice; without `kind` the text decides. An unread NeedsInput is never downgraded.
+    /// Raises a notice; without `kind` the text decides. Finished never hides an unread NeedsInput or Failed.
     pub fn notify(&mut self, title: Option<String>, body: String, kind: Option<NoticeKind>) {
         let kind = kind.unwrap_or_else(|| NoticeKind::classify(title.as_deref(), &body));
-        let waiting = |n: &Notification| n.kind == NoticeKind::NeedsInput;
-        if kind == NoticeKind::Finished && self.notification.as_ref().is_some_and(waiting) {
+        let outranks = |n: &Notification| n.kind != NoticeKind::Finished;
+        if kind == NoticeKind::Finished && self.notification.as_ref().is_some_and(outranks) {
             return;
         }
         self.notification = Some(Notification { title, body, kind });
