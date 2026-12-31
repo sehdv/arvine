@@ -18,6 +18,7 @@ mod mouse;
 use mouse::wire_pane_mouse;
 mod overview;
 mod pane_diffs;
+pub mod pane_drag;
 mod pane_header;
 mod pane_io;
 mod pane_splits;
@@ -125,6 +126,7 @@ pub(super) struct ArvineView {
     canvas_scroll: canvas::CanvasScroll,
     pub(super) overview_scroll: gpui::ScrollHandle,
     resize: resize::ResizeState,
+    pane_drag: pane_drag::DragState,
     rename_edit: Option<crate::rename::NameEdit>,
     pub(super) focus_handle: FocusHandle,
     last_mux_revision: u64,
@@ -278,6 +280,7 @@ impl ArvineView {
             cached_snapshots: BTreeMap::new(),
             mouse: mouse::MouseState::default(),
             resize: Default::default(),
+            pane_drag: Default::default(),
             rename_edit: None,
             palette_query: String::new(),
             palette_selected: 0,
@@ -1082,19 +1085,22 @@ impl ArvineView {
                             cx.notify();
                         }),
                     )
-                    .child(self.render_pane_header(
-                        ws_id,
-                        pid,
-                        pane_header::HeaderInfo {
-                            title,
-                            agent_label,
-                            dot_color,
-                            scrollback,
-                            is_zoomed,
-                            diff: self.pane_diff(ws_id, pid),
-                        },
-                        cx,
-                    ))
+                    .child(
+                        self.drag_handle(ws_id, pid, cx)
+                            .child(self.render_pane_header(
+                                ws_id,
+                                pid,
+                                pane_header::HeaderInfo {
+                                    title,
+                                    agent_label,
+                                    dot_color,
+                                    scrollback,
+                                    is_zoomed,
+                                    diff: self.pane_diff(ws_id, pid),
+                                },
+                                cx,
+                            )),
+                    )
                     .child(
                         wire_pane_mouse(div().id(("pane-scroll", pid)), pid, cx)
                             .flex_1()
@@ -1108,7 +1114,7 @@ impl ArvineView {
                             .text_color(t.text_primary())
                             .child(terminal),
                     )
-                    .map(|pane| self.measured(pid, is_focused, pane))
+                    .map(|pane| self.measured(pid, is_focused, self.drag_probe(pid, pane)))
             }
             SplitNode::Split {
                 axis,
@@ -1265,7 +1271,8 @@ impl Render for ArvineView {
                 let overlay_open = this.show_view_settings
                     || this.show_menu
                     || this.show_palette
-                    || this.dragging_opacity;
+                    || this.dragging_opacity
+                    || this.pane_drag.is_moving();
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);
                 let vp = window.viewport_size();
@@ -1317,6 +1324,8 @@ impl Render for ArvineView {
             .child(menubar)
             .child(body)
             .child(status_bar);
+
+        root = root.children(self.render_pane_drag(window, cx));
 
         if overview::overview_visible(self.overview_mode, self.overview_hover) {
             root = root.child(self.render_floating_overview(active_ws.as_ref(), cx));
