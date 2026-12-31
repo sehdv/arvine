@@ -4,7 +4,10 @@ use std::time::Instant;
 
 use arvine_mux::workspace::{PaneId, WorkspaceId, WorkspaceManager};
 use arvine_pty::busy::Running;
-use gpui::{deferred, div, prelude::*, px, Context, KeyDownEvent, MouseButton, Window};
+use gpui::{
+    canvas, deferred, div, point, prelude::*, px, App, Context, KeyDownEvent, MouseButton,
+    MouseMoveEvent, PlatformInput, Window,
+};
 
 use super::approval::accepts_input;
 use super::code_peek_diff::visible;
@@ -155,6 +158,36 @@ fn listed(panes: &[String]) -> Vec<String> {
     lines
 }
 
+/// True on the frame that first puts a question on screen, and notes when that was. A question
+/// taken off screen (`shown_at` back to None) is first again when it returns.
+pub(super) fn first_frame(shown_at: &mut Option<Instant>) -> bool {
+    let first = shown_at.is_none();
+    shown_at.get_or_insert_with(Instant::now);
+    first
+}
+
+/// For the first frame of an overlay: takes every tooltip off the screen. GPUI keeps a shown one
+/// while the pointer is inside its element, also under a scrim, so GPUI is told once that the
+/// pointer is outside the window. The next real mouse move puts it right.
+/// shortcut: a real mouse move before the redraw keeps the tooltip; clear it in GPUI if that shows.
+pub(super) fn drop_tooltips() -> impl IntoElement {
+    let leave = |window: &mut Window, cx: &mut App| {
+        let outside = MouseMoveEvent {
+            position: point(px(-1.), px(-1.)),
+            pressed_button: None,
+            modifiers: window.modifiers(),
+        };
+        window.dispatch_event(PlatformInput::MouseMove(outside), cx);
+        window.refresh();
+    };
+    // Deferred: the event needs the finished frame.
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, cx| window.defer(cx, leave),
+    )
+    .absolute()
+}
+
 /// The platform's close button, Alt+F4 and the taskbar ask through this hook.
 pub(super) fn ask_before_close(window: &mut Window, cx: &mut Context<ArvineView>) {
     let view = cx.weak_entity();
@@ -301,7 +334,7 @@ impl ArvineView {
             ask.shown_at = None;
             return None;
         }
-        ask.shown_at.get_or_insert_with(Instant::now);
+        let first = first_frame(&mut ask.shown_at);
         let text = body_text(ask.panes.len());
         let rows = listed(&ask.panes)
             .into_iter()
@@ -357,7 +390,8 @@ impl ArvineView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.answer_close(Answer::Keep, window, cx)),
             )
-            .child(card);
+            .child(card)
+            .children(first.then(drop_tooltips));
         // Above the deferred menus.
         Some(deferred(scrim).with_priority(1).into_any_element())
     }
@@ -446,6 +480,37 @@ mod tests {
             assert!(!looked);
             assert_eq!((ask.how, ask.panes, ask.shown_at), (want, panes(2), at));
         }
+    }
+
+    #[test]
+    fn only_the_first_frame_of_a_question_is_the_first() {
+        let ask = || asked(None, Close::Window, || panes(1)).expect("question");
+        let (mut one, mut next) = (ask(), ask());
+        // Which question is drawn, whether it left the screen before, whether this is its first.
+        for (second, hidden, want) in [
+            (false, false, true),
+            (false, false, false),
+            (false, false, false),
+            // It left the screen for an agent launch and comes back.
+            (false, true, true),
+            (false, false, false),
+            (true, false, true),
+            (true, false, false),
+        ] {
+            let q = if second { &mut next } else { &mut one };
+            if hidden {
+                q.shown_at = None;
+            }
+            let before = q.shown_at;
+            assert_eq!(first_frame(&mut q.shown_at), want, "{second} {hidden}");
+            assert!(q.shown_at.is_some());
+            // The time of the first frame stays: the answer delay counts from it.
+            assert_eq!(before.or(q.shown_at), q.shown_at);
+        }
+        let set = Some(Instant::now() + std::time::Duration::from_secs(60));
+        let mut shown_at = set;
+        assert!(!first_frame(&mut shown_at));
+        assert_eq!(shown_at, set);
     }
 
     #[test]
