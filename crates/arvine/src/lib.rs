@@ -9,6 +9,7 @@ pub mod gui;
 pub mod home;
 pub mod hook;
 pub mod hover;
+pub mod image_diff;
 pub mod layout;
 pub mod line_comments;
 pub mod links;
