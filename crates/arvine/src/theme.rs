@@ -450,6 +450,10 @@ impl Theme {
         with_alpha(self.pick(0xfbbf24, 0xb45309), 0xff)
     }
 
+    pub fn ring_failed(&self) -> Rgba {
+        with_alpha(self.pick(0xf87171, 0xbe123c), 0xff)
+    }
+
     pub fn ring_review(&self) -> Rgba {
         with_alpha(self.pick(0xc084fc, 0x7e22ce), 0xff)
     }
@@ -781,6 +785,7 @@ mod tests {
             let t = themed(appearance);
             let rings = [
                 t.ring_needs_input(),
+                t.ring_failed(),
                 t.ring_review(),
                 t.ring_finished(),
                 t.ring_working(),
