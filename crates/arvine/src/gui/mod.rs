@@ -35,6 +35,7 @@ mod sheen;
 mod startup;
 mod tabs;
 mod terminal_element;
+mod terminal_look;
 mod tooltips;
 pub mod whole_file;
 mod wiring;
@@ -105,6 +106,7 @@ pub(super) struct ArvineView {
     show_review_flyout: bool,
     pub(super) show_view_settings: bool,
     settings_page: settings_rows::Page,
+    terminal_settings: terminal_look::TerminalSettings,
     settings_query: String,
     pub(super) dragging_opacity: bool,
     pub(super) sync_input: bool,
@@ -238,6 +240,9 @@ impl ArvineView {
         let mut view = Self {
             wiring: wiring::Wiring::new(&home, prefs),
             tab_row: Default::default(),
+            terminal_settings: terminal_look::TerminalSettings::load(&home, || {
+                cx.text_system().all_font_names()
+            }),
             home,
             manager,
             ptys,
@@ -1103,8 +1108,7 @@ impl ArvineView {
                             .p(Space::sm())
                             .flex()
                             .flex_col()
-                            .font_family("Consolas")
-                            .text_xs()
+                            .map(|body| self.terminal_settings.dress(body))
                             .text_color(t.text_primary())
                             .child(terminal),
                     )

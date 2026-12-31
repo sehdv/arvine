@@ -46,6 +46,8 @@ pub enum Control {
     Theme,
     Surface,
     Opacity,
+    TerminalFont,
+    TerminalSize,
     ReviewMode,
     AutoAdvance,
     KeepHistory,
@@ -99,6 +101,18 @@ pub fn rows() -> Vec<Row> {
             "Opacity",
             "How solid glass surfaces are. Text stays readable at every value.",
             Control::Opacity,
+        ),
+        row(
+            Appearance,
+            "Terminal font",
+            "Only installed fonts are offered.",
+            Control::TerminalFont,
+        ),
+        row(
+            Appearance,
+            "Terminal text size",
+            "How large the terminal font is.",
+            Control::TerminalSize,
         ),
         row(
             Review,
@@ -179,7 +193,7 @@ mod tests {
     #[test]
     fn pages_have_their_labels_icons_and_rows() {
         let want = [
-            ("Appearance", icons::GLASS, 3),
+            ("Appearance", icons::GLASS, 5),
             ("Review", icons::CHECK, 2),
             ("Edit history", icons::FILE_TEXT, 1),
             ("Keyboard", icons::SETTINGS, 17),
@@ -188,13 +202,13 @@ mod tests {
             assert_eq!((page.label(), page.icon()), (label, icon));
             assert_eq!(titles(page, "").len(), count, "{label}");
         }
-        assert_eq!(rows().len(), 23);
+        assert_eq!(rows().len(), 25);
     }
 
     #[test]
     fn rows_come_in_order_with_their_controls() {
         let all = rows();
-        let got: Vec<_> = all[..6]
+        let got: Vec<_> = all[..8]
             .iter()
             .map(|r| (r.title, r.control.clone()))
             .collect();
@@ -204,6 +218,8 @@ mod tests {
                 ("Theme", Control::Theme),
                 ("Surface", Control::Surface),
                 ("Opacity", Control::Opacity),
+                ("Terminal font", Control::TerminalFont),
+                ("Terminal text size", Control::TerminalSize),
                 ("Commit and merge review", Control::ReviewMode),
                 ("Open the next file automatically", Control::AutoAdvance),
                 ("Keep history", Control::KeepHistory),
