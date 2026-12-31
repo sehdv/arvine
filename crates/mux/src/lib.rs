@@ -5,6 +5,7 @@ pub mod arrange;
 pub mod barn;
 pub mod branches;
 pub mod commit;
+pub mod commit_graph;
 pub mod commit_tree;
 pub mod discarded;
 pub mod edits;

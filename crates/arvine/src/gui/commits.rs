@@ -9,8 +9,10 @@ use arvine_mux::history::{commit_changes, recent_commits, Commit, CommitChanges}
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{div, prelude::*, px, turns, Context, MouseButton, Pixels, Transformation};
 
+mod graph;
 pub mod search;
 
+use self::graph::Graph;
 use self::search::Search;
 use super::code_peek_diff::visible;
 use super::edits_rail::{ago, small};
@@ -123,6 +125,8 @@ pub struct Commits {
     list: Option<Result<Vec<Commit>, String>>,
     /// The signal the last list load was started for.
     listed: Option<Signal>,
+    /// Of the listed commits; kept and dropped with `list`.
+    graph: Graph,
     signal: Signal,
     listing: bool,
     open: Option<String>,
@@ -145,6 +149,7 @@ impl Commits {
             self.tab = tab.map(|(id, cwd)| (id, cwd.to_path_buf()));
             self.epoch += 1;
             (self.list, self.listed, self.open, self.failed) = (None, None, None, None);
+            self.graph.clear();
             self.search.clear();
         }
         if !visible {
@@ -187,6 +192,7 @@ impl Commits {
                     return;
                 }
                 self.list = Some(result);
+                self.graph.clear();
                 self.close_unlisted();
             }
             (Job::Changes { epoch, id, .. }, Loaded::Changes(result)) => {
@@ -449,14 +455,15 @@ impl ArvineView {
         let tab = ws.map(|w| (w.id, w.cwd.as_path()));
         for job in self.commits.sync(tab, self.git_last, visible) {
             let task = cx.background_executor().spawn(async move {
-                let (loaded, patch) = job.run_and_split();
-                (job, loaded, patch)
+                let (loaded, patch, graph) = job.run_with_graph();
+                (job, loaded, patch, graph)
             });
             cx.spawn(async move |view, cx| {
-                let (job, loaded, patch) = task.await;
+                let (job, loaded, patch, graph) = task.await;
                 let _ = view.update(cx, |this, cx| {
                     this.commits.finish(&job, loaded);
                     this.commits.keep_patch(&job, patch);
+                    this.commits.keep_graph(&job, graph);
                     cx.notify();
                 });
             })
@@ -474,118 +481,124 @@ impl ArvineView {
     pub(super) fn render_commit_rows(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let t = self.theme;
         let expanded = self.overview_expanded.contains(&Section::Commits);
-        let indented = || div().pl(subject_start()).pr(Space::xs());
+        let lines = self.commits.lines(expanded);
+        let column = self.commits.column(&lines);
+        // The room for the graph, inside each row so that all of it stays one target.
+        let shift = px(column.as_ref().map_or(0.0, |column| column.width()));
+        let indented = || div().pl(subject_start() + shift).pr(Space::xs());
         let mut file_rows = 0;
         let search_line = std::iter::once(self.render_search_line(cx));
-        let rows =
-            self.commits
-                .lines(expanded)
-                .into_iter()
-                .enumerate()
-                .map(|(i, line)| match line {
-                    Line::Commit(row) => {
-                        let id = row.id;
-                        let angle = turns(if row.open { 0.25 } else { 0.0 });
-                        div()
-                            .id(("ov-commit", i))
-                            .px(Space::xs())
-                            .py(px(3.))
-                            .rounded(Radius::sm())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(Space::xs())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()))
-                            .tooltip(tip(t, row.tip))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.commits.toggle(&id);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                icons::icon(icons::CHEVRON_RIGHT, CHEVRON_PX, t.icon())
-                                    .with_transformation(Transformation::rotate(angle)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .text_color(t.text_primary())
-                                    .child(row.subject),
-                            )
-                            .when(row.merge, |el| el.child(small(t, "merge")))
-                            .child(small(t, row.short_id).font_family("Consolas"))
-                            .child(small(t, row.age))
-                            .into_any_element()
-                    }
-                    Line::Note { text, tip: whole } => indented()
-                        .id(("ov-commit-note", i))
+        let rows = lines.into_iter().enumerate().map(|(i, line)| {
+            let element = match line {
+                Line::Commit(row) => {
+                    let id = row.id;
+                    let angle = turns(if row.open { 0.25 } else { 0.0 });
+                    div()
+                        .id(("ov-commit", i))
+                        .px(Space::xs())
+                        .pl(Space::xs() + shift)
                         .py(px(3.))
-                        .truncate()
-                        .text_color(t.text_muted())
-                        .when_some(whole, |el, whole| el.tooltip(tip(t, whole)))
-                        .child(text)
-                        .into_any_element(),
-                    Line::Message(text) => indented()
-                        .overflow_hidden()
-                        .text_color(t.text_secondary())
-                        .child(text)
-                        .into_any_element(),
-                    Line::File(file) => indented()
-                        .py(px(2.))
                         .rounded(Radius::sm())
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(Space::xs())
+                        .cursor_pointer()
                         .hover(|s| s.bg(t.bg_card_active()))
-                        .map(|el| {
-                            let row = self.commits.file_row(file_rows);
-                            file_rows += 1;
-                            let Some((id, path)) = row else { return el };
-                            let active = self.pr_diffs.peeks_commit_file(id, path);
-                            let (id, path) = (id.to_string(), path.to_string());
-                            el.when(active, |el| el.bg(t.bg_card_active()))
-                                .on_mouse_move(cx.listener(move |this, _, _, _| {
-                                    this.pr_diffs.over_commit_file(&id, &path);
-                                }))
-                        })
-                        .child(icons::file_icon(t, &file.path))
+                        .tooltip(tip(t, row.tip))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.commits.toggle(&id);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            icons::icon(icons::CHEVRON_RIGHT, CHEVRON_PX, t.icon())
+                                .with_transformation(Transformation::rotate(angle)),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis_start()
-                                .font_family("Consolas")
+                                .truncate()
                                 .text_color(t.text_primary())
-                                .child(file.path),
+                                .child(row.subject),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_row()
-                                .gap(px(4.))
-                                .font_family("Consolas")
-                                .child(
-                                    div()
-                                        .text_color(t.diff_add())
-                                        .child(format!("+{}", file.insertions)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(t.diff_del())
-                                        .child(format!("-{}", file.deletions)),
-                                ),
-                        )
-                        .into_any_element(),
-                });
+                        .when(row.merge, |el| el.child(small(t, "merge")))
+                        .child(small(t, row.short_id).font_family("Consolas"))
+                        .child(small(t, row.age))
+                        .into_any_element()
+                }
+                Line::Note { text, tip: whole } => indented()
+                    .id(("ov-commit-note", i))
+                    .py(px(3.))
+                    .truncate()
+                    .text_color(t.text_muted())
+                    .when_some(whole, |el, whole| el.tooltip(tip(t, whole)))
+                    .child(text)
+                    .into_any_element(),
+                Line::Message(text) => indented()
+                    .overflow_hidden()
+                    .text_color(t.text_secondary())
+                    .child(text)
+                    .into_any_element(),
+                Line::File(file) => indented()
+                    .py(px(2.))
+                    .rounded(Radius::sm())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(Space::xs())
+                    .hover(|s| s.bg(t.bg_card_active()))
+                    .map(|el| {
+                        let row = self.commits.file_row(file_rows);
+                        file_rows += 1;
+                        let Some((id, path)) = row else { return el };
+                        let active = self.pr_diffs.peeks_commit_file(id, path);
+                        let (id, path) = (id.to_string(), path.to_string());
+                        el.when(active, |el| el.bg(t.bg_card_active()))
+                            .on_mouse_move(cx.listener(move |this, _, _, _| {
+                                this.pr_diffs.over_commit_file(&id, &path);
+                            }))
+                    })
+                    .child(icons::file_icon(t, &file.path))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .font_family("Consolas")
+                            .text_color(t.text_primary())
+                            .child(file.path),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.))
+                            .font_family("Consolas")
+                            .child(
+                                div()
+                                    .text_color(t.diff_add())
+                                    .child(format!("+{}", file.insertions)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.diff_del())
+                                    .child(format!("-{}", file.deletions)),
+                            ),
+                    )
+                    .into_any_element(),
+            };
+            match &column {
+                Some(column) => column.beside(i, element, t),
+                None => element,
+            }
+        });
         search_line.chain(rows).collect()
     }
 }

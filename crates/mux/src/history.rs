@@ -33,6 +33,11 @@ pub struct CommitChanges {
 
 /// Blocking. The newest `limit` commits from HEAD.
 pub fn recent_commits(cwd: &Path, limit: usize) -> Result<Vec<Commit>, String> {
+    Ok(commits(recent_with_parents(cwd, limit)?))
+}
+
+/// Blocking. [`recent_commits`] with the ids of the parents of each, the first parent first.
+pub fn recent_with_parents(cwd: &Path, limit: usize) -> Result<Vec<(Commit, Vec<String>)>, String> {
     let deadline = Instant::now() + TIMEOUT;
     if !has_commit(cwd, deadline)? {
         return Ok(Vec::new());
@@ -71,7 +76,7 @@ pub fn find_commits(cwd: &Path, text: &str, limit: usize) -> Result<Vec<Commit>,
     let env: &[(&str, &str)] = if fixed { &[] } else { &[("LC_ALL", "C")] };
     let search = |args: &[&str]| {
         let all = [&[&count, "-i", "--no-notes"], args, &["HEAD"]].concat();
-        log(cwd, deadline, env, &all)
+        log(cwd, deadline, env, &all).map(commits)
     };
     let mut runs = vec![search(&[mode, &format!("--grep={pattern}")])?];
     // A name has no angle bracket.
@@ -134,7 +139,8 @@ fn find_by_id(
     let mut commits = Vec::new();
     // A command line holds only so many ids.
     for some in objects.chunks(300) {
-        commits.extend(log(cwd, deadline, &[], &[&["--no-walk"], some].concat())?);
+        let found = log(cwd, deadline, &[], &[&["--no-walk"], some].concat())?;
+        commits.extend(found.into_iter().map(|(commit, _)| commit));
     }
     // A tag leads to a commit with another id.
     commits.retain(|c| c.id.starts_with(start));
@@ -196,20 +202,25 @@ fn count(limit: usize) -> String {
     format!("-n{}", limit.min(i32::MAX as usize))
 }
 
-/// The commits that `git log` lists for `args`, with the names as written.
+fn commits(listed: Vec<(Commit, Vec<String>)>) -> Vec<Commit> {
+    listed.into_iter().map(|(commit, _)| commit).collect()
+}
+
+/// The commits that `git log` lists for `args`, each with the ids of its parents,
+/// with the names as written.
 fn log(
     cwd: &Path,
     deadline: Instant,
     env: &[(&str, &str)],
     args: &[&str],
-) -> Result<Vec<Commit>, String> {
+) -> Result<Vec<(Commit, Vec<String>)>, String> {
     let format = "--format=%H%x00%h%x00%an%x00%ct%x00%P%x00%s";
     let args = [&LOG[..], &["--no-mailmap", format], args, &["--"]].concat();
     Ok(parse_log(&whole(git_with(cwd, deadline, env, &args)?)?))
 }
 
 /// Records of six NUL-ended fields; one that was cut off is left out.
-fn parse_log(out: &str) -> Vec<Commit> {
+fn parse_log(out: &str) -> Vec<(Commit, Vec<String>)> {
     let mut fields: Vec<&str> = out.split('\0').collect();
     // What follows the last NUL is no field.
     fields.pop();
@@ -218,15 +229,17 @@ fn parse_log(out: &str) -> Vec<Commit> {
         .0
         .iter()
         .map(|f| {
-            Commit {
+            let parents: Vec<String> = f[4].split_whitespace().map(str::to_string).collect();
+            let commit = Commit {
                 id: f[0].to_string(),
                 short_id: f[1].to_string(),
                 author: f[2].to_string(),
                 // git prints nothing for a date it cannot read.
                 time: f[3].parse().unwrap_or(0),
                 subject: f[5].to_string(),
-                merge: f[4].contains(' '),
-            }
+                merge: parents.len() > 1,
+            };
+            (commit, parents)
         })
         .collect()
 }
@@ -383,8 +396,11 @@ mod tests {
         // As git prints them with -z: a NUL after every field and every record.
         let first = "a\0sa\0Ann\x007\0p q\0one\0";
         let second = "b\0sb\0Bob\x005\0p\0two\0";
-        let one = commit("a", "Ann", 7, "one", true);
-        let two = commit("b", "Bob", 5, "two", false);
+        let one = (
+            commit("a", "Ann", 7, "one", true),
+            vec!["p".to_string(), "q".to_string()],
+        );
+        let two = (commit("b", "Bob", 5, "two", false), vec!["p".to_string()]);
         let both = format!("{first}{second}");
         assert_eq!(parse_log(&both), [one.clone(), two]);
         // A record cut off anywhere before its last NUL.
@@ -408,6 +424,26 @@ mod tests {
         let out = "a\0sa\0\0\0\0\0b\0sb\0Bob\x00soon\0\0two\0";
         let empty = commit("a", "", 0, "", false);
         let next = commit("b", "Bob", 0, "two", false);
-        assert_eq!(parse_log(out), [empty, next]);
+        assert_eq!(parse_log(out), [(empty, vec![]), (next, vec![])]);
+    }
+
+    #[test]
+    fn parse_log_gives_no_empty_parent_id() {
+        let cases: [(&str, &[&str]); 7] = [
+            ("", &[]),
+            (" ", &[]),
+            ("   ", &[]),
+            (" p", &["p"]),
+            ("p ", &["p"]),
+            ("p  q", &["p", "q"]),
+            (" p q r ", &["p", "q", "r"]),
+        ];
+        for (field, parents) in cases {
+            let got = parse_log(&format!("a\0sa\0Ann\x007\0{field}\0one\0"));
+            let merge = parents.len() > 1;
+            let wanted = commit("a", "Ann", 7, "one", merge);
+            let parents = parents.iter().map(|p| p.to_string()).collect();
+            assert_eq!(got, [(wanted, parents)], "{field:?}");
+        }
     }
 }
