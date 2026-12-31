@@ -4,6 +4,7 @@ pub mod approval;
 pub mod barn;
 pub mod commit;
 pub mod commit_tree;
+pub mod discarded;
 pub mod edits;
 pub mod file_tree;
 pub mod git;
