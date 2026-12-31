@@ -262,7 +262,8 @@ fn stage_moves_exactly_the_named_part_of_a_modified_file() {
     let second = numbered(&[(25, "Y25\n")]);
     let only_more = numbered(&[(2, "l2\nmore\n")]);
     // part, then the content after stage, unstage and discard of it
-    let table: [(Pick, &[u8], &[u8], &[u8]); 5] = [
+    type Row<'a> = (Pick, &'a [u8], &'a [u8], &'a [u8]);
+    let table: [Row; 5] = [
         (Pick::File, &new, &old, &old),
         (Pick::Hunk(0), &first, &second, &second),
         (Pick::Hunk(1), &second, &first, &first),
