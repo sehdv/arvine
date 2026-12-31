@@ -30,10 +30,30 @@ enum Lit {
     Peek,
 }
 
+/// A press that closes a tab uses up its whole click: the row has moved under the pointer, so the
+/// further presses of a double or triple click would hit something else. Every press of the row
+/// asks this first.
+#[derive(Default)]
+struct ClosingClick {
+    used_up: bool,
+}
+
+impl ClosingClick {
+    /// Whether a press may act. `closes`: it closes a tab or asks to.
+    fn press(&mut self, click_count: usize, closes: bool) -> bool {
+        let may = click_count <= 1 || !self.used_up;
+        if may {
+            self.used_up = closes;
+        }
+        may
+    }
+}
+
 /// What the tab row keeps between frames.
 #[derive(Default)]
 pub(super) struct TabRow {
     scroll: ScrollHandle,
+    click: ClosingClick,
     /// The lit tab and its place, as last drawn.
     shown: Cell<Option<(Lit, usize)>>,
 }
@@ -283,7 +303,11 @@ impl ArvineView {
                     ))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.spawn_new_workspace(window, cx)),
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            if this.tab_row.click.press(ev.click_count, false) {
+                                this.spawn_new_workspace(window, cx);
+                            }
+                        }),
                     )
                     .child(icons::icon(icons::PLUS, 12., t.icon())),
             )
@@ -323,6 +347,9 @@ impl ArvineView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if !this.tab_row.click.press(ev.click_count, false) {
+                        return;
+                    }
                     let mut mgr = this.manager.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = mgr.select_workspace(ws_id);
                     drop(mgr);
@@ -337,8 +364,10 @@ impl ArvineView {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _, window, cx| {
-                    this.ask_or_close_workspace_by_id(ws_id, window, cx);
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if this.tab_row.click.press(ev.click_count, true) {
+                        this.ask_or_close_workspace_by_id(ws_id, window, cx);
+                    }
                 }),
             )
             .child(
@@ -372,9 +401,11 @@ impl ArvineView {
                     .tooltip(tip(t, "Close tab".to_string()))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.ask_or_close_workspace_by_id(ws_id, window, cx);
+                            if this.tab_row.click.press(ev.click_count, true) {
+                                this.ask_or_close_workspace_by_id(ws_id, window, cx);
+                            }
                         }),
                     ),
             )
@@ -394,12 +425,18 @@ impl ArvineView {
             .id("tab-peek")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.open_peek(cx)),
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if this.tab_row.click.press(ev.click_count, false) {
+                        this.open_peek(cx);
+                    }
+                }),
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|this, _, _, cx| {
-                    this.close_peek_tab(cx);
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if this.tab_row.click.press(ev.click_count, true) {
+                        this.close_peek_tab(cx);
+                    }
                 }),
             )
             .child(
@@ -419,9 +456,11 @@ impl ArvineView {
                     .tooltip(tip(t, "Close Code Peek".to_string()))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            this.close_peek_tab(cx);
+                            if this.tab_row.click.press(ev.click_count, true) {
+                                this.close_peek_tab(cx);
+                            }
                         }),
                     ),
             );
@@ -645,3 +684,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_tab_closing_click.rs"]
+mod selfcheck_tab_closing_click;
