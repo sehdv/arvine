@@ -79,7 +79,11 @@ pub fn label(s: AppShortcut) -> Option<String> {
 
 /// Spelled-out chord such as `Ctrl+Shift+N`.
 pub fn long_label(s: AppShortcut) -> Option<String> {
-    key(s).map(|k| format!("Ctrl+Shift+{k}"))
+    match s {
+        AppShortcut::NextTab => Some("Ctrl+Tab".into()),
+        AppShortcut::PreviousTab => Some("Ctrl+Shift+Tab".into()),
+        _ => key(s).map(|k| format!("Ctrl+Shift+{k}")),
+    }
 }
 
 /// Tooltip text: the action name plus its chord when it has one.
