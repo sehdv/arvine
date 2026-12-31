@@ -177,7 +177,7 @@ impl Drop for Scratch {
     }
 }
 
-fn command(dir: &Path) -> Command {
+pub(crate) fn command(dir: &Path) -> Command {
     let mut git = Command::new("git");
     git.arg("-C").arg(dir).arg("--literal-pathspecs");
     for config in [
@@ -205,7 +205,7 @@ fn reason(out: &Output) -> String {
     line.map_or_else(|| format!("git exited with {}", out.status), String::from)
 }
 
-fn checked(git: &mut Command) -> Result<Vec<u8>, String> {
+pub(crate) fn checked(git: &mut Command) -> Result<Vec<u8>, String> {
     let out = output(git)?;
     if out.status.success() {
         Ok(out.stdout)

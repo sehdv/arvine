@@ -12,6 +12,7 @@ pub mod pane_io;
 pub mod pr_files;
 pub mod review;
 pub mod stage;
+pub mod stage_list;
 pub mod syntax;
 pub mod text_diff;
 pub mod wake;
