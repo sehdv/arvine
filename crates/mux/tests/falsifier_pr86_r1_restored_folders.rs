@@ -124,6 +124,15 @@ fn reports(dir: &Path) -> Vec<String> {
     uris
 }
 
+/// Whether the path in `uri` is no full local folder: it begins with two separators, as
+/// `//server/share` does, or is a drive without a folder (`C:`).
+fn may_be_refused(uri: &str) -> bool {
+    let rest = uri.strip_prefix("file://").expect("scheme");
+    let path = &rest[rest.find('/').expect("path")..];
+    let drive_only = path.len() == 3 && path.ends_with(':');
+    path.starts_with("//") || path.starts_with("/%5C") || drive_only
+}
+
 #[test]
 fn no_reported_folder_costs_a_pane_or_a_workspace() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -135,10 +144,17 @@ fn no_reported_folder_costs_a_pane_or_a_workspace() {
     let uris = reports(&wide);
     let (mut cases, mut without_drive, mut followed) = (0, 0, 0);
     for uri in &uris {
-        let path = PathBuf::from(parse_file_uri(uri).unwrap_or_else(|| panic!("{uri}")));
-        let may = allowed(&path, &start);
-        without_drive += usize::from(path.is_dir() && !path.is_absolute());
-        followed += usize::from(path.is_dir() && path.is_absolute());
+        // A refused report means that no folder was reported; every full folder must be given.
+        let path = parse_file_uri(uri).map(PathBuf::from);
+        assert!(path.is_some() || may_be_refused(uri), "{uri} is refused");
+        let may = match &path {
+            Some(path) => allowed(path, &start),
+            None => vec![start.clone()],
+        };
+        let is_dir = path.as_ref().is_some_and(|p| p.is_dir());
+        let is_absolute = path.as_ref().is_some_and(|p| p.is_absolute());
+        without_drive += usize::from(is_dir && !is_absolute);
+        followed += usize::from(is_dir && is_absolute);
         // Each set of the four panes that reports it; the last workspace has one pane only.
         for who in 1..16_usize {
             for focus in 0..3_usize {
@@ -152,7 +168,7 @@ fn no_reported_folder_costs_a_pane_or_a_workspace() {
                 before.focus_pane(a, [p, q, r][focus]).expect("focus");
                 let panes = [(a, p), (a, q), (a, r), (b, s)];
                 for (bit, (ws, pane)) in panes.into_iter().enumerate() {
-                    if who & (1 << bit) != 0 {
+                    if let (Some(path), true) = (&path, who & (1 << bit) != 0) {
                         before.set_pane_cwd(ws, pane, path.clone());
                     }
                 }
