@@ -261,6 +261,10 @@ impl ArvineView {
                 mgr.review(id).is_some()
             });
         let (reason, typing) = (state.reason.is_some(), state.typing());
+        // First: the commit field has the keys only after a later click than the inputs below.
+        if self.message_key(event, cx) {
+            return true;
+        }
         let (view, elsewhere) = (self.wiring.edits.view, self.typing_elsewhere(event));
         if !peek_takes(reason, typing, view, held_shown, elsewhere) {
             return self.edits_key(event, cx);

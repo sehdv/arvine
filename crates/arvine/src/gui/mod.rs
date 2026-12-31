@@ -31,6 +31,7 @@ mod ring;
 mod settings_overlay;
 mod settings_rows;
 mod sheen;
+pub mod stage_commit;
 pub mod stage_page;
 mod startup;
 mod tabs;
@@ -907,8 +908,10 @@ impl ArvineView {
         if armed {
             self.leader_armed = None;
             if leader {
-                self.mouse.selection = None;
-                self.write_active_pty(&[0x00]);
+                if !self.message_has_keys(cx) {
+                    self.mouse.selection = None;
+                    self.write_active_pty(&[0x00]);
+                }
             } else if let (false, Some(a)) = (m.control || m.alt || m.shift, leader_action(&ks.key))
             {
                 self.run_shortcut(a, window, cx);
@@ -986,6 +989,7 @@ impl ArvineView {
             AppShortcut::ScrollDown => self.scroll_active_pty(false, 10, cx),
             AppShortcut::NextUnread => self.jump_next_unread(window, cx),
             AppShortcut::CopyBuffer => self.copy_selection_or_buffer(cx),
+            AppShortcut::PasteClipboard if self.paste_message(cx) => {}
             AppShortcut::PasteClipboard => self.paste_clipboard(cx),
             AppShortcut::NextTab | AppShortcut::PreviousTab => {
                 let shown = self.wiring.tab.shown();
@@ -1214,6 +1218,7 @@ impl Render for ArvineView {
         }
 
         self.sync_pages();
+        self.message_has_keys(cx);
         self.reveal_focus(active_ws.as_ref(), window);
         self.sync_pr_diffs(active_ws.as_ref(), cx);
         let peek = self.wiring.tab.shown();
@@ -1323,8 +1328,8 @@ impl Render for ArvineView {
                 let vp = window.viewport_size();
                 let bottom_edge = f32::from(vp.height) - STATUS_BAR_PX;
                 let in_band = y >= MENUBAR_PX && y <= bottom_edge;
-                if this.wiring.code_peek.reason.is_some() {
-                    // Typing a deny reason: the panel stays.
+                if this.wiring.code_peek.reason.is_some() || this.message_has_keys(cx) {
+                    // Typing a deny reason or a commit message: the panel stays.
                 } else if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
                     let vp_w = f32::from(vp.width);
                     let mut panel_w = overview::overview_panel_width(this.overview_page) + 20.0;
