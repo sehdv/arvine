@@ -1,5 +1,5 @@
 //! A pane's diff count must show that pane's diff, a long workspace name must stay inside its
-//! fixed-height sidebar card, and icons must stand out on every surface they are drawn on.
+//! fixed-height tab (tabs replaced the sidebar cards), and icons must stand out on every surface they are drawn on.
 //! The source checks accept any of several fixes.
 
 use arvine::theme::{Appearance, Theme, UiPrefs};
@@ -96,34 +96,33 @@ fn one_line(body: &str) -> bool {
     .any(|t| body.contains(t))
 }
 
-/// Text in gpui wraps by default, so a card of fixed height needs one-line text.
+/// Text in gpui wraps by default, so a tab of fixed height needs one-line text.
 fn card_height_is_fixed() -> bool {
-    function(&source("panels.rs"), "sidebar_card").contains(".h(px(")
+    function(&source("tabs.rs"), "tab").contains(".h(px(")
 }
 
 #[test]
 fn a_long_workspace_name_stays_inside_its_sidebar_card() {
-    let panels = source("panels.rs");
+    let tabs = source("tabs.rs");
     let fits = !card_height_is_fixed()
-        || one_line(function(&panels, "sidebar_card"))
-        || one_line(function(&panels, "render_sidebar"));
+        || one_line(function(&tabs, "tab"))
+        || one_line(function(&tabs, "render_tab"));
     assert!(
         fits,
-        "a 48 character name wraps to three lines and spills over the 42px card"
+        "a 48 character name wraps to three lines and spills over the 26px tab"
     );
 }
 
 #[test]
 fn every_fixed_height_sidebar_card_keeps_a_variable_label_on_one_line() {
-    let shared =
-        !card_height_is_fixed() || one_line(function(&source("panels.rs"), "sidebar_card"));
+    let shared = !card_height_is_fixed() || one_line(function(&source("tabs.rs"), "tab"));
     let mut bad = Vec::new();
     for (file, src) in gui_sources() {
-        for body in src.split("fn ").filter(|f| !f.starts_with("sidebar_card(")) {
+        for body in src.split("fn ").filter(|f| !f.starts_with("tab(")) {
             let variable = ["sidebar_label(", "&ws.name"]
                 .iter()
                 .any(|t| body.contains(t));
-            if body.contains("sidebar_card(") && variable && !shared && !one_line(body) {
+            if body.contains(" tab(t,") && variable && !shared && !one_line(body) {
                 let name = body.split('(').next().unwrap_or_default();
                 bad.push(format!("{file}: {name}"));
             }
