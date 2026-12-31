@@ -110,10 +110,3 @@ fn a_failed_save_is_tried_again() {
     assert_eq!(saver.save_if_changed(&home, &mgr.saved_layout()), Ok(true));
     assert!(load(&home).is_some());
 }
-
-fn source(path: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
-    fs::read_to_string(path)
-        .expect("source")
-        .replace("\r\n", "\n")
-}
