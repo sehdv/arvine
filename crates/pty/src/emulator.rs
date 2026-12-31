@@ -12,6 +12,13 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 
 use crate::{xterm256_to_rgb, CellColor, ScreenSnapshot, StyledSpan};
 
+/// Added to `pushed` when rows can no longer be told apart: more than any history holds.
+const LOST: u64 = 1 << 32;
+/// Bytes fed at once while the view is held, and the spare history lines for them.
+const SLICE: usize = 1000;
+/// Put on the newest history row to find it again; output never leaves a NUL in a cell.
+const MARK: char = '\0';
+
 // The path makes the file resolve also where a test includes this one through `#[path]`.
 #[path = "reflow.rs"]
 mod reflow;
@@ -63,6 +70,10 @@ pub(crate) struct Emulator {
     /// Lines the view is scrolled back. The grid's own offset stays 0: it also moves for scrolls
     /// that put nothing into the history.
     offset: usize,
+    /// Output keeps the view on its lines, also from the bottom.
+    hold: bool,
+    /// Lines that moved into the history while held, plus a `LOST` for each break.
+    pushed: u64,
     scrollback_lines: usize,
     /// Size asked for, which the grid may exceed (see `Size::new`).
     cols: u16,
@@ -83,6 +94,8 @@ impl Emulator {
             processor: Processor::new(),
             replies,
             offset: 0,
+            hold: false,
+            pushed: 0,
             scrollback_lines,
             cols,
             rows,
@@ -91,12 +104,22 @@ impl Emulator {
 
     /// Feeds output and returns the replies to send to the program.
     #[must_use]
-    pub fn advance(&mut self, bytes: &[u8]) -> String {
-        self.feed(|e| e.processor.advance(&mut e.term, bytes))
+    pub fn advance(&mut self, mut bytes: &[u8]) -> String {
+        let mut replies = String::new();
+        // In slices while held, so the lines of one fit the spare history.
+        while self.hold && bytes.len() > SLICE {
+            let (slice, rest) = bytes.split_at(SLICE);
+            replies += &self.feed(|e| e.processor.advance(&mut e.term, slice));
+            bytes = rest;
+        }
+        replies + &self.feed(|e| e.processor.advance(&mut e.term, bytes))
     }
 
     /// Runs `output`, keeps a scrolled-back view on its lines and returns the replies.
     fn feed(&mut self, output: impl FnOnce(&mut Self)) -> String {
+        if self.hold {
+            return self.feed_held(output);
+        }
         let before = self.term.grid().history_size();
         if self.offset > 0 {
             // Room to see how many lines enter a full history. More than fit here would scroll
@@ -114,6 +137,105 @@ impl Emulator {
         }
         self.offset = self.offset.min(self.term.grid().history_size());
         self.replies.try_iter().collect()
+    }
+
+    /// `feed` while held: counts the lines that enter the history and moves the view with them.
+    fn feed_held(&mut self, output: impl FnOnce(&mut Self)) -> String {
+        let alternate = self.alternate_screen();
+        let before = self.term.grid().history_size();
+        // The newest history row's first cell, as it was before it got the mark.
+        let mut marked = None;
+        // The history size that shows more lines came than could be counted.
+        let mut max = 0;
+        if !alternate {
+            // A synchronized update is applied all at once, however long it is.
+            let room = if self.sync_deadline().is_some() {
+                self.scrollback_lines
+                    .saturating_add(self.term.grid().screen_lines())
+            } else {
+                // A slice of line feeds pushes a line per byte and must still be counted.
+                SLICE + 1
+            };
+            // Never below the limit: nothing that would be kept without the hold is dropped.
+            max = before.saturating_add(room).max(self.scrollback_lines);
+            let grid = self.term.grid_mut();
+            grid.update_history(max);
+            if before > 0 {
+                let cell = &mut grid[Line(-1)][Column(0)];
+                marked = Some(cell.clone());
+                cell.push_zerowidth(MARK);
+            }
+        }
+        output(self);
+        let mut lost = self.alternate_screen() != alternate;
+        let mut moved = 0;
+        let mut uncounted = false;
+        if !alternate {
+            self.on_primary(|e| {
+                let limit = e.scrollback_lines;
+                let grid = e.term.grid_mut();
+                let history = grid.history_size();
+                moved = history.saturating_sub(before);
+                uncounted = history == max;
+                if let Some(cell) = marked {
+                    let has_mark = |grid: &Grid<Cell>, up: usize| {
+                        let cell = &grid[Line(-(up as i32))][Column(0)];
+                        cell.zerowidth().is_some_and(|marks| marks.contains(&MARK))
+                    };
+                    let expected = moved + 1;
+                    let found = if expected <= history && has_mark(grid, expected) {
+                        Some(expected)
+                    } else {
+                        // Cleared or reset, unless more lines came than there was room for.
+                        lost |= !uncounted;
+                        (1..=history).find(|&up| has_mark(grid, up))
+                    };
+                    if let Some(up) = found {
+                        grid[Line(-(up as i32))][Column(0)] = cell;
+                    }
+                }
+                grid.update_history(limit);
+            });
+        }
+        // Also when this output left the alternate screen: an earlier one may have left the
+        // primary history above its limit.
+        if !self.alternate_screen() {
+            self.term.grid_mut().update_history(self.scrollback_lines);
+        }
+        if uncounted {
+            // Past the history, so the view goes to its oldest line.
+            self.offset = self.term.grid().history_size();
+        } else if !lost || self.offset > 0 {
+            self.offset += moved;
+        }
+        self.offset = self.offset.min(self.term.grid().history_size());
+        if lost {
+            self.hold_view(false);
+        } else if uncounted {
+            // Too many to count, and still held.
+            // shortcut: a history that is cleared and then filled past this size in one update
+            // counts as this too, until the emulator reports a clear.
+            self.pushed += LOST;
+        } else {
+            self.pushed += moved as u64;
+        }
+        self.replies.try_iter().collect()
+    }
+
+    /// While on, output keeps the same lines in view, also from the bottom. A scroll, a resize, a
+    /// reset, a cleared history and a switch of screens turn it off. At the history limit the view
+    /// stays at the oldest line. Without a history there is nothing to hold.
+    pub fn hold_view(&mut self, on: bool) {
+        let on = on && self.scrollback_lines > 0;
+        if on != self.hold {
+            self.hold = on;
+            self.pushed += LOST;
+        }
+    }
+
+    /// See `Found::pushed`.
+    pub fn pushed(&self) -> u64 {
+        self.pushed
     }
 
     /// When the pending synchronized update must be shown; None when there is none.
@@ -139,6 +261,19 @@ impl Emulator {
         if (grid.columns(), grid.screen_lines()) == (size.cols, size.rows) {
             return;
         }
+        self.on_primary(|e| {
+            let primary = e.take_grid();
+            // Sets the tabs and the scroll region; the grids it resizes here are empty.
+            e.term.resize(Size::new(cols, rows));
+            *e.term.grid_mut() = reflow::resized(primary, &size, e.scrollback_lines);
+        });
+        if self.alternate_screen() {
+            self.term.grid_mut().resize(false, size.rows, size.cols);
+        }
+    }
+
+    /// Runs `change` with the primary grid active, also while the alternate one is shown.
+    fn on_primary(&mut self, change: impl FnOnce(&mut Self)) {
         // The primary grid is only reachable while it is active, and activating the alternate
         // one clears it, so that one is set aside.
         let alternate = self.alternate_screen().then(|| {
@@ -146,14 +281,10 @@ impl Emulator {
             self.term.swap_alt();
             grid
         });
-        let primary = self.take_grid();
-        // Sets the tabs and the scroll region; the grids it resizes here are empty.
-        self.term.resize(Size::new(cols, rows));
-        *self.term.grid_mut() = reflow::resized(primary, &size, self.scrollback_lines);
-        if let Some(mut grid) = alternate {
+        change(self);
+        if let Some(grid) = alternate {
             // This saves the primary cursor, which entering the alternate screen did as well.
             self.term.swap_alt();
-            grid.resize(false, size.rows, size.cols);
             *self.term.grid_mut() = grid;
         }
     }
@@ -166,15 +297,18 @@ impl Emulator {
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
+        self.hold_view(false);
         let history = self.term.grid().history_size();
         self.offset = self.offset.saturating_add(lines).min(history);
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
+        self.hold_view(false);
         self.offset = self.offset.saturating_sub(lines);
     }
 
     pub fn scroll_to_bottom(&mut self) {
+        self.hold_view(false);
         self.offset = 0;
     }
 

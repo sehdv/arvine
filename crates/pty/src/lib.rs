@@ -56,6 +56,12 @@ pub struct Match {
 pub struct Found {
     pub matches: Vec<Match>,
     pub more: bool,
+    /// Lines that moved into the history while the view was held (`hold_view`), read with the rows.
+    /// Between two results of one stretch in which the hold stayed on, a row moved up by the
+    /// difference. When the hold goes on or off, or lines cannot be tracked (a reset, a cleared
+    /// history, a resize, a switch of screens), it jumps by 2^32, past every row: the caller then
+    /// does what it does without a hold.
+    pub pushed: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -269,8 +275,14 @@ impl PtySession {
     /// resize or clear.
     pub fn find(&self, text: &str) -> Found {
         // The lock is released before the matching.
-        let rows = find::rows(&self.emulator());
-        find::search(&rows, text)
+        let (rows, pushed) = {
+            let emulator = self.emulator();
+            (find::rows(&emulator), emulator.pushed())
+        };
+        Found {
+            pushed,
+            ..find::search(&rows, text)
+        }
     }
 
     /// Scrolls so that `row`, as `find` counts it, is visible; false when it is not there.
@@ -287,9 +299,16 @@ impl PtySession {
     pub fn scroll_to_bottom(&self) {
         let mut emu = self.emulator();
         if emu.scrollback_offset() != 0 {
-            emu.scroll_to_bottom();
             self.generation.fetch_add(1, Ordering::Release);
         }
+        // Also at the bottom: it ends a hold.
+        emu.scroll_to_bottom();
+    }
+
+    /// While on, output keeps the same lines in view, also from the bottom, until the user
+    /// scrolls, the size or screen changes or the history is cleared.
+    pub fn hold_view(&self, on: bool) {
+        self.emulator().hold_view(on);
     }
 
     /// True while a full-screen app (alternate screen) is running.

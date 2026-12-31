@@ -601,6 +601,7 @@ mod tests {
         Found {
             matches,
             more: false,
+            pushed: 0,
         }
     }
 

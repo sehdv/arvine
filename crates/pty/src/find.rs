@@ -152,6 +152,7 @@ fn matches(rows: &[TextRow], text: &str) -> Found {
     Found {
         matches: newest.into(),
         more,
+        pushed: 0,
     }
 }
 
