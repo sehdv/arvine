@@ -19,6 +19,7 @@ pub mod menu_state;
 pub mod metrics;
 pub mod opener;
 pub mod palette;
+pub mod pane_key;
 pub mod pane_wait;
 pub mod paste;
 pub mod paste_image;
