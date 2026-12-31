@@ -851,7 +851,12 @@ mod tests {
 
     #[test]
     fn layout_actions_are_blocked_while_shown() {
-        let gui = [include_str!("mod.rs"), include_str!("mouse.rs")].concat();
+        let gui = [
+            include_str!("mod.rs"),
+            include_str!("mouse.rs"),
+            include_str!("pane_splits.rs"),
+        ]
+        .concat();
         let gui = gui.replace('\r', "");
         for name in [
             "toggle_zoom",
