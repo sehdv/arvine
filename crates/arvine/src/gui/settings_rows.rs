@@ -129,6 +129,7 @@ pub fn rows() -> Vec<Row> {
         chord("Broadcast sync input", S::ToggleSync),
         chord("Zen focus mode", S::ToggleZen),
         chord("Frosted glass", S::ToggleFrost),
+        chord("Find in terminal", S::Find),
         keys("Zoom pane", leader(S::ToggleZoom)),
         keys("Next unread pane", leader(S::NextUnread)),
         keys("Shrink or grow pane", resize),
@@ -174,13 +175,13 @@ mod tests {
             ("Appearance", icons::GLASS, 3),
             ("Review", icons::CHECK, 2),
             ("Edit history", icons::FILE_TEXT, 1),
-            ("Keyboard", icons::SETTINGS, 16),
+            ("Keyboard", icons::SETTINGS, 17),
         ];
         for (page, (label, icon, count)) in Page::ALL.into_iter().zip(want) {
             assert_eq!((page.label(), page.icon()), (label, icon));
             assert_eq!(titles(page, "").len(), count, "{label}");
         }
-        assert_eq!(rows().len(), 22);
+        assert_eq!(rows().len(), 23);
     }
 
     #[test]
@@ -227,6 +228,7 @@ mod tests {
                 ("Broadcast sync input", "Ctrl+Shift+S"),
                 ("Zen focus mode", "Ctrl+Shift+Z"),
                 ("Frosted glass", "Ctrl+Shift+T"),
+                ("Find in terminal", "Ctrl+Shift+F"),
                 ("Zoom pane", "Ctrl+Space M"),
                 ("Next unread pane", "Ctrl+Space I"),
                 ("Shrink or grow pane", "Ctrl+Space H / L"),
@@ -280,7 +282,7 @@ mod tests {
                 assert_eq!(titles(page, query), want, "{query:?} on {page:?}");
             }
         }
-        assert_eq!(titles(Page::Review, "keyboard").len(), 16);
+        assert_eq!(titles(Page::Review, "keyboard").len(), 17);
     }
 
     #[test]

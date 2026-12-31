@@ -39,12 +39,12 @@ pub(super) type Grids = Rc<RefCell<BTreeMap<PaneId, Grid>>>;
 /// A stretch of one row that shares a look.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Segment {
-    text: String,
-    fg: Rgba,
-    bg: Option<Rgba>,
-    bold: bool,
-    italic: bool,
-    underline: bool,
+    pub(super) text: String,
+    pub(super) fg: Rgba,
+    pub(super) bg: Option<Rgba>,
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+    pub(super) underline: bool,
 }
 
 impl Segment {
@@ -259,11 +259,14 @@ impl ArvineView {
         is_focused: bool,
     ) -> TerminalElement {
         let t = self.theme;
-        let rows = snap.map_or_else(Vec::new, |s| {
+        let mut rows = snap.map_or_else(Vec::new, |s| {
             screen_rows(s, &t, |row, line| {
                 self.mouse.row_highlight(pid, row, line, &t)
             })
         });
+        if let Some(s) = snap {
+            self.mark_matches(pid, s, &mut rows);
+        }
         TerminalElement {
             rows,
             cursor: snap.and_then(|s| cursor_cell(s, is_focused)),

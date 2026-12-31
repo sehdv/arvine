@@ -12,6 +12,7 @@ mod edits_diff;
 mod edits_rail;
 pub mod eye_mark;
 pub mod feed_view;
+mod find_bar;
 mod icons;
 mod menu;
 mod mouse;
@@ -125,6 +126,7 @@ pub(super) struct ArvineView {
     pub(super) overview_scroll: gpui::ScrollHandle,
     resize: resize::ResizeState,
     rename_edit: Option<crate::rename::NameEdit>,
+    find_bar: Option<find_bar::FindBar>,
     pub(super) focus_handle: FocusHandle,
     last_mux_revision: u64,
     wake: Wake,
@@ -278,6 +280,7 @@ impl ArvineView {
             mouse: mouse::MouseState::default(),
             resize: Default::default(),
             rename_edit: None,
+            find_bar: None,
             palette_query: String::new(),
             palette_selected: 0,
             palette_scroll: gpui::ScrollHandle::new(),
@@ -868,6 +871,9 @@ impl ArvineView {
         if self.escape_closes_menu(event, cx) {
             return;
         }
+        if self.find_bar_key(event, cx) {
+            return; // typing goes to the find field, never to a pane
+        }
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             if self.show_menu {
                 self.show_menu = false;
@@ -983,6 +989,7 @@ impl ArvineView {
             AppShortcut::NextUnread => self.jump_next_unread(window, cx),
             AppShortcut::CopyBuffer => self.copy_selection_or_buffer(cx),
             AppShortcut::PasteClipboard => self.paste_clipboard(cx),
+            AppShortcut::Find => self.open_find(cx),
         }
     }
 
@@ -1124,6 +1131,7 @@ impl ArvineView {
                             .text_color(t.text_primary())
                             .child(terminal),
                     )
+                    .children(self.render_find_bar(pid, cx))
                     .map(|pane| self.measured(pid, is_focused, pane))
             }
             SplitNode::Split {
@@ -1180,6 +1188,7 @@ impl Render for ArvineView {
         self.sync_pages();
         self.reveal_focus(active_ws.as_ref(), window);
         self.sync_pr_diffs(active_ws.as_ref(), cx);
+        self.sync_find_bar(cx);
         let peek = self.wiring.tab.shown();
         let lit = active_ws_id.filter(|_| !peek);
         self.eye_settle(cx);

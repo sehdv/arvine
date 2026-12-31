@@ -98,6 +98,7 @@ You can comment on a line, removed ones too: on a pending edit in Whole file, an
 | `Shift+PageUp` / `PageDown` | Scroll active terminal history |
 | `Ctrl+Shift+C` | Copy the selection, or the whole buffer when nothing is selected |
 | `Ctrl+Shift+Y` | Paste clipboard into active terminal |
+| `Ctrl+Shift+F` | Find text in the focused pane: `Enter` older match, `Shift+Enter` newer, `Esc` closes |
 | `Shift+Insert` | Paste clipboard into active terminal |
 | `Ctrl+Enter` / `Ctrl+Backspace` | In Code Peek's Edits: accept / reject the selected pending file |
 

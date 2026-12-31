@@ -273,8 +273,10 @@ impl ArvineView {
                 .and_then(|id| mgr.workspace(id))
                 .map(|w| w.active_pane)
         };
+        // An open find bar keeps the focus on its pane until a click or a command moves it.
         if active.is_some_and(|a| {
-            crate::hover::should_hover_focus(a, pid, self.is_dragging(), selecting)
+            self.find_bar.is_none()
+                && crate::hover::should_hover_focus(a, pid, self.is_dragging(), selecting)
         }) {
             self.canvas_scroll.hovered = Some(pid);
             self.focus_pane_by_id(pid);
