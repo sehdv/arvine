@@ -33,7 +33,12 @@ fn end_of_glide(mut pose: Pose, eye: Eye, to: Eye, now: Instant) -> Eye {
 
 #[test]
 fn the_system_can_be_asked_many_times_and_from_several_threads() {
-    let ask = || (0..1000).map(|_| reduced()).count();
+    let ask = || {
+        (0..1000).fold(0, |asked, _| {
+            reduced();
+            asked + 1
+        })
+    };
     let asked: Vec<_> = (0..8).map(|_| thread::spawn(ask)).collect();
     for thread in asked {
         assert_eq!(thread.join().ok(), Some(1000));
