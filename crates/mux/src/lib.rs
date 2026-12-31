@@ -1,6 +1,7 @@
 pub mod agent_adapter;
 pub mod agent_context;
 pub mod approval;
+pub mod arrange;
 pub mod barn;
 pub mod commit;
 pub mod commit_tree;
