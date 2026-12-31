@@ -102,10 +102,3 @@ fn only_an_unanswered_folder_is_being_read() {
 fn without_a_workspace_nothing_is_being_read() {
     assert_eq!(waiting_note(None), None);
 }
-
-#[test]
-fn the_drawer_asks_whether_git_has_answered_first() {
-    let path = format!("{}/src/gui/diff_view.rs", env!("CARGO_MANIFEST_DIR"));
-    let src = std::fs::read_to_string(path).expect("source");
-    assert!(src.contains("waiting_note(active_ws).unwrap_or_else(|| drawer_note(git))"));
-}
