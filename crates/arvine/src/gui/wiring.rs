@@ -30,6 +30,8 @@ pub(super) struct Wiring {
     pub pr_list: PrList,
     /// The open question before closing.
     pub close_ask: Option<closing::Ask>,
+    /// The latest reopening of a closed tab; it waits for the ones before it.
+    pub reopening: Option<gpui::Task<()>>,
     /// Reviews already announced.
     seen_reviews: HashSet<u64>,
     pub saver: Saver,
@@ -43,6 +45,7 @@ impl Wiring {
             edits: Edits::new(home, prefs),
             pr_list: PrList::default(),
             close_ask: None,
+            reopening: None,
             seen_reviews: HashSet::new(),
             saver: Saver::default(),
         }

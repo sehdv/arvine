@@ -396,6 +396,45 @@ impl ArvineView {
         Some(deferred(scrim).with_priority(1).into_any_element())
     }
 
+    /// Brings back the tab closed last. Each press takes its tab at once, and the tabs are put
+    /// back one after the other, so a slow folder cannot change their order.
+    pub(super) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_view_settings {
+            return;
+        }
+        // Held, the key reopens one tab only.
+        self.wiring.edits.closer = Some("o".into());
+        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = mgr.take_closed();
+        drop(mgr);
+        let Some(closed) = closed else {
+            return;
+        };
+        let lookup = cx.background_executor().spawn(async move {
+            let folders = closed.find_folders();
+            (closed, folders)
+        });
+        let previous = self.wiring.reopening.take();
+        self.wiring.reopening = Some(cx.spawn_in(window, async move |view, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let (closed, folders) = lookup.await;
+            // Fails only when the window is gone.
+            let _ = view.update_in(cx, |this, window, cx| {
+                let mut mgr = this.manager.lock().unwrap_or_else(|e| e.into_inner());
+                let reopened = mgr.reopen(closed, &folders);
+                drop(mgr);
+                if reopened.is_some() {
+                    this.wiring.tab.leave();
+                    this.poll_dirty_events();
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub(super) fn close_workspace_by_id(
         &mut self,
         ws_id: WorkspaceId,

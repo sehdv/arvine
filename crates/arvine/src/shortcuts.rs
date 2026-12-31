@@ -3,8 +3,9 @@
 use crate::terminal_input::AppShortcut;
 
 /// Every app shortcut that is a Ctrl+Shift+<letter> chord.
-pub const CHORDS: [(AppShortcut, char); 14] = [
+pub const CHORDS: [(AppShortcut, char); 15] = [
     (AppShortcut::NewWorkspace, 'N'),
+    (AppShortcut::ReopenTab, 'O'),
     (AppShortcut::SplitRight, 'D'),
     (AppShortcut::SplitDown, 'E'),
     (AppShortcut::ClosePane, 'W'),

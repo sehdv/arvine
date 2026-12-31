@@ -944,6 +944,7 @@ impl ArvineView {
         }
         match shortcut {
             AppShortcut::NewWorkspace => self.spawn_new_workspace(window, cx),
+            AppShortcut::ReopenTab => self.reopen_closed_tab(window, cx),
             AppShortcut::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
             AppShortcut::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
             AppShortcut::ClosePane => {
