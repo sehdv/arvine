@@ -1,17 +1,50 @@
+use std::time::Duration;
+
 use arvine_mux::flatten_line;
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{
     canvas, div, point, prelude::*, px, turns, Context, Div, MouseButton, MouseDownEvent,
-    PathBuilder, Transformation,
+    PathBuilder, Transformation, Window,
 };
 
 use super::sheen::sheen;
 use crate::gui::canvas::agent_breakdown;
 use crate::gui::tooltips::tip;
-use crate::gui::{feed_view, icons, ArvineView};
+use crate::gui::{feed_view, icons, ArvineView, MENUBAR_PX, SIDEBAR_COMPACT_W_PX, STATUS_BAR_PX};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
+
+/// How long the pointer stays over the collapsed strip before the sidebar opens.
+const HOVER_REST: Duration = Duration::from_millis(300);
+
+#[derive(Debug, PartialEq)]
+enum HoverStep {
+    Keep,
+    Start,
+    Cancel,
+    Close,
+}
+
+/// `over` means the strip while the sidebar is shut and all of it once open.
+fn hover_step(open: bool, waiting: bool, over: bool, allowed: bool) -> HoverStep {
+    match (open, over && allowed) {
+        (true, false) => HoverStep::Close,
+        (false, true) if !waiting => HoverStep::Start,
+        (false, false) if waiting => HoverStep::Cancel,
+        _ => HoverStep::Keep,
+    }
+}
+
+/// Whether `y` is between the menu bar and the status bar.
+pub(super) fn in_band(y: f32, viewport_h: f32) -> bool {
+    y >= MENUBAR_PX && y <= viewport_h - STATUS_BAR_PX
+}
+
+/// Whether the pointer is over the strip of the shut sidebar.
+fn over_strip(x: f32, y: f32, viewport_h: f32) -> bool {
+    in_band(y, viewport_h) && (0.0..=SIDEBAR_COMPACT_W_PX).contains(&x)
+}
 
 /// Detailed layered-glass vector icon for the bottom-bar View settings button.
 pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement {
@@ -663,6 +696,55 @@ impl ArvineView {
             .into_any_element()
     }
 
+    fn may_hover_open(&self) -> bool {
+        !self.zen_mode
+            && !self.show_sidebar
+            && !self.show_view_settings
+            && !self.show_menu
+            && !self.show_palette
+            && !self.dragging_opacity
+    }
+
+    /// Opens the sidebar after a rest over the strip and closes it at once.
+    pub(super) fn hover_sidebar(
+        &mut self,
+        over: bool,
+        held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A held button (a drag) never opens it but leaves an open one alone.
+        let allowed = self.may_hover_open() && (self.sidebar_hover || !held);
+        let waiting = self.sidebar_rest.is_some();
+        match hover_step(self.sidebar_hover, waiting, over, allowed) {
+            HoverStep::Keep => {}
+            HoverStep::Cancel => self.sidebar_rest = None,
+            HoverStep::Close => {
+                self.sidebar_hover = false;
+                cx.notify();
+            }
+            HoverStep::Start => {
+                self.sidebar_rest = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(HOVER_REST).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.sidebar_rest = None;
+                        // A keyboard overlay, leaving the window or a jump onto
+                        // a floating panel sends no move.
+                        let at = window.mouse_position();
+                        let height = f32::from(window.viewport_size().height);
+                        if window.is_window_hovered()
+                            && this.may_hover_open()
+                            && over_strip(f32::from(at.x), f32::from(at.y), height)
+                        {
+                            this.sidebar_hover = true;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
+    }
+
     pub(super) fn render_compact_sidebar(
         &self,
         workspaces: &[Workspace],
@@ -683,6 +765,11 @@ impl ArvineView {
             .items_center()
             .py(Space::sm())
             .gap(Space::xs())
+            // A press waits again from its release, so the icon stays under it.
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.sidebar_rest = None))
+            .capture_any_mouse_up(
+                cx.listener(|this, _, window, cx| this.hover_sidebar(true, false, window, cx)),
+            )
             .child(sheen(px(0.), t.light))
             .child(
                 div()
@@ -768,7 +855,10 @@ impl ArvineView {
 
 #[cfg(test)]
 mod tests {
-    use super::{palette_heading, workspace_initials, workspaces_label};
+    use super::{
+        hover_step, in_band, over_strip, palette_heading, workspace_initials, workspaces_label,
+        HoverStep,
+    };
     use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 
     #[test]
@@ -856,6 +946,156 @@ mod tests {
             let heading = palette_heading("", previous, &entry.action);
             assert_eq!(heading, (idx == 0).then_some("Commands"), "{}", entry.title);
             previous = Some(&entry.action);
+        }
+    }
+
+    #[test]
+    fn the_sidebar_waits_before_it_opens_and_closes_at_once() {
+        use HoverStep::{Cancel, Close, Keep, Start};
+        // open, waiting, over, allowed
+        for (state, want, case) in [
+            ([false, false, true, true], Start, "enter the strip"),
+            ([false, true, true, true], Keep, "move within the strip"),
+            ([false, true, false, true], Cancel, "leave early"),
+            (
+                [false, true, true, false],
+                Cancel,
+                "overlay, zen or a held button",
+            ),
+            ([false, false, false, true], Keep, "at rest elsewhere"),
+            (
+                [false, false, true, false],
+                Keep,
+                "not allowed over the strip",
+            ),
+            ([false, false, false, false], Keep, "not allowed elsewhere"),
+            (
+                [false, true, false, false],
+                Cancel,
+                "leave as an overlay opens",
+            ),
+            (
+                [true, false, true, true],
+                Keep,
+                "move within the open sidebar",
+            ),
+            ([true, false, false, true], Close, "leave the open sidebar"),
+            (
+                [true, false, true, false],
+                Close,
+                "overlay over the open sidebar",
+            ),
+            ([true, false, false, false], Close, "leave under an overlay"),
+        ] {
+            let [open, waiting, over, allowed] = state;
+            assert_eq!(hover_step(open, waiting, over, allowed), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn only_a_pointer_over_the_closed_strip_is_over_it() {
+        // x, y, viewport height
+        for (at, want, case) in [
+            ([24.0, 400.0, 800.0], true, "middle"),
+            ([900.0, 400.0, 800.0], false, "jumped to the Overview"),
+            ([0.0, 400.0, 800.0], true, "left edge"),
+            ([48.0, 400.0, 800.0], true, "right edge"),
+            ([48.5, 400.0, 800.0], false, "past the right edge"),
+            ([-1.0, 400.0, 800.0], false, "left of the window"),
+            ([24.0, 36.0, 800.0], true, "top edge"),
+            ([24.0, 35.5, 800.0], false, "menu bar"),
+            ([24.0, 768.0, 800.0], true, "bottom edge"),
+            ([24.0, 768.5, 800.0], false, "status bar"),
+            ([24.0, 500.0, 400.0], false, "below a short window"),
+            ([24.0, 900.0, 1000.0], true, "low in a tall window"),
+        ] {
+            let [x, y, height] = at;
+            assert_eq!(over_strip(x, y, height), want, "{case}");
+        }
+    }
+
+    // Edges, both sides of them and broken values.
+    const YS: [f32; 16] = [
+        f32::NEG_INFINITY,
+        -1.,
+        0.,
+        35.5,
+        36.,
+        36.5,
+        368.,
+        368.5,
+        400.,
+        767.5,
+        768.,
+        768.5,
+        968.,
+        968.5,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    const HEIGHTS: [f32; 11] = [
+        -5.,
+        0.,
+        32.,
+        67.,
+        68.,
+        400.,
+        800.,
+        1000.,
+        2160.,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+
+    /// The band the root handler had: a 36 px menu bar and a 32 px status bar.
+    fn old_band(y: f32, height: f32) -> bool {
+        (36. ..=height - 32.).contains(&y)
+    }
+
+    #[test]
+    fn the_band_ends_at_the_bars() {
+        let mut cases = 0;
+        for height in HEIGHTS {
+            for y in YS {
+                assert_eq!(in_band(y, height), old_band(y, height), "{y}, {height}");
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 16 * 11);
+    }
+
+    #[test]
+    fn the_strip_ends_at_the_bars_and_its_width() {
+        const N: f32 = f32::NAN;
+        const I: f32 = f32::INFINITY;
+        let xs = [
+            -I, -1e9, -48., -0.5, -0., 0., 0.5, 24., 47.5, 48., 48.5, 236., 900., 1e9, I, N,
+        ];
+        let mut cases = 0;
+        for height in HEIGHTS {
+            for y in YS {
+                for x in xs {
+                    let strip = old_band(y, height) && (0. ..=48.).contains(&x);
+                    assert_eq!(over_strip(x, y, height), strip, "{x}, {y}, {height}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 16 * 16 * 11);
+    }
+
+    #[test]
+    fn every_hover_state_obeys_the_rules() {
+        for bits in 0..16u8 {
+            let [open, waiting, over, allowed] = [1, 2, 4, 8].map(|bit| bits & bit != 0);
+            let step = hover_step(open, waiting, over, allowed);
+            let here = over && allowed;
+            let want_close = open && !here;
+            let want_start = !open && here && !waiting;
+            let want_cancel = !open && !here && waiting;
+            assert_eq!(step == HoverStep::Close, want_close, "{bits:04b}");
+            assert_eq!(step == HoverStep::Start, want_start, "{bits:04b}");
+            assert_eq!(step == HoverStep::Cancel, want_cancel, "{bits:04b}");
         }
     }
 

@@ -71,7 +71,7 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             title: "Open Code Peek".into(),
-            subtitle: "Review held commits and merges side by side".into(),
+            subtitle: "Read files whole, comment on lines, approve or deny commits".into(),
             shortcut: Some("Ctrl+Shift+R"),
             action: PaletteAction::CodePeek,
         },
