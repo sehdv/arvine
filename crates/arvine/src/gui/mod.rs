@@ -393,7 +393,7 @@ impl ArvineView {
                 Err(err) => {
                     let msg = format!("could not start {program}: {err}");
                     failures.insert(pid, msg.clone());
-                    let _ = mgr.notify_pane(ws_id, pid, Some("could not start".into()), msg);
+                    let _ = mgr.pane_could_not_start(ws_id, pid, msg);
                 }
             }
             dirty = true;
