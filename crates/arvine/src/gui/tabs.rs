@@ -444,12 +444,14 @@ mod tests {
         }
     }
 
+    /// What is lit, and the item to scroll to.
+    type Step = (Option<(Lit, usize)>, Option<usize>);
+
     #[test]
     fn scrolls_only_when_the_lit_tab_or_its_place_changes() {
         let tab = |id, at| Some((Lit::Workspace(id), at));
         let peek = |at| Some((Lit::Peek, at));
-        // Each step: what is lit, and the item to scroll to.
-        let runs: [&[(Option<(Lit, usize)>, Option<usize>)]; 7] = [
+        let runs: [&[Step]; 7] = [
             // First show, then drawn again (a hand scroll in between is left alone).
             &[(tab(1, 3), Some(3)), (tab(1, 3), None), (tab(1, 3), None)],
             // Another tab, and back.
