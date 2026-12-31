@@ -15,6 +15,7 @@ pub mod osc;
 pub mod pane_io;
 pub mod pr_files;
 pub mod review;
+pub mod show_file;
 pub mod stage;
 pub mod stage_list;
 pub mod syntax;

@@ -373,6 +373,8 @@ pub struct WorkspaceManager {
     review_mode: ReviewMode,
     #[serde(skip)]
     stale_worktrees: BTreeSet<WorkspaceId>,
+    #[serde(skip)]
+    pub(crate) file_to_show: Option<crate::show_file::FileToShow>,
     active_workspace: Option<WorkspaceId>,
     order: Vec<WorkspaceId>,
     workspaces: BTreeMap<WorkspaceId, Workspace>,

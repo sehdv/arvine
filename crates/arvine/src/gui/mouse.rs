@@ -375,9 +375,13 @@ impl ArvineView {
         if self.mouse.context_menu.is_none() || !ev.keystroke.key.eq_ignore_ascii_case("escape") {
             return false;
         }
-        self.mouse.context_menu = None;
+        self.close_context_menu();
         cx.notify();
         true
+    }
+
+    pub(super) fn close_context_menu(&mut self) {
+        self.mouse.context_menu = None;
     }
 
     fn run_menu_action(

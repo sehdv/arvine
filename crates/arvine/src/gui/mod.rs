@@ -14,6 +14,8 @@ mod edits_diff;
 mod edits_rail;
 pub mod eye_mark;
 pub mod feed_view;
+mod file_page;
+mod file_search;
 mod find_bar;
 mod icons;
 mod image_diff_view;
@@ -141,6 +143,8 @@ pub(super) struct ArvineView {
     pub(super) palette_query: String,
     pub(super) palette_selected: usize,
     pub(super) palette_scroll: gpui::ScrollHandle,
+    file_page: file_page::FilePage,
+    file_search: file_search::FileSearch,
     pub(super) theme: Theme,
     mouse: mouse::MouseState,
     canvas_scroll: canvas::CanvasScroll,
@@ -226,6 +230,7 @@ impl ArvineView {
             let keep_going = view
                 .update(cx, |this, cx| {
                     this.poll_edits(cx);
+                    this.show_requested_file(cx);
                     if this.poll_dirty_events() | this.approval_changed() | this.poll_wiring() {
                         cx.notify();
                     }
@@ -320,6 +325,8 @@ impl ArvineView {
             palette_query: String::new(),
             palette_selected: 0,
             palette_scroll: gpui::ScrollHandle::new(),
+            file_page: Default::default(),
+            file_search: Default::default(),
             theme,
             focus_handle,
             last_mux_revision: 0,
@@ -580,6 +587,11 @@ impl ArvineView {
         self.show_palette = !self.show_palette;
         self.palette_query.clear();
         self.select_palette(0);
+        if self.show_palette {
+            self.open_file_search(cx);
+        } else {
+            self.file_search.close();
+        }
         cx.notify();
     }
 
@@ -675,6 +687,7 @@ impl ArvineView {
         self.show_palette = false;
         self.palette_query.clear();
         self.palette_selected = 0;
+        self.file_search.close();
         match action {
             PaletteAction::NewWorkspace => self.spawn_new_workspace(window, cx),
             PaletteAction::NewWorktree => self.spawn_worktree_workspace(window, cx),
@@ -708,6 +721,9 @@ impl ArvineView {
                 drop(mgr);
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
+            }
+            PaletteAction::OpenFile { root, path, line } => {
+                self.open_file_page(root, path, line, cx);
             }
             PaletteAction::FocusPane(ws_id, pane_id) => {
                 self.wiring.tab.leave();
@@ -782,6 +798,7 @@ impl ArvineView {
             "escape" => {
                 self.show_palette = false;
                 self.palette_query.clear();
+                self.file_search.close();
                 cx.notify();
             }
             "up" => {
@@ -793,7 +810,9 @@ impl ArvineView {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                     mgr.workspaces().into_iter().cloned().collect()
                 };
-                let all = build_palette_entries(&workspaces);
+                let all = self
+                    .file_search
+                    .with_files(build_palette_entries(&workspaces), &self.palette_query);
                 let visible_len = filter_palette(&all, &self.palette_query).len();
                 let max_idx = visible_len.saturating_sub(1);
                 self.select_palette(self.palette_selected.saturating_add(1).min(max_idx));
@@ -802,6 +821,7 @@ impl ArvineView {
             "backspace" => {
                 self.palette_query.pop();
                 self.select_palette(0);
+                self.search_files(cx);
                 cx.notify();
             }
             "enter" => {
@@ -809,7 +829,9 @@ impl ArvineView {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                     mgr.workspaces().into_iter().cloned().collect()
                 };
-                let all = build_palette_entries(&workspaces);
+                let all = self
+                    .file_search
+                    .with_files(build_palette_entries(&workspaces), &self.palette_query);
                 let matches = filter_palette(&all, &self.palette_query);
                 let idx = self.palette_selected.min(matches.len().saturating_sub(1));
                 if let Some(entry) = matches.get(idx) {
@@ -823,11 +845,13 @@ impl ArvineView {
                         if !ch.is_empty() {
                             self.palette_query.push_str(ch);
                             self.select_palette(0);
+                            self.search_files(cx);
                             cx.notify();
                         }
                     } else if lower == "space" {
                         self.palette_query.push(' ');
                         self.select_palette(0);
+                        self.search_files(cx);
                         cx.notify();
                     }
                 }
@@ -849,6 +873,9 @@ impl ArvineView {
         }
         if self.paste_question_key(event, window, cx) {
             return; // and the question before a paste
+        }
+        if self.file_page_key(event, cx) {
+            return; // the open file page keeps the key from the pane
         }
         if self.waiting_key(event, cx) {
             return;
@@ -1388,7 +1415,8 @@ impl Render for ArvineView {
                     || this.show_palette
                     || this.waiting_list.borrow().is_some()
                     || this.dragging_opacity
-                    || this.pane_drag.is_moving();
+                    || this.pane_drag.is_moving()
+                    || this.file_page.is_open();
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);
                 let vp = window.viewport_size();
@@ -1455,6 +1483,7 @@ impl Render for ArvineView {
             root = root.child(self.render_view_settings_popover(cx));
         }
 
+        root = root.children(self.render_file_page(window, cx));
         if self.show_palette {
             root = root.child(self.render_palette_overlay(&workspaces, cx));
         }

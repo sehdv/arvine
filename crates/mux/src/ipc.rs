@@ -15,6 +15,7 @@ use crate::barn::BarnEntry;
 use crate::git::allocate_worktree;
 use crate::pane_io::PaneIo;
 use crate::review::{classify, reads_stdin, PendingReview};
+use crate::show_file;
 use crate::workspace::{
     review_files, AgentLimits, LaunchSpec, MoveTarget, NoticeKind, PaneId, SplitAxis, Workspace,
     WorkspaceId, WorkspaceManager,
@@ -151,6 +152,13 @@ pub enum IpcCommand {
         workspace_id: WorkspaceId,
         pane_id: PaneId,
         path: PathBuf,
+    },
+    /// Ask the window to show the file at the absolute `path`; `pane_id` is the asking pane.
+    ShowFile {
+        path: PathBuf,
+        line: Option<u32>,
+        #[serde(default)]
+        pane_id: Option<PaneId>,
     },
 }
 
@@ -752,6 +760,14 @@ async fn dispatch(
             }
         }
         cmd @ IpcCommand::Shim { .. } => shim(manager, cmd).await,
+        IpcCommand::ShowFile {
+            path,
+            line,
+            pane_id,
+        } => match show_file::request(manager, path, line, pane_id).await {
+            Ok(()) => IpcResponse::Ok,
+            Err(message) => err(message),
+        },
         other => dispatch_locked(manager, other),
     }
 }
@@ -825,6 +841,7 @@ fn dispatch_locked(manager: &Arc<Mutex<WorkspaceManager>>, cmd: IpcCommand) -> I
             err("pane input is not available")
         }
         IpcCommand::Shim { .. } => err("shim calls are not handled here"),
+        IpcCommand::ShowFile { .. } => err("files are not shown from here"),
         IpcCommand::WorktreeChanged {
             workspace_id,
             pane_id,

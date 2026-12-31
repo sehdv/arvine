@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use arvine_mux::workspace::{PaneId, Workspace, WorkspaceId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +21,12 @@ pub enum PaletteAction {
     ScrollBottom,
     FocusWorkspace(WorkspaceId),
     FocusPane(WorkspaceId, PaneId),
+    /// Shows a file of the repository at `root`, at `line` when one is given.
+    OpenFile {
+        root: PathBuf,
+        path: String,
+        line: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,14 +203,17 @@ pub fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
     Some(score - (h.len() as i32))
 }
 
-/// Filter and rank `entries` by fuzzy match against `title` and `subtitle`.
+/// Filter and rank `entries` by fuzzy match against `title` and `subtitle`. Files are searched
+/// before they get here: they keep their order, after everything else.
 pub fn filter_palette<'a>(entries: &'a [PaletteEntry], query: &str) -> Vec<&'a PaletteEntry> {
     if query.trim().is_empty() {
         return entries.iter().collect();
     }
+    let is_file = |entry: &PaletteEntry| matches!(entry.action, PaletteAction::OpenFile { .. });
     let mut scored: Vec<(i32, usize, &'a PaletteEntry)> = entries
         .iter()
         .enumerate()
+        .filter(|(_, entry)| !is_file(entry))
         .filter_map(|(idx, entry)| {
             let title_score = fuzzy_score(&entry.title, query).map(|s| s + 500);
             let sub_score = fuzzy_score(&entry.subtitle, query);
@@ -216,7 +227,8 @@ pub fn filter_palette<'a>(entries: &'a [PaletteEntry], query: &str) -> Vec<&'a P
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().map(|(_, _, e)| e).collect()
+    let files = entries.iter().filter(|entry| is_file(entry));
+    scored.into_iter().map(|(_, _, e)| e).chain(files).collect()
 }
 
 #[cfg(test)]
