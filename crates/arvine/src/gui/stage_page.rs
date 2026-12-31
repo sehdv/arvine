@@ -41,6 +41,8 @@ const DIFF_ROWS: f32 = 4.0;
 const NAME: usize = 56;
 const NAME_BESIDE_BUTTONS: usize = 36;
 
+pub mod undo;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Staged,
@@ -129,6 +131,8 @@ pub struct Page {
     marks: Marks,
     /// Why the last action was refused.
     note: Option<String>,
+    /// The last commit or discard, while it can be taken back.
+    undo: Option<undo::Offer>,
     request: u64,
     loading: bool,
     /// When the latest load started; none: read as soon as possible.
@@ -320,6 +324,7 @@ impl Page {
             return false;
         }
         self.note = done.err();
+        self.undo = None;
         self.hold = Hold::Rereading;
         self.last = None;
         true
@@ -351,6 +356,7 @@ impl Page {
         }
         let (tab, cwd) = self.place.clone()?;
         self.note = None;
+        self.undo = None;
         Some(self.messages.send(tab, cwd))
     }
 
@@ -643,7 +649,7 @@ impl StagePage {
         let answer = window.prompt(
             PromptLevel::Warning,
             question,
-            Some("This cannot be undone."),
+            Some(&undo::warning()),
             &["Cancel", "Discard"],
             cx,
         );
@@ -666,10 +672,10 @@ impl StagePage {
         cx.spawn(async move |view, cx| {
             let done = cx
                 .background_executor()
-                .spawn(async move { run(&job) })
+                .spawn(async move { undo::run_keeping(&job) })
                 .await;
             let _ = view.update(cx, |this, cx| {
-                if this.page.acted(number, done) {
+                if this.page.acted_keeping(number, done) {
                     cx.notify();
                 }
             });
@@ -983,7 +989,8 @@ impl Render for StagePage {
                     .overflow_hidden()
                     .child(self.diff_area(cx)),
             );
-        page.children(self.page.note().map(line)).child(area)
+        let page = page.children(self.page.note().map(line));
+        page.children(self.undo_line(t, cx)).child(area)
     }
 }
 
