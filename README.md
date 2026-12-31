@@ -85,6 +85,7 @@ You can comment on a line, removed ones too: on a pending edit in Whole file, an
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Shift+N` | New tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Go to the next / previous tab, Code Peek's included |
 | `Ctrl+Shift+D` | Split active pane right |
 | `Ctrl+Shift+E` | Split active pane down |
 | `Ctrl+Shift+W` | Close active pane (or the tab if it is the last pane) |
