@@ -84,6 +84,24 @@ fn commit_within(cwd: &Path, message: &str, limit: Duration) -> Result<Committed
 
 /// Says why not to commit now, if there is a reason.
 fn refuse(top: &Path) -> Result<(), String> {
+    busy(top)?;
+    let staged = [
+        "diff",
+        "--cached",
+        "--raw",
+        "--no-relative",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--ita-invisible-in-index",
+    ];
+    if read(top, &staged)?.is_empty() {
+        return Err("nothing is staged".into());
+    }
+    Ok(())
+}
+
+/// Says which unfinished git operation or conflict is in the way, if there is one.
+pub(crate) fn busy(top: &Path) -> Result<(), String> {
     if !read(top, &["ls-files", "--unmerged"])?.is_empty() {
         return Err("resolve the conflicts first".into());
     }
@@ -106,23 +124,11 @@ fn refuse(top: &Path) -> Result<(), String> {
             return Err(format!("{what} is in progress: finish it in a terminal"));
         }
     }
-    let staged = [
-        "diff",
-        "--cached",
-        "--raw",
-        "--no-relative",
-        "--no-renames",
-        "--ignore-submodules=none",
-        "--ita-invisible-in-index",
-    ];
-    if read(top, &staged)?.is_empty() {
-        return Err("nothing is staged".into());
-    }
     Ok(())
 }
 
 /// What a command that only reads answers, without the newline at its end.
-fn read(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn read(dir: &Path, args: &[&str]) -> Result<String, String> {
     let said = checked(command(dir).args(args))?;
     let said = String::from_utf8_lossy(&said);
     Ok(said.trim_end_matches(['\r', '\n']).to_string())

@@ -16,6 +16,7 @@ pub mod stage;
 pub mod stage_list;
 pub mod syntax;
 pub mod text_diff;
+pub mod undo_commit;
 pub mod wake;
 pub mod workspace;
 
