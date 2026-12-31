@@ -43,7 +43,21 @@ impl FeedEvent {
         raw_id: Option<&str>,
     ) -> Self {
         let clean = |raw: &str, max: usize| {
-            let text = one_line(&redact(cut(raw, MAX_RAW_BYTES)));
+            let head = cut(raw, MAX_RAW_BYTES);
+            let mut text = redact(head);
+            // Half a word can be half a secret that no shape check knows, so a cut word goes.
+            let inside = !head.ends_with(char::is_whitespace)
+                && raw[head.len()..].starts_with(|c: char| !c.is_whitespace());
+            if inside {
+                match text.rfind(char::is_whitespace) {
+                    Some(end) => text.truncate(end),
+                    // Redaction can make the text short enough to show the cut end.
+                    None if text != head || text.contains(REDACTED) => text = REDACTED.to_string(),
+                    // Untouched, it is longer than any field, so the cut end is never shown.
+                    None => {}
+                }
+            }
+            let text = one_line(&text);
             cut(&text, max).to_string()
         };
         // An id that needed redaction is dropped: a masked id could merge two calls.
@@ -743,10 +757,12 @@ fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
                 .chars()
                 .next_back()
                 .is_some_and(char::is_alphanumeric);
-            if prev_alnum {
-                continue;
-            }
-            if tail.shaped(&run[p..]) {
+            let found = if prev_alnum {
+                tail.glued(&run[p..])
+            } else {
+                tail.shaped(&run[p..])
+            };
+            if found {
                 let off = run[..p].chars().count();
                 out.push((start + off, i));
                 break;
@@ -803,6 +819,56 @@ impl Tail {
             }
             _ => false,
         }
+    }
+
+    /// The stricter check for a suffix `w` right after a letter or digit, where the short prefixes
+    /// are part of ordinary words ("task-list-2024"): only shapes no word or identifier has.
+    fn glued(&self, w: &str) -> bool {
+        let alnum = |b: &[u8]| b.iter().all(u8::is_ascii_alphanumeric);
+        let digit = |b: &[u8]| b.iter().any(u8::is_ascii_digit);
+        let body = |b: &[u8]| {
+            b.get(..20).is_some_and(|t| {
+                t.iter()
+                    .all(|&x| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'-' | b'.'))
+            })
+        };
+        // shortcut: a gh?_ or npm_ token with letters or digits stuck to its end stays unmasked;
+        // loosen the exact length only if such text turns up.
+        let exact = |p: &str, n: usize| {
+            w.strip_prefix(p).is_some_and(|b| {
+                b.as_bytes().get(..n).is_some_and(|t| {
+                    alnum(t) && digit(t) && !b[n..].starts_with(char::is_alphanumeric)
+                })
+            })
+        };
+        ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_"]
+            .iter()
+            .any(|p| exact(p, 36))
+            // A refresh token has 76.
+            || exact("ghr_", 76)
+            || w.strip_prefix("github_pat_")
+                .and_then(|b| b.as_bytes().get(..82))
+                .is_some_and(|t| {
+                    alnum(&t[..22]) && t[22] == b'_' && alnum(&t[23..]) && digit(t)
+                })
+            // shortcut: with a letter outside ASCII later in the run, the digit must be among the
+            // first 20; track where each stretch ends if a longer token needs more.
+            || self.body_secret(w, "glpat-", 20)
+            || w.strip_prefix("glpat-")
+                .and_then(|b| b.as_bytes().get(..20))
+                .is_some_and(|t| body(t) && digit(t))
+            // The kind ("api03-"): a known name and 2 digits.
+            // shortcut: a key of a new kind stays unmasked when glued; add the kind when
+            // Anthropic issues one.
+            || w.strip_prefix("sk-ant-").is_some_and(|b| {
+                ["api", "admin", "oat", "ort", "sid"]
+                    .iter()
+                    .filter_map(|k| b.strip_prefix(k))
+                    .any(|b| {
+                        matches!(b.as_bytes(), [x, y, b'-', rest @ ..]
+                            if x.is_ascii_digit() && y.is_ascii_digit() && body(rest))
+                    })
+            })
     }
 
     /// Whether `w`, a suffix of the run, has a known credential shape.
