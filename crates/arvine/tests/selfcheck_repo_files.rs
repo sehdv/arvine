@@ -361,8 +361,8 @@ fn never_reads_git_data_but_reads_ignored_files() {
     put(root, ".env", b"KEY=1");
     put(root, ".github/ci.yml", b"on: push");
     put(root, "a.git/f", b"x");
-    put(root, "deep/.GiT/f", b"x");
     commit(root);
+    put(root, "deep/.GiT/f", b"x");
     link_folder(&root.join(".git"), &root.join("alias"));
     link_folder(&root.join(".git").join("info"), &root.join("info"));
     for path in [
