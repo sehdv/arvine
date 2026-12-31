@@ -495,25 +495,24 @@ fn any_changed_byte_either_loads_or_is_set_aside_whole() {
     let mut cases = 0;
     for at in 0..good.len() {
         // Each kind of byte in turn, to write fewer files.
-        for byte in [[0, b'"', b'}', 0xff][at % 4]] {
-            let mut bad = good.clone();
-            bad[at] = byte;
-            fs::write(home.path().join(FILE), &bad).unwrap();
-            let loaded = load(home.path());
-            let kept = if loaded.problem.is_some() {
-                ASIDE
-            } else {
-                FILE
-            };
-            assert_eq!(
-                fs::read(home.path().join(kept)).unwrap(),
-                bad,
-                "{at} {byte}"
-            );
-            assert_eq!(home.path().join(FILE).exists(), kept == FILE, "{at} {byte}");
-            assert!(loaded.comments.len() <= 1);
-            cases += 1;
-        }
+        let byte = [0, b'"', b'}', 0xff][at % 4];
+        let mut bad = good.clone();
+        bad[at] = byte;
+        fs::write(home.path().join(FILE), &bad).unwrap();
+        let loaded = load(home.path());
+        let kept = if loaded.problem.is_some() {
+            ASIDE
+        } else {
+            FILE
+        };
+        assert_eq!(
+            fs::read(home.path().join(kept)).unwrap(),
+            bad,
+            "{at} {byte}"
+        );
+        assert_eq!(home.path().join(FILE).exists(), kept == FILE, "{at} {byte}");
+        assert!(loaded.comments.len() <= 1);
+        cases += 1;
     }
     assert_eq!(cases, good.len());
 }
