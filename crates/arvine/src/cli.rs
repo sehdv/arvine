@@ -5,7 +5,7 @@ use arvine_mux::git::inspect_git;
 use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse};
 use arvine_mux::workspace::{NoticeKind, PaneId, SplitAxis, WorkspaceId};
 
-const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] [--kind needs-input|finished] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine pane wait [--workspace <ws>] (--ended | --text <text> | --quiet <seconds>) [--timeout <seconds>] <pane> | arvine pane key [--workspace <ws>] <pane> <key>... | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] [--allow <program>]... | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
+const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] [--kind needs-input|finished] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine pane wait [--workspace <ws>] (--ended | --text <text> | --quiet <seconds>) [--timeout <seconds>] <pane> | arvine pane key [--workspace <ws>] <pane> <key>... | arvine events [--pane <pane>] | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] [--allow <program>]... | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
 
 pub const AGENT_SKILL_MARKDOWN: &str = r#"---
 name: arvine-tools
@@ -89,6 +89,9 @@ pub enum Command {
         pane_id: PaneId,
         lines: usize,
         json: bool,
+    },
+    Events {
+        pane: Option<PaneId>,
     },
     Diff {
         path: Option<PathBuf>,
@@ -199,6 +202,10 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         ["pane", "key", rest @ ..] => crate::pane_key::parse(rest)
             .map(Command::PaneKey)
             .map_err(|why| format!("{why}\n{USAGE}")),
+        ["events"] => Ok(Command::Events { pane: None }),
+        ["events", "--pane", pane] => Ok(Command::Events {
+            pane: Some(pane.parse().map_err(|_| USAGE.to_string())?),
+        }),
         ["diff"] => Ok(Command::Diff { path: None }),
         ["diff", p] if !p.starts_with("--") => Ok(Command::Diff {
             path: Some(PathBuf::from(p)),
@@ -734,6 +741,7 @@ pub async fn run_ipc_command(home: &Path, cmd: &Command) -> Result<String, Strin
             other => Err(format!("unexpected response: {other:?}")),
         },
         Command::PaneWait(wait) => crate::pane_wait::run(&client, wait).await,
+        Command::Events { pane } => crate::events::run(&client, *pane).await,
         Command::PaneKey(key) => crate::pane_key::run(&client, key).await,
         _ => Err("not an IPC command".to_string()),
     }

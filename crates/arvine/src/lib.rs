@@ -5,6 +5,7 @@ pub mod capture;
 pub mod cli;
 pub mod context_menu;
 pub mod edit_review;
+pub mod events;
 pub mod gui;
 pub mod home;
 pub mod hook;
