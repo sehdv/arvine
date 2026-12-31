@@ -20,6 +20,7 @@ mod overview;
 mod pane_diffs;
 mod pane_header;
 mod pane_io;
+mod pane_splits;
 mod panels;
 pub mod poll_dirty;
 mod pr_diffs;
@@ -65,7 +66,7 @@ use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::refresh::{git_refresh_due, may_refresh};
 use crate::shortcuts::{is_leader, leader_action, leader_live};
-use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
+use crate::terminal_input::{map_keystroke, tab_step, AppShortcut, InputAction};
 use crate::theme::{load_ui_prefs, Radius, Space, Theme, UiPrefs};
 
 /// Menubar height in px; matches gui/menu.rs.
@@ -571,55 +572,6 @@ impl ArvineView {
         self.begin_new_worktree(cx);
     }
 
-    pub(super) fn split_active(
-        &mut self,
-        axis: SplitAxis,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.active_workspace_id()
-                .and_then(|ws_id| mgr.workspace(ws_id).map(|w| (ws_id, w.active_pane)))
-        };
-        if let Some((ws_id, pane_id)) = target {
-            self.split_pane_by_id(ws_id, pane_id, axis, window, cx);
-        }
-    }
-
-    pub(super) fn split_pane_by_id(
-        &mut self,
-        ws_id: WorkspaceId,
-        pane_id: PaneId,
-        axis: SplitAxis,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.wiring.tab.shown() {
-            return; // the hidden layout stays as it is
-        }
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = mgr.split_pane(ws_id, pane_id, axis);
-        drop(mgr);
-        self.poll_dirty_events();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
-    fn adjust_root_ratio(&mut self, delta: f32, cx: &mut Context<Self>) {
-        if self.wiring.tab.shown() {
-            return; // the hidden layout stays as it is
-        }
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ws_id) = mgr.active_workspace_id() {
-            if let Some(cur) = mgr.workspace(ws_id).and_then(|w| w.layout.ratio()) {
-                let _ = mgr.resize_root(ws_id, (cur + delta).clamp(0.15, 0.85));
-            }
-        }
-        drop(mgr);
-        cx.notify();
-    }
-
     fn scroll_active_pty(&mut self, up: bool, lines: usize, cx: &mut Context<Self>) {
         let active_pane = {
             let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -955,7 +907,7 @@ impl ArvineView {
                         .and_then(|ws| mgr.workspace(ws).map(|w| (ws, w.active_pane)))
                 };
                 if let Some((ws_id, pane_id)) = target {
-                    self.close_pane_or_workspace(ws_id, pane_id, window, cx);
+                    self.ask_or_close_pane(ws_id, pane_id, window, cx);
                 }
             }
             AppShortcut::ToggleDiff => {
@@ -983,6 +935,38 @@ impl ArvineView {
             AppShortcut::NextUnread => self.jump_next_unread(window, cx),
             AppShortcut::CopyBuffer => self.copy_selection_or_buffer(cx),
             AppShortcut::PasteClipboard => self.paste_clipboard(cx),
+            AppShortcut::NextTab | AppShortcut::PreviousTab => {
+                let shown = self.wiring.tab.shown();
+                let edits = &self.wiring.edits;
+                let asked = edits.view == edits::PeekView::Edits
+                    && (edits.review.ask.is_some() || edits.review.compare.is_some());
+                // Stay rather than drop a typed tab name or deny reason.
+                let reason = self.wiring.code_peek.reason.as_ref();
+                let typed = reason.is_some_and(|(_, text)| !text.is_empty());
+                if self.rename_edit.is_some() || shown && (asked || typed) {
+                    return;
+                }
+                let listed = self.wiring.tab.listed;
+                let forward = shortcut == AppShortcut::NextTab;
+                let to = {
+                    let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+                    let ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
+                    let active = mgr.active_workspace_id();
+                    let to = tab_step(&ids, active, listed, shown, forward);
+                    if let Some(Some(id)) = to {
+                        let _ = mgr.select_workspace(id);
+                    }
+                    to
+                };
+                match to {
+                    Some(Some(_)) => {
+                        self.wiring.tab.leave();
+                        cx.notify();
+                    }
+                    Some(None) => self.open_peek(cx),
+                    None => {}
+                }
+            }
         }
     }
 

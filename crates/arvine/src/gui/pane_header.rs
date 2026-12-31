@@ -287,7 +287,7 @@ impl ArvineView {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.close_pane_or_workspace(ws_id, pid, window, cx);
+                                    this.ask_or_close_pane(ws_id, pid, window, cx);
                                 }),
                             )
                             .child(icons::icon(icons::CLOSE, 12., t.icon())),

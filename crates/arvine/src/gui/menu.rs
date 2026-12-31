@@ -140,6 +140,15 @@ fn menu_max_height(viewport_h: f32) -> f32 {
     (viewport_h - MENU_TOP - 8.).max(0.)
 }
 
+/// The number on the top bar's Code Peek button: nothing when no edit waits.
+fn peek_count(pending: usize) -> Option<String> {
+    match pending {
+        0 => None,
+        1..=9 => Some(pending.to_string()),
+        _ => Some("9+".to_string()),
+    }
+}
+
 impl ArvineView {
     fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
         match item {
@@ -231,6 +240,13 @@ impl ArvineView {
                 .cursor_pointer()
                 .tooltip(tip_shortcut(t, label, shortcut))
                 .child(icons::icon(path, 14., t.icon()))
+        };
+        let peek_shown = self.wiring.tab.shown();
+        // The shortcut only opens, so it is not named on the way back.
+        let (peek_tip, peek_keys) = if peek_shown {
+            ("Back to the terminals", None)
+        } else {
+            ("Code Peek", long_label(AppShortcut::CodePeek))
         };
         let badge = |label: &'static str| {
             div()
@@ -398,6 +414,35 @@ impl ArvineView {
                                 cx.notify();
                             }),
                         ),
+                    )
+                    .child(
+                        icon(icons::CODE_PEEK, peek_shown, "tb-peek", peek_tip, peek_keys)
+                            .relative()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.wiring.tab.shown() {
+                                        this.wiring.tab.leave();
+                                        this.sync_pages();
+                                        cx.notify();
+                                    } else {
+                                        this.open_peek(cx);
+                                    }
+                                }),
+                            )
+                            // Drawn over the corner, so the button keeps its size.
+                            .children(peek_count(self.pending_number()).map(|n| {
+                                div()
+                                    .absolute()
+                                    .top(px(-3.))
+                                    .right(px(-3.))
+                                    .px(px(2.))
+                                    .rounded(Radius::pill())
+                                    .bg(t.bg_dropdown())
+                                    .text_size(px(9.))
+                                    .text_color(t.warm_orange(0xff))
+                                    .child(n)
+                            })),
                     )
                     .child(
                         div().relative().child(
@@ -774,5 +819,16 @@ mod tests {
         assert_eq!(menu_max_height(440.), 388.);
         assert!(MENU_TOP + menu_max_height(600.) < 600.);
         assert_eq!(menu_max_height(20.), 0.);
+    }
+
+    #[test]
+    fn the_waiting_count_shows_one_digit_or_nine_plus() {
+        assert_eq!(peek_count(0), None);
+        for n in 1..=9 {
+            assert_eq!(peek_count(n), Some(n.to_string()), "{n}");
+        }
+        for n in (10..=10_000).chain([usize::MAX]) {
+            assert_eq!(peek_count(n).as_deref(), Some("9+"), "{n}");
+        }
     }
 }
