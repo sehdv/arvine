@@ -13,6 +13,8 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use crate::{xterm256_to_rgb, CellColor, ScreenSnapshot, StyledSpan};
 
 // The path makes the file resolve also where a test includes this one through `#[path]`.
+#[path = "marks.rs"]
+mod marks;
 #[path = "reflow.rs"]
 mod reflow;
 
@@ -59,6 +61,7 @@ impl Dimensions for Size {
 pub(crate) struct Emulator {
     pub(crate) term: Term<Replies>,
     processor: Processor,
+    marks: marks::Marks,
     replies: Receiver<String>,
     /// Lines the view is scrolled back. The grid's own offset stays 0: it also moves for scrolls
     /// that put nothing into the history.
@@ -81,6 +84,7 @@ impl Emulator {
         Self {
             term: Term::new(config, &Size::new(cols, rows), Replies(tx)),
             processor: Processor::new(),
+            marks: marks::Marks::default(),
             replies,
             offset: 0,
             scrollback_lines,
@@ -92,7 +96,7 @@ impl Emulator {
     /// Feeds output and returns the replies to send to the program.
     #[must_use]
     pub fn advance(&mut self, bytes: &[u8]) -> String {
-        self.feed(|e| e.processor.advance(&mut e.term, bytes))
+        self.feed(|e| e.marks.advance(&mut e.processor, &mut e.term, bytes))
     }
 
     /// Runs `output`, keeps a scrolled-back view on its lines and returns the replies.
@@ -176,6 +180,29 @@ impl Emulator {
 
     pub fn scroll_to_bottom(&mut self) {
         self.offset = 0;
+    }
+
+    /// Scrolls the nearest prompt above the view into its first row; false when there is none.
+    pub fn previous_prompt(&mut self) -> bool {
+        let grid = self.term.grid();
+        let above = grid.topmost_line().0..-(self.offset as i32);
+        let line = above
+            .rev()
+            .find(|&line| marks::begins_prompt(&grid[Line(line)]));
+        if let Some(line) = line {
+            self.offset = -line as usize;
+        }
+        line.is_some()
+    }
+
+    /// Scrolls the nearest prompt below the view's first row into it, or as near as the bottom
+    /// allows. Without one, goes to the bottom and returns false.
+    pub fn next_prompt(&mut self) -> bool {
+        let grid = self.term.grid();
+        let mut below = 1 - self.offset as i32..=grid.bottommost_line().0;
+        let line = below.find(|&line| marks::begins_prompt(&grid[Line(line)]));
+        self.offset = line.map_or(0, |line| (-line).max(0) as usize);
+        line.is_some()
     }
 
     pub fn scrollback_offset(&self) -> usize {

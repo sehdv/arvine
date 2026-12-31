@@ -156,7 +156,8 @@ impl PtySession {
         if cfg!(windows) {
             let prompt = cmd_prompt(&program, &config.args, cmd.iter_full_env_as_str());
             if let Some(prompt) = prompt {
-                cmd.env("PROMPT", prompt);
+                // Mark A in front, so that the pane knows where its prompts begin.
+                cmd.env("PROMPT", format!(r"$E]133;A$E\{prompt}"));
             }
         }
 
@@ -290,6 +291,28 @@ impl PtySession {
             emu.scroll_to_bottom();
             self.generation.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// Scrolls to the nearest prompt above the top of the view, prompt in the first row; false
+    /// when there is none. Shells tell where their prompts begin with OSC 133;A.
+    pub fn previous_prompt(&self) -> bool {
+        self.jump(Emulator::previous_prompt)
+    }
+
+    /// Scrolls to the nearest prompt below the top of the view; one on the last screen can only
+    /// be reached at the bottom. Without one, goes to the bottom and returns false.
+    pub fn next_prompt(&self) -> bool {
+        self.jump(Emulator::next_prompt)
+    }
+
+    fn jump(&self, to: fn(&mut Emulator) -> bool) -> bool {
+        let mut emu = self.emulator();
+        let before = emu.scrollback_offset();
+        let there = to(&mut emu);
+        if emu.scrollback_offset() != before {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        there
     }
 
     /// True while a full-screen app (alternate screen) is running.
