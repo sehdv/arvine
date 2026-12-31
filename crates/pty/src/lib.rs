@@ -12,6 +12,8 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 pub mod busy;
 mod emulator;
 use emulator::Emulator;
+mod find;
+pub use find::find_in_snapshot;
 
 pub const DEFAULT_SCROLLBACK_LINES: usize = 4000;
 
@@ -33,6 +35,27 @@ pub struct StyledSpan {
     pub underline: bool,
     pub dim: bool,
     pub inverse: bool,
+}
+
+/// Cells of one row that a match covers, from column `start` to before column `end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    pub row: usize,
+    pub start: u16,
+    pub end: u16,
+}
+
+/// One match, top row first; it has more than one piece when it runs over a wrapped row end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    pub pieces: Vec<Piece>,
+}
+
+/// Matches oldest first: the newest 10,000, with `more` set when older ones were left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    pub matches: Vec<Match>,
+    pub more: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -133,7 +156,8 @@ impl PtySession {
         if cfg!(windows) {
             let prompt = cmd_prompt(&program, &config.args, cmd.iter_full_env_as_str());
             if let Some(prompt) = prompt {
-                cmd.env("PROMPT", prompt);
+                // Mark A in front, so that the pane knows where its prompts begin.
+                cmd.env("PROMPT", format!(r"$E]133;A$E\{prompt}"));
             }
         }
 
@@ -238,12 +262,57 @@ impl PtySession {
         emu.scrollback_offset()
     }
 
+    /// Plain text search through history and screen (only the screen on the alternate screen).
+    /// Upper and lower case are the same unless `text` has an upper case letter. A match may run
+    /// over a wrapped row end, never over a line break. There is no Unicode normalisation.
+    ///
+    /// A piece's `row` counts up from the last screen row (0) and holds until the next output,
+    /// resize or clear.
+    pub fn find(&self, text: &str) -> Found {
+        // The lock is released before the matching.
+        let rows = find::rows(&self.emulator());
+        find::search(&rows, text)
+    }
+
+    /// Scrolls so that `row`, as `find` counts it, is visible; false when it is not there.
+    pub fn show_row(&self, row: usize) -> bool {
+        let mut emu = self.emulator();
+        let before = emu.scrollback_offset();
+        let there = find::show_row(&mut emu, row);
+        if emu.scrollback_offset() != before {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        there
+    }
+
     pub fn scroll_to_bottom(&self) {
         let mut emu = self.emulator();
         if emu.scrollback_offset() != 0 {
             emu.scroll_to_bottom();
             self.generation.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// Scrolls to the nearest prompt above the top of the view, prompt in the first row; false
+    /// when there is none. Shells tell where their prompts begin with OSC 133;A.
+    pub fn previous_prompt(&self) -> bool {
+        self.jump(Emulator::previous_prompt)
+    }
+
+    /// Scrolls to the nearest prompt below the top of the view; one on the last screen can only
+    /// be reached at the bottom. Without one, goes to the bottom and returns false.
+    pub fn next_prompt(&self) -> bool {
+        self.jump(Emulator::next_prompt)
+    }
+
+    fn jump(&self, to: fn(&mut Emulator) -> bool) -> bool {
+        let mut emu = self.emulator();
+        let before = emu.scrollback_offset();
+        let there = to(&mut emu);
+        if emu.scrollback_offset() != before {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        there
     }
 
     /// True while a full-screen app (alternate screen) is running.

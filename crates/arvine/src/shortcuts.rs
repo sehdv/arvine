@@ -3,7 +3,7 @@
 use crate::terminal_input::AppShortcut;
 
 /// Every app shortcut that is a Ctrl+Shift+<letter> chord.
-pub const CHORDS: [(AppShortcut, char); 13] = [
+pub const CHORDS: [(AppShortcut, char); 14] = [
     (AppShortcut::NewWorkspace, 'N'),
     (AppShortcut::SplitRight, 'D'),
     (AppShortcut::SplitDown, 'E'),
@@ -17,6 +17,7 @@ pub const CHORDS: [(AppShortcut, char); 13] = [
     (AppShortcut::ToggleFrost, 'T'),
     (AppShortcut::CopyBuffer, 'C'),
     (AppShortcut::PasteClipboard, 'Y'),
+    (AppShortcut::Find, 'F'),
 ];
 
 /// Actions reached by pressing Ctrl+Space, then one plain letter.
@@ -82,7 +83,34 @@ pub fn long_label(s: AppShortcut) -> Option<String> {
     match s {
         AppShortcut::NextTab => Some("Ctrl+Tab".into()),
         AppShortcut::PreviousTab => Some("Ctrl+Shift+Tab".into()),
+        AppShortcut::PreviousPrompt => Some("Ctrl+Shift+Up".into()),
+        AppShortcut::NextPrompt => Some("Ctrl+Shift+Down".into()),
         _ => key(s).map(|k| format!("Ctrl+Shift+{k}")),
+    }
+}
+
+/// What a prompt chord does to the focused pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKey {
+    Older,
+    Newer,
+    /// The program gets these bytes.
+    Send(&'static [u8]),
+    Nothing,
+}
+
+/// A full-screen program (`alternate` screen) keeps its arrows; `elsewhere` means something
+/// other than the pane has the keys.
+pub fn prompt_key(s: AppShortcut, alternate: bool, elsewhere: bool) -> PromptKey {
+    let (jump, arrow): (_, &[u8]) = match s {
+        AppShortcut::PreviousPrompt => (PromptKey::Older, b"\x1b[A"),
+        AppShortcut::NextPrompt => (PromptKey::Newer, b"\x1b[B"),
+        _ => return PromptKey::Nothing,
+    };
+    match (elsewhere, alternate) {
+        (true, _) => PromptKey::Nothing,
+        (false, true) => PromptKey::Send(arrow),
+        (false, false) => jump,
     }
 }
 

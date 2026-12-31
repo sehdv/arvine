@@ -23,8 +23,11 @@ pub enum AppShortcut {
     NextUnread,
     CopyBuffer,
     PasteClipboard,
+    Find,
     NextTab,
     PreviousTab,
+    PreviousPrompt,
+    NextPrompt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +63,9 @@ pub fn map_keystroke(
             "t" => return InputAction::Shortcut(AppShortcut::ToggleFrost),
             "c" => return InputAction::Shortcut(AppShortcut::CopyBuffer),
             "y" => return InputAction::Shortcut(AppShortcut::PasteClipboard),
+            "f" => return InputAction::Shortcut(AppShortcut::Find),
+            "up" => return InputAction::Shortcut(AppShortcut::PreviousPrompt),
+            "down" => return InputAction::Shortcut(AppShortcut::NextPrompt),
             _ => {}
         }
     }
