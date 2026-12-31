@@ -955,7 +955,7 @@ impl ArvineView {
                         .and_then(|ws| mgr.workspace(ws).map(|w| (ws, w.active_pane)))
                 };
                 if let Some((ws_id, pane_id)) = target {
-                    self.close_pane_or_workspace(ws_id, pane_id, window, cx);
+                    self.ask_or_close_pane(ws_id, pane_id, window, cx);
                 }
             }
             AppShortcut::ToggleDiff => {

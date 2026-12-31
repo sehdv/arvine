@@ -226,7 +226,7 @@ impl ArvineView {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| {
-                    this.close_workspace_by_id(ws_id, window, cx);
+                    this.ask_or_close_workspace_by_id(ws_id, window, cx);
                 }),
             )
             .child(
@@ -265,7 +265,7 @@ impl ArvineView {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.close_workspace_by_id(ws_id, window, cx);
+                            this.ask_or_close_workspace_by_id(ws_id, window, cx);
                         }),
                     ),
             )
