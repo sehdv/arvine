@@ -13,6 +13,7 @@ pub mod pr_files;
 pub mod review;
 pub mod syntax;
 pub mod text_diff;
+pub mod waiting;
 pub mod wake;
 pub mod workspace;
 

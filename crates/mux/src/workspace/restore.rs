@@ -193,6 +193,7 @@ impl WorkspaceManager {
                     agent: None,
                     spawned_by: None,
                     notification: None,
+                    waiting_since: None,
                     listening_ports: Vec::new(),
                     alive: true,
                     launch: None,

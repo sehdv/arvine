@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +109,9 @@ pub struct PaneState {
     #[serde(default)]
     pub spawned_by: Option<PaneId>,
     pub notification: Option<Notification>,
+    /// When the unread notice came. Kept in memory only.
+    #[serde(skip)]
+    pub waiting_since: Option<Instant>,
     pub listening_ports: Vec<u16>,
     pub alive: bool,
     #[serde(default)]
@@ -121,6 +125,9 @@ impl PaneState {
         let waiting = |n: &Notification| n.kind == NoticeKind::NeedsInput;
         if kind == NoticeKind::Finished && self.notification.as_ref().is_some_and(waiting) {
             return;
+        }
+        if self.notification.as_ref().map(|n| n.kind) != Some(kind) {
+            self.waiting_since = Some(Instant::now());
         }
         self.notification = Some(Notification { title, body, kind });
     }
@@ -533,6 +540,7 @@ impl WorkspaceManager {
             agent: None,
             spawned_by: None,
             notification: None,
+            waiting_since: None,
             listening_ports: Vec::new(),
             alive: true,
             launch: None,
@@ -626,6 +634,7 @@ impl WorkspaceManager {
                 agent: None,
                 spawned_by: None,
                 notification: None,
+                waiting_since: None,
                 listening_ports: Vec::new(),
                 alive: true,
                 launch: None,
@@ -920,19 +929,6 @@ impl WorkspaceManager {
         pane.notify(title, body, kind);
         self.bump();
         Ok(())
-    }
-
-    pub fn next_unread_pane(&self) -> Option<(WorkspaceId, PaneId)> {
-        for &ws_id in &self.order {
-            if let Some(ws) = self.workspaces.get(&ws_id) {
-                for (&pane_id, pane) in &ws.panes {
-                    if pane.notification.is_some() {
-                        return Some((ws_id, pane_id));
-                    }
-                }
-            }
-        }
-        None
     }
 
     fn barn_put(
