@@ -17,6 +17,7 @@ pub mod mcp;
 mod mcp_run;
 pub mod menu_state;
 pub mod metrics;
+pub mod motion;
 pub mod opener;
 pub mod palette;
 pub mod paste;
