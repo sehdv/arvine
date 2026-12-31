@@ -12,6 +12,7 @@ use gpui::{div, prelude::*, px, Context, Div, KeyDownEvent, Keystroke, MouseButt
 use super::code_peek_diff::visible;
 use super::edits_rail::pill_look;
 use super::overview::{overview_visible, OverviewPage};
+use super::stage_page::undo::made_by;
 use super::stage_page::StagePage;
 use super::ArvineView;
 use crate::line_comments::is_bidi;
@@ -160,6 +161,24 @@ impl Messages {
         }
     }
 
+    /// The commit of this tab was undone: its message returns to an empty field, and the line
+    /// that told of it, "said", says so unless a newer commit has spoken.
+    pub(super) fn take_back(
+        &mut self,
+        tab: WorkspaceId,
+        said: &Option<Result<String, String>>,
+        message: &str,
+    ) {
+        let draft = self.tabs.entry(tab).or_default();
+        if draft.text.is_empty() {
+            draft.text = message.chars().take(MAX_MESSAGE).collect();
+        }
+        if draft.running.is_none() && draft.outcome == *said {
+            let line = "Commit taken back: its changes are staged again";
+            draft.outcome = Some(Ok(line.into()));
+        }
+    }
+
     pub(super) fn answer(&mut self, sent: &Sent, done: Result<Committed, String>) {
         let draft = self.tabs.entry(sent.tab).or_default();
         draft.running = None;
@@ -182,12 +201,17 @@ impl StagePage {
         cx.notify();
         cx.spawn(async move |view, cx| {
             let asked = sent.clone();
-            let done = cx
+            let (done, made) = cx
                 .background_executor()
-                .spawn(async move { commit(&asked.cwd, &asked.message) })
+                .spawn(async move {
+                    let done = commit(&asked.cwd, &asked.message);
+                    let made = done.as_ref().ok().and_then(|c| made_by(&asked.cwd, c));
+                    (done, made)
+                })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 this.page.committed(&sent, done);
+                this.page.offer_commit(&sent, made);
                 cx.notify();
             });
         })
