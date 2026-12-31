@@ -11,8 +11,8 @@ use arvine_mux::stage::{FileDiff, LineKind, Part, Seen};
 use arvine_mux::stage_list::{changed_files, Changed, ChangedFile, Kind};
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, Context, Div, MouseButton, MouseDownEvent,
-    PromptLevel, Stateful, Subscription, Window,
+    canvas, div, prelude::*, px, uniform_list, AnyElement, Context, Div, MouseButton,
+    MouseDownEvent, PromptLevel, Stateful, Subscription, Window,
 };
 
 use super::code_peek_diff::visible;
@@ -30,6 +30,10 @@ const MAX_COLS: usize = 1000;
 const ROW_H: f32 = 24.0;
 /// Rows of a file list before it scrolls.
 const LIST_ROWS: usize = 6;
+/// The heading of a file list.
+const HEAD_H: f32 = 20.0;
+/// Rows the diff keeps while a file is chosen.
+const DIFF_ROWS: f32 = 4.0;
 /// Characters of a path in a row, without and with its buttons.
 // shortcut: counts characters, not drawn width; measure the text if the drawer can be resized.
 const NAME: usize = 56;
@@ -447,6 +451,21 @@ pub fn cut_middle(text: &str, max: usize) -> String {
     format!("{head}…{tail}")
 }
 
+/// The heights of the two file lists, headings included, and of the diff, in "room". The diff
+/// keeps "diff_min": the lists give way first, equally, down to one row each. Below that the sum
+/// is larger than the room and the page scrolls. "fixed" is what other blocks between the
+/// lists and the diff take, their gaps included.
+fn split(room: f32, rows: [usize; 2], diff_min: f32, fixed: f32) -> ([f32; 2], f32) {
+    let list = |n: usize| HEAD_H + ROW_H * n as f32;
+    let least = rows.map(|n| list(n.min(1)));
+    let want = rows.map(|n| list(n.min(LIST_ROWS)) - list(n.min(1)));
+    let room = room - 2.0 * Space::XS - fixed;
+    let extra = (room - diff_min - least[0] - least[1]).max(0.0);
+    let first = want[0].min((extra / 2.0).max(extra - want[1]));
+    let lists = [least[0] + first, least[1] + want[1].min(extra - first)];
+    (lists, (room - lists[0] - lists[1]).max(diff_min))
+}
+
 /// One row of the diff: a hunk's header, or with "line" one of its lines.
 struct DiffRow {
     hunk: usize,
@@ -488,6 +507,8 @@ pub(super) struct StagePage {
     theme: Theme,
     page: Page,
     focus_gained: bool,
+    /// The height the last frame gave to the lists and the diff.
+    room: f32,
     watch: Option<Subscription>,
 }
 
@@ -498,6 +519,7 @@ impl StagePage {
             theme,
             page: Page::default(),
             focus_gained: false,
+            room: 0.0,
             watch: None,
         }
     }
@@ -659,7 +681,7 @@ impl StagePage {
         Some(row.into_any_element())
     }
 
-    fn file_list(&self, side: Side, cx: &mut Context<Self>) -> Div {
+    fn file_list(&self, side: Side, height: f32, cx: &mut Context<Self>) -> Div {
         let (title, id, total) = match side {
             Side::Staged => ("Staged", "stage-staged", self.page.lists.staged_total),
             Side::Unstaged => ("Unstaged", "stage-unstaged", self.page.lists.unstaged_total),
@@ -677,15 +699,18 @@ impl StagePage {
         });
         div()
             .flex_shrink_0()
+            .h(px(height))
             .flex()
             .flex_col()
+            .overflow_hidden()
             .child(
                 div()
+                    .h(px(HEAD_H))
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(self.theme.text_muted())
                     .child(heading),
             )
-            .child(uniform_list(id, count, draw).h(px(ROW_H * count.min(LIST_ROWS) as f32)))
+            .child(uniform_list(id, count, draw).h(px(height - HEAD_H)))
     }
 
     fn diff_row(&self, at: usize, row: &DiffRow, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -794,6 +819,7 @@ impl StagePage {
             .collect();
         let bar = div()
             .flex_shrink_0()
+            .h(px(ROW_H))
             .flex()
             .items_center()
             .gap(Space::xs())
@@ -818,6 +844,8 @@ impl Render for StagePage {
         }
         let t = self.theme;
         let page = div()
+            .id("stage-page")
+            .overflow_y_scroll()
             .flex_1()
             .min_h(px(0.))
             .flex()
@@ -837,11 +865,50 @@ impl Render for StagePage {
         if !self.page.read {
             return page.child("Reading...");
         }
-        page.children(self.page.note().map(line))
-            .child(self.file_list(Side::Staged, cx))
-            .child(self.file_list(Side::Unstaged, cx))
-            .children(self.marked_bar(cx))
-            .child(self.diff_area(cx))
+        let bar = self.marked_bar(cx);
+        let rows = [Side::Staged, Side::Unstaged].map(|side| side_of(&self.page.lists, side).len());
+        let diff_min = ROW_H * self.page.choice().map_or(1.0, |_| DIFF_ROWS);
+        let fixed = bar.as_ref().map_or(0.0, |_| ROW_H + Space::XS);
+        let ([staged, unstaged], diff) = split(self.room, rows, diff_min, fixed);
+        // The least height of the area below: what it takes with no room at all.
+        let (least, least_diff) = split(0.0, rows, diff_min, fixed);
+        let minimum = least[0] + least[1] + least_diff + fixed + 2.0 * Space::XS;
+        // Its own height does not depend on what is in it, so one more frame settles it.
+        let view = cx.entity();
+        let probe = canvas(
+            move |bounds, window, cx| {
+                let room = f32::from(bounds.size.height);
+                view.update(cx, |this, _| {
+                    if this.room != room {
+                        this.room = room;
+                        window.request_animation_frame();
+                    }
+                });
+            },
+            |_, _, _, _| (),
+        );
+        let area = div()
+            .relative()
+            .flex_1()
+            .min_h(px(minimum))
+            .flex()
+            .flex_col()
+            .gap(Space::xs())
+            .overflow_hidden()
+            .child(probe.absolute().size_full())
+            .child(self.file_list(Side::Staged, staged, cx))
+            .child(self.file_list(Side::Unstaged, unstaged, cx))
+            .children(bar)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(diff))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.diff_area(cx)),
+            );
+        page.children(self.page.note().map(line)).child(area)
     }
 }
 
@@ -1298,6 +1365,88 @@ mod tests {
         }
         pick(&mut page, Side::Unstaged, "big");
         act(&mut page, Act::Stage, Target::File).expect("the whole file still moves");
+    }
+
+    #[test]
+    fn heights_give_the_diff_its_rows_and_shrink_the_lists_first() {
+        // Room, rows of both lists, least diff, fixed blocks; then both lists and the diff.
+        for (room, rows, diff_min, fixed, lists, diff) in [
+            (0.0, [6, 6], 96.0, 0.0, [44.0, 44.0], 96.0),
+            (192.0, [6, 6], 96.0, 0.0, [44.0, 44.0], 96.0),
+            (193.0, [6, 6], 96.0, 0.0, [44.5, 44.5], 96.0),
+            (292.0, [6, 6], 96.0, 0.0, [94.0, 94.0], 96.0),
+            (392.0, [6, 6], 96.0, 0.0, [144.0, 144.0], 96.0),
+            (432.0, [6, 6], 96.0, 0.0, [164.0, 164.0], 96.0),
+            (1000.0, [6, 6], 96.0, 0.0, [164.0, 164.0], 664.0),
+            (432.0, [500, 500], 96.0, 0.0, [164.0, 164.0], 96.0),
+            (0.0, [0, 0], 96.0, 0.0, [20.0, 20.0], 96.0),
+            (500.0, [0, 0], 96.0, 0.0, [20.0, 20.0], 356.0 + 96.0),
+            (300.0, [1, 6], 96.0, 0.0, [44.0, 152.0], 96.0),
+            (300.0, [6, 1], 96.0, 0.0, [152.0, 44.0], 96.0),
+            (150.0, [0, 3], 96.0, 0.0, [20.0, 44.0], 96.0),
+            (180.0, [0, 3], 96.0, 0.0, [20.0, 56.0], 96.0),
+            (320.0, [3, 6], 96.0, 0.0, [92.0, 124.0], 96.0),
+            (420.0, [6, 6], 96.0, 28.0, [144.0, 144.0], 96.0),
+            (492.0, [6, 6], 96.0, 60.0, [164.0, 164.0], 96.0),
+            (360.0, [6, 6], 24.0, 0.0, [164.0, 164.0], 24.0),
+            (-50.0, [1, 1], 96.0, 0.0, [44.0, 44.0], 96.0),
+            (f32::NAN, [1, 1], 96.0, 0.0, [44.0, 44.0], 96.0),
+        ] {
+            let got = split(room, rows, diff_min, fixed);
+            assert_eq!(got, (lists, diff), "{room} {rows:?} {diff_min} {fixed}");
+        }
+    }
+
+    #[test]
+    fn heights_fill_the_room_and_never_shrink_as_it_grows() {
+        let counts = [0, 1, 3, 6, usize::MAX];
+        let mut ran = 0;
+        for rows in counts.iter().flat_map(|&a| counts.map(|b| [a, b])) {
+            let least = rows.map(|n| if n == 0 { 20.0 } else { 44.0 });
+            let natural = rows.map(|n| 20.0 + 24.0 * n.min(6) as f32);
+            for (diff_min, fixed) in [(24.0, 0.0), (96.0, 0.0), (96.0, 28.0), (96.0, 60.0)] {
+                let minimum = least[0] + least[1] + 8.0 + fixed + diff_min;
+                let mut before = ([0.0f32; 2], 0.0f32);
+                for room in 0..2000 {
+                    let room = room as f32;
+                    let (lists, diff) = split(room, rows, diff_min, fixed);
+                    let at = format!("{room} {rows:?} {diff_min} {fixed}");
+                    let used = lists[0] + lists[1] + diff + 8.0 + fixed;
+                    assert!((used - room.max(minimum)).abs() < 0.01, "{at}: {used}");
+                    let both = lists.iter().zip(before.0).zip(least.iter().zip(&natural));
+                    for ((&now, was), (&low, &high)) in both {
+                        assert!(now >= low && now <= high && now >= was, "{at}");
+                    }
+                    assert_eq!(
+                        lists,
+                        shared_by_hand(room - 8.0 - fixed - diff_min, rows),
+                        "{at}"
+                    );
+                    ran += 1;
+                    assert!(diff >= diff_min && diff >= before.1, "{at}");
+                    assert!(diff == diff_min || lists == natural, "{at}");
+                    before = (lists, diff);
+                }
+            }
+        }
+        assert_eq!(ran, 5 * 5 * 4 * 2000);
+    }
+
+    /// The same sharing done the slow way: half a pixel to the list that has got less.
+    fn shared_by_hand(room: f32, rows: [usize; 2]) -> [f32; 2] {
+        let natural = rows.map(|n| 20.0 + 24.0 * n.min(6) as f32);
+        let least = rows.map(|n| if n == 0 { 20.0 } else { 44.0 });
+        let [mut a, mut b] = least;
+        let mut left = room - a - b;
+        while left >= 0.5 && (a < natural[0] || b < natural[1]) {
+            if a < natural[0] && (b >= natural[1] || a - least[0] <= b - least[1]) {
+                a += 0.5;
+            } else {
+                b += 0.5;
+            }
+            left -= 0.5;
+        }
+        [a, b]
     }
 
     #[test]
