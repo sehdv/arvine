@@ -161,6 +161,8 @@ pub(super) struct CodePeekState {
     pub reason: Option<(String, String)>,
     /// Last error or result, shown above the diff.
     pub status: Option<String>,
+    /// A status that another review must not clear.
+    pub notice: Option<String>,
     /// Diffs of the shown review; `None` while loading.
     pub diff: Option<Result<Loaded, String>>,
     /// Line comments of held reviews, by review id and file path.
@@ -170,7 +172,10 @@ pub(super) struct CodePeekState {
 impl CodePeekState {
     /// Shows `review` with its first file and asks for its diffs.
     pub fn open(&mut self, review: &PendingReview) -> Job {
+        let status = self.status.take();
         *self = Self {
+            status: status.filter(|s| self.notice.as_ref() == Some(s)),
+            notice: self.notice.take(),
             held: std::mem::take(&mut self.held),
             review_id: Some(review.id),
             selected: review.files.first().map(|f| f.path.clone()),
