@@ -5,6 +5,7 @@ mod code_peek;
 mod code_peek_diff;
 mod code_peek_view;
 mod comment_messages;
+pub mod commits;
 pub mod cwd;
 mod diff_view;
 mod edits;
@@ -99,6 +100,7 @@ pub(super) struct ArvineView {
     pub(super) overview_page: overview::OverviewPage,
     pub(super) overview_expanded: HashSet<overview::Section>,
     pr_diffs: pr_diffs::PrDiffs,
+    commits: commits::Commits,
     pub(super) feed_filter: Option<u64>,
     pub(super) selected_diff_file: Option<String>,
     pub(super) diff_tab: diff_view::DiffTab,
@@ -263,6 +265,7 @@ impl ArvineView {
             overview_page: overview::OverviewPage::Home,
             overview_expanded: HashSet::new(),
             pr_diffs: Default::default(),
+            commits: Default::default(),
             feed_filter: None,
             selected_diff_file: None,
             diff_tab: diff_view::DiffTab::default(),
@@ -480,6 +483,7 @@ impl ArvineView {
                 self.git_last = Some((id, now));
                 self.git_focus_gained = false;
                 dirty |= self.pr_diffs.retry_failed();
+                dirty |= overview::overview_visible(self.overview_mode, self.overview_hover);
                 self.refresh_pane_diffs(mgr.workspace(id));
                 let bg_mgr = Arc::clone(&self.manager);
                 let git_gen = Arc::clone(&self.git_gen);
@@ -1256,6 +1260,7 @@ impl Render for ArvineView {
         self.reveal_focus(active_ws.as_ref(), window);
         self.sync_pr_diffs(active_ws.as_ref(), cx);
         self.sync_find_bar(cx);
+        self.sync_commits(active_ws.as_ref(), cx);
         let peek = self.wiring.tab.shown();
         let lit = active_ws_id.filter(|_| !peek);
         self.eye_settle(cx);
