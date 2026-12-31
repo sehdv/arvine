@@ -12,8 +12,8 @@ use arvine_mux::stage::{FileDiff, LineKind, Part, Seen};
 use arvine_mux::stage_list::{changed_files, Changed, ChangedFile, Kind};
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, Context, Div, MouseButton, MouseDownEvent,
-    PromptLevel, ScrollHandle, Stateful, Subscription, Window,
+    canvas, div, prelude::*, px, uniform_list, AnyElement, Context, Div, Entity, MouseButton,
+    MouseDownEvent, PromptLevel, ScrollHandle, Stateful, Subscription, Window,
 };
 
 use super::code_peek_diff::visible;
@@ -32,6 +32,10 @@ const MAX_COLS: usize = 1000;
 const ROW_H: f32 = 24.0;
 /// Rows of a file list before it scrolls.
 const LIST_ROWS: usize = 6;
+/// The heading of a file list.
+const HEAD_H: f32 = 20.0;
+/// Rows the diff keeps while a file is chosen.
+const DIFF_ROWS: f32 = 4.0;
 /// Characters of a path in a row, without and with its buttons.
 // shortcut: counts characters, not drawn width; measure the text if the drawer can be resized.
 const NAME: usize = 56;
@@ -491,6 +495,53 @@ pub fn cut_middle(text: &str, max: usize) -> String {
     format!("{head}…{tail}")
 }
 
+/// The heights of the two file lists, headings included, and of the diff, in "room". The diff
+/// keeps "diff_min": the lists give way first, equally, down to one row each. Below that the sum
+/// is larger than the room and the page scrolls. "fixed" is what other blocks between the
+/// lists and the diff take, their gaps included.
+fn split(room: f32, rows: [usize; 2], diff_min: f32, fixed: f32) -> ([f32; 2], f32) {
+    let list = |n: usize| HEAD_H + ROW_H * n as f32;
+    let least = rows.map(|n| list(n.min(1)));
+    let want = rows.map(|n| list(n.min(LIST_ROWS)) - list(n.min(1)));
+    let room = room - 2.0 * Space::XS - fixed;
+    let extra = (room - diff_min - least[0] - least[1]).max(0.0);
+    let first = want[0].min((extra / 2.0).max(extra - want[1]));
+    let lists = [least[0] + first, least[1] + want[1].min(extra - first)];
+    (lists, (room - lists[0] - lists[1]).max(diff_min))
+}
+
+/// What the blocks between the lists and the diff take, their gaps included: the commit block
+/// and the bar of the marked lines.
+fn fixed_height(commit: f32, marked: bool) -> f32 {
+    let block = |height: f32| {
+        if height > 0.0 {
+            height + Space::XS
+        } else {
+            0.0
+        }
+    };
+    block(commit) + block(if marked { ROW_H } else { 0.0 })
+}
+
+/// Fills its parent and keeps the parent's height in "kept". That height must not depend on
+/// "kept", so one more frame settles it.
+fn probe(view: Entity<StagePage>, kept: fn(&mut StagePage) -> &mut f32) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            let height = f32::from(bounds.size.height);
+            view.update(cx, |this, _| {
+                if *kept(this) != height {
+                    *kept(this) = height;
+                    window.request_animation_frame();
+                }
+            });
+        },
+        |_, _, _, _| (),
+    )
+    .absolute()
+    .size_full()
+}
+
 /// One row of the diff: a hunk's header, or with "line" one of its lines.
 struct DiffRow {
     hunk: usize,
@@ -533,6 +584,10 @@ pub(super) struct StagePage {
     pub(super) page: Page,
     pub(super) message_scroll: ScrollHandle,
     focus_gained: bool,
+    /// The height the last frame gave to the lists and the diff.
+    room: f32,
+    /// The height the last frame gave to the commit field, its button and its answer.
+    commit: f32,
     watch: Option<Subscription>,
 }
 
@@ -544,6 +599,8 @@ impl StagePage {
             page: Page::default(),
             message_scroll: ScrollHandle::new(),
             focus_gained: false,
+            room: 0.0,
+            commit: 0.0,
             watch: None,
         }
     }
@@ -705,7 +762,7 @@ impl StagePage {
         Some(row.into_any_element())
     }
 
-    fn file_list(&self, side: Side, cx: &mut Context<Self>) -> Div {
+    fn file_list(&self, side: Side, height: f32, cx: &mut Context<Self>) -> Div {
         let (title, id, total) = match side {
             Side::Staged => ("Staged", "stage-staged", self.page.lists.staged_total),
             Side::Unstaged => ("Unstaged", "stage-unstaged", self.page.lists.unstaged_total),
@@ -723,15 +780,18 @@ impl StagePage {
         });
         div()
             .flex_shrink_0()
+            .h(px(height))
             .flex()
             .flex_col()
+            .overflow_hidden()
             .child(
                 div()
+                    .h(px(HEAD_H))
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(self.theme.text_muted())
                     .child(heading),
             )
-            .child(uniform_list(id, count, draw).h(px(ROW_H * count.min(LIST_ROWS) as f32)))
+            .child(uniform_list(id, count, draw).h(px(height - HEAD_H)))
     }
 
     fn diff_row(&self, at: usize, row: &DiffRow, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -840,6 +900,7 @@ impl StagePage {
             .collect();
         let bar = div()
             .flex_shrink_0()
+            .h(px(ROW_H))
             .flex()
             .items_center()
             .gap(Space::xs())
@@ -864,6 +925,8 @@ impl Render for StagePage {
         }
         let t = self.theme;
         let page = div()
+            .id("stage-page")
+            .overflow_y_scroll()
             .flex_1()
             .min_h(px(0.))
             .flex()
@@ -885,12 +948,42 @@ impl Render for StagePage {
             let page = page.child("Reading...");
             return page.children(self.commit_area(t, cx));
         }
-        page.children(self.page.note().map(line))
-            .child(self.file_list(Side::Staged, cx))
-            .child(self.file_list(Side::Unstaged, cx))
-            .children(self.commit_area(t, cx))
-            .children(self.marked_bar(cx))
-            .child(self.diff_area(cx))
+        let bar = self.marked_bar(cx);
+        let rows = [Side::Staged, Side::Unstaged].map(|side| side_of(&self.page.lists, side).len());
+        let diff_min = ROW_H * self.page.choice().map_or(1.0, |_| DIFF_ROWS);
+        let fixed = fixed_height(self.commit, bar.is_some());
+        let ([staged, unstaged], diff) = split(self.room, rows, diff_min, fixed);
+        // The least height of the area below: what it takes with no room at all.
+        let (least, least_diff) = split(0.0, rows, diff_min, fixed);
+        let minimum = least[0] + least[1] + least_diff + fixed + 2.0 * Space::XS;
+        let commit = self.commit_area(t, cx).map(|commit| {
+            let height = probe(cx.entity(), |this| &mut this.commit);
+            div().relative().flex_shrink_0().child(commit).child(height)
+        });
+        let room = probe(cx.entity(), |this| &mut this.room);
+        let area = div()
+            .relative()
+            .flex_1()
+            .min_h(px(minimum))
+            .flex()
+            .flex_col()
+            .gap(Space::xs())
+            .overflow_hidden()
+            .child(room)
+            .child(self.file_list(Side::Staged, staged, cx))
+            .child(self.file_list(Side::Unstaged, unstaged, cx))
+            .children(commit)
+            .children(bar)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(diff))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.diff_area(cx)),
+            );
+        page.children(self.page.note().map(line)).child(area)
     }
 }
 
@@ -945,438 +1038,6 @@ impl ArvineView {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn put(dir: &Path, name: &str, text: &str) {
-        std::fs::write(dir.join(name), text).expect("write");
-    }
-
-    fn got(dir: &Path, name: &str) -> String {
-        std::fs::read_to_string(dir.join(name)).expect("read")
-    }
-
-    /// Lines 1 to 30, with the named ones changed.
-    fn numbered(changed: &[usize]) -> String {
-        let line = |i| match changed.contains(&i) {
-            true => format!("new {i}\n"),
-            false => format!("{i}\n"),
-        };
-        (1..=30).map(line).collect()
-    }
-
-    /// "a" has changes in two places, "b" and "c" one each, "d" is untracked.
-    fn repo() -> tempfile::TempDir {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dir = tmp.path();
-        git(dir, &["init", "-q"]);
-        git(dir, &["config", "core.autocrlf", "false"]);
-        for name in ["a", "b", "c"] {
-            put(dir, name, &numbered(&[]));
-        }
-        git(dir, &["add", "."]);
-        git(dir, &["commit", "-qm", "base"]);
-        put(dir, "a", &numbered(&[2, 4, 20]));
-        put(dir, "b", &numbered(&[5]));
-        put(dir, "c", &numbered(&[6]));
-        put(dir, "d", "one\ntwo\n");
-        tmp
-    }
-
-    fn read(page: &mut Page) {
-        let (number, cwd, before, choice) = page.start_load(Instant::now()).expect("a place");
-        assert!(page.loaded(number, load(&cwd, &before, choice)));
-    }
-
-    fn open(dir: &Path) -> Page {
-        let mut page = Page::default();
-        page.go(Some((1, dir.to_path_buf())));
-        read(&mut page);
-        page
-    }
-
-    fn choice(side: Side, path: &str) -> Choice {
-        Choice {
-            side,
-            path: path.into(),
-        }
-    }
-
-    fn pick(page: &mut Page, side: Side, path: &str) {
-        page.choose(choice(side, path));
-        read(page);
-    }
-
-    fn act(page: &mut Page, act: Act, target: Target) -> Result<(), String> {
-        let job = page.press(act, target).expect("offered");
-        let done = run(&job);
-        assert!(page.acted(job.number, done.clone()));
-        read(page);
-        done
-    }
-
-    fn lists(staged: &[&str], unstaged: &[&str]) -> Changed {
-        let files = |names: &[&str]| {
-            let file = |n: &&str| ChangedFile {
-                path: n.to_string(),
-                old_path: None,
-                kind: Kind::Modified,
-            };
-            names.iter().map(file).collect::<Vec<_>>()
-        };
-        Changed {
-            staged: files(staged),
-            unstaged: files(unstaged),
-            staged_total: staged.len(),
-            unstaged_total: unstaged.len(),
-        }
-    }
-
-    #[test]
-    fn the_choice_stays_or_goes_to_its_neighbour() {
-        use Side::{Staged as S, Unstaged as U};
-        let old = lists(&["s"], &["a", "b", "c"]);
-        type Case<'a> = (
-            Option<(Side, &'a str)>,
-            &'a [&'a str],
-            &'a [&'a str],
-            Option<(Side, &'a str)>,
-        );
-        let cases: [Case; 10] = [
-            (None, &["s"], &["a"], Some((U, "a"))),
-            (None, &["s"], &[], Some((S, "s"))),
-            (None, &[], &[], None),
-            (Some((U, "b")), &["s"], &["a", "b", "c"], Some((U, "b"))),
-            (Some((U, "b")), &["b"], &["a", "c"], Some((U, "c"))),
-            (Some((U, "c")), &["c"], &["a", "b"], Some((U, "b"))),
-            (Some((U, "a")), &[], &["c"], Some((U, "c"))),
-            (Some((U, "a")), &["a", "s"], &[], Some((S, "a"))),
-            (Some((S, "s")), &[], &["s"], Some((U, "s"))),
-            (Some((U, "a")), &[], &[], None),
-        ];
-        for (before, staged, unstaged, want) in cases {
-            let to = |c: Option<(Side, &str)>| c.map(|(side, path)| choice(side, path));
-            let new = lists(staged, unstaged);
-            let next = next_choice(&old, &new, to(before).as_ref());
-            assert_eq!(next, to(want), "{before:?} {staged:?} {unstaged:?}");
-        }
-    }
-
-    #[test]
-    fn what_each_row_offers() {
-        use Act::{Discard, Stage, Unstage};
-        use Kind::*;
-        for kind in [Added, Deleted, Modified, Renamed, TypeChanged, Untracked] {
-            for whole in [true, false] {
-                assert_eq!(offered(Side::Staged, kind, whole), [Unstage]);
-                let want: &[Act] = match (kind, whole) {
-                    (Added, _) | (Untracked, false) => &[Stage],
-                    _ => &[Stage, Discard],
-                };
-                assert_eq!(
-                    offered(Side::Unstaged, kind, whole),
-                    want,
-                    "{kind:?} {whole}"
-                );
-            }
-        }
-        for side in [Side::Staged, Side::Unstaged] {
-            assert!(offered(side, Conflicted, true).is_empty());
-        }
-    }
-
-    #[test]
-    fn marks_take_changed_lines_of_one_hunk() {
-        let tmp = repo();
-        let mut page = open(tmp.path());
-        // Hunk 0 is "1 -2 +new2 3 -4 +new4 5 6 7": changed at 1, 2, 4 and 5.
-        type Click = (usize, usize, bool);
-        type Marking = (&'static [Click], usize, &'static [usize]);
-        let cases: [Marking; 9] = [
-            (&[(0, 1, false)], 0, &[1]),
-            (&[(0, 1, false), (0, 1, false)], 0, &[]),
-            (&[(0, 1, false), (0, 5, true)], 0, &[1, 2, 4, 5]),
-            (&[(0, 5, false), (0, 0, true)], 0, &[1, 2, 4, 5]),
-            (&[(0, 4, false), (0, 6, true)], 0, &[4, 5]),
-            (&[(0, 0, false)], 0, &[]),
-            (&[(0, 3, true)], 0, &[]),
-            (&[(0, 1, false), (1, 3, true)], 1, &[3]),
-            (&[(0, 1, false), (7, 1, false), (0, 99, false)], 0, &[1]),
-        ];
-        for (clicks, hunk, lines) in cases {
-            pick(&mut page, Side::Unstaged, "b");
-            pick(&mut page, Side::Unstaged, "a");
-            for &(h, l, shift) in clicks {
-                page.mark(h, l, shift);
-            }
-            let (got_hunk, got) = page.marks();
-            let got: Vec<usize> = got.iter().copied().collect();
-            assert_eq!(got, lines, "{clicks:?}");
-            if !lines.is_empty() {
-                assert_eq!(got_hunk, hunk, "{clicks:?}");
-            }
-        }
-        page.mark(0, 2, false);
-        read(&mut page);
-        assert_eq!(page.marks().1.len(), 1, "an unchanged diff keeps the marks");
-        put(tmp.path(), "a", &numbered(&[2, 4]));
-        read(&mut page);
-        assert!(page.marks().1.is_empty(), "a changed diff drops them");
-    }
-
-    #[test]
-    fn late_answers_are_thrown_away() {
-        let (one, two) = (repo(), repo());
-        let at = |id, dir: &tempfile::TempDir| Some((id, dir.path().to_path_buf()));
-        type Change = Box<dyn Fn(&mut Page)>;
-        type Named = (&'static str, Change);
-        let changes: [Named; 4] = [
-            (
-                "tab",
-                Box::new(move |p| p.go(Some((2, PathBuf::from("x"))))),
-            ),
-            ("folder", Box::new(|p| p.go(Some((1, PathBuf::from("y")))))),
-            (
-                "choice",
-                Box::new(|p| p.choose(choice(Side::Unstaged, "c"))),
-            ),
-            (
-                "newer load",
-                Box::new(|p| drop(p.start_load(Instant::now()))),
-            ),
-        ];
-        for (what, change) in changes {
-            let mut page = Page::default();
-            page.go(at(1, &one));
-            let (number, cwd, before, choice) = page.start_load(Instant::now()).expect("place");
-            change(&mut page);
-            assert!(!page.loaded(number, load(&cwd, &before, choice)), "{what}");
-            assert!(page.diff().is_none(), "{what}");
-        }
-        // There and back again.
-        let mut page = Page::default();
-        page.go(at(1, &one));
-        let (number, cwd, before, chosen) = page.start_load(Instant::now()).expect("place");
-        page.go(at(2, &two));
-        page.go(at(1, &one));
-        assert!(!page.loaded(number, load(&cwd, &before, chosen)));
-    }
-
-    #[test]
-    fn a_second_click_does_nothing_until_the_page_is_read_again() {
-        let tmp = repo();
-        let mut page = open(tmp.path());
-        let job = page.press(Act::Stage, Target::File).expect("first click");
-        let inert = |page: &mut Page| {
-            assert!(page.press(Act::Stage, Target::File).is_none());
-            assert!(page.press(Act::Discard, Target::Hunk(0)).is_none());
-        };
-        inert(&mut page);
-        page.choose(choice(Side::Unstaged, "c"));
-        assert_eq!(page.choice(), Some(&choice(Side::Unstaged, "a")));
-        assert!(
-            !page.due(true, Instant::now()),
-            "nothing is read while acting"
-        );
-        assert!(page.acted(job.number, run(&job)));
-        inert(&mut page);
-        assert!(page.due(false, Instant::now()));
-        read(&mut page);
-        assert!(page.press(Act::Stage, Target::File).is_some());
-    }
-
-    #[test]
-    fn only_discard_asks_and_a_late_yes_is_dropped() {
-        let tmp = repo();
-        let dir = tmp.path();
-        let mut page = open(dir);
-        page.mark(0, 1, false);
-        page.mark(0, 2, true);
-        let cases = [
-            (Target::File, "all"),
-            (Target::Hunk(1), "2 changed lines"),
-            (Target::Marked, "2 marked lines"),
-        ];
-        for (target, lost) in cases {
-            let job = page.press(Act::Discard, target).expect("offered");
-            let question = job.question.clone().expect("asks");
-            assert!(
-                question.contains(lost) && question.contains(" a"),
-                "{question}"
-            );
-            page.cancel(job.number);
-            read(&mut page);
-            page.mark(0, 1, false);
-            page.mark(0, 1, false);
-            page.mark(0, 1, false);
-            page.mark(0, 2, true);
-        }
-        assert_eq!(got(dir, "a"), numbered(&[2, 4, 20]));
-        let job = page.press(Act::Stage, Target::File).expect("offered");
-        assert_eq!(job.question, None);
-        page.cancel(job.number);
-        read(&mut page);
-        let job = page.press(Act::Discard, Target::File).expect("offered");
-        page.go(Some((2, dir.to_path_buf())));
-        assert!(!page.current(job.number));
-        pick(&mut page, Side::Unstaged, "d");
-        let job = page.press(Act::Discard, Target::File).expect("offered");
-        assert!(job.question.is_some_and(|q| q.starts_with("Delete")));
-        assert!(page.press(Act::Discard, Target::Hunk(0)).is_none());
-    }
-
-    #[test]
-    fn stage_unstage_and_discard_in_a_real_repository() {
-        let tmp = repo();
-        let dir = tmp.path();
-        let index = |path: &str| {
-            let diff = arvine_mux::stage::staged(dir, path).expect("staged");
-            let lines = diff.hunks.iter().flat_map(|h| &h.lines);
-            let added = lines.filter(|l| l.kind == LineKind::Added);
-            added.map(|l| l.text.clone()).collect::<Vec<_>>()
-        };
-        let mut page = open(dir);
-        page.mark(0, 2, false);
-        act(&mut page, Act::Stage, Target::Marked).expect("lines");
-        assert_eq!(index("a"), ["new 2"]);
-        act(&mut page, Act::Stage, Target::Hunk(1)).expect("hunk");
-        assert_eq!(index("a"), ["new 2", "new 20"]);
-        act(&mut page, Act::Stage, Target::File).expect("file");
-        assert_eq!(index("a"), ["new 2", "new 4", "new 20"]);
-        assert_eq!(
-            page.choice(),
-            Some(&choice(Side::Unstaged, "b")),
-            "the neighbour"
-        );
-
-        pick(&mut page, Side::Staged, "a");
-        act(&mut page, Act::Unstage, Target::Hunk(1)).expect("hunk");
-        assert_eq!(index("a"), ["new 2", "new 4"]);
-        act(&mut page, Act::Unstage, Target::File).expect("file");
-        assert!(index("a").is_empty());
-
-        pick(&mut page, Side::Unstaged, "a");
-        page.mark(0, 1, false);
-        page.mark(0, 2, true);
-        act(&mut page, Act::Discard, Target::Marked).expect("lines");
-        assert_eq!(got(dir, "a"), numbered(&[4, 20]));
-        act(&mut page, Act::Discard, Target::Hunk(1)).expect("hunk");
-        assert_eq!(got(dir, "a"), numbered(&[4]));
-
-        // The file changes after it was shown.
-        put(dir, "a", &numbered(&[4, 9]));
-        assert!(act(&mut page, Act::Discard, Target::File).is_err());
-        assert!(page.note().is_some());
-        assert_eq!(got(dir, "a"), numbered(&[4, 9]));
-        act(&mut page, Act::Discard, Target::File).expect("file");
-        assert_eq!(got(dir, "a"), numbered(&[]));
-        assert_eq!(page.note(), None);
-        pick(&mut page, Side::Unstaged, "d");
-        act(&mut page, Act::Discard, Target::File).expect("untracked");
-        assert!(!dir.join("d").exists());
-    }
-
-    #[test]
-    fn when_the_page_reads_again() {
-        let now = Instant::now();
-        let later = |s| now + std::time::Duration::from_secs(s);
-        let mut page = Page::default();
-        assert!(!page.due(true, now), "no tab");
-        page.go(Some((1, PathBuf::from("x"))));
-        assert!(page.due(false, now));
-        let (number, ..) = page.start_load(now).expect("place");
-        assert!(!page.due(true, later(60)), "one load at a time");
-        let failed = Loaded {
-            lists: Err("no repository".into()),
-            choice: None,
-            diff: None,
-        };
-        assert!(page.loaded(number, failed));
-        assert_eq!(page.error(), Some("no repository"));
-        for (focus, seconds, want) in [(false, 1, false), (true, 1, true), (false, 30, true)] {
-            assert_eq!(page.due(focus, later(seconds)), want, "{focus} {seconds}");
-        }
-        page.go(Some((1, PathBuf::from("y"))));
-        assert!(page.due(false, now), "another folder");
-    }
-
-    #[test]
-    fn files_that_cannot_be_shown_say_why() {
-        let tmp = repo();
-        let dir = tmp.path();
-        std::fs::write(dir.join("bin"), [0u8, 1, 2]).expect("write");
-        put(dir, "big", &"x\n".repeat(MAX_LINES + 1));
-        put(dir, "fits", &"x\n".repeat(MAX_LINES));
-        put(dir, "empty", "");
-        let mut page = open(dir);
-        for (path, shown) in [
-            ("bin", false),
-            ("big", false),
-            ("fits", true),
-            ("empty", false),
-            ("a", true),
-        ] {
-            pick(&mut page, Side::Unstaged, path);
-            let diff = page.diff().and_then(|d| d.as_ref().ok()).expect(path);
-            assert_eq!(unshown(diff).is_none(), shown, "{path}");
-            if !shown {
-                assert!(page.press(Act::Stage, Target::Hunk(0)).is_none(), "{path}");
-            }
-        }
-        pick(&mut page, Side::Unstaged, "big");
-        act(&mut page, Act::Stage, Target::File).expect("the whole file still moves");
-    }
-
-    #[test]
-    fn names_are_cut_in_the_middle() {
-        let cases = [
-            ("short", 8, "short"),
-            ("exactly8", 8, "exactly8"),
-            ("src/very/long/name.rs", 9, "src/…e.rs"),
-            ("äöüäöüäöü", 5, "äö…öü"),
-            ("abc", 1, "…"),
-            ("abc", 0, ""),
-        ];
-        for (text, max, want) in cases {
-            assert_eq!(cut_middle(text, max), want);
-        }
-    }
-
-    #[test]
-    fn rows_number_both_sides() {
-        let tmp = repo();
-        let page = open(tmp.path());
-        let diff = page.diff().and_then(|d| d.as_ref().ok()).expect("diff");
-        let rows = rows(diff);
-        let lines: usize = diff.hunks.iter().map(|h| h.lines.len()).sum();
-        assert_eq!(rows.len(), diff.hunks.len() + lines);
-        assert_eq!(rows[0].line, None);
-        let numbers: Vec<_> = rows[1..4].iter().map(|r| (r.old, r.new)).collect();
-        assert_eq!(
-            numbers,
-            [(Some(1), Some(1)), (Some(2), None), (None, Some(2))]
-        );
-    }
-}
+mod selfcheck_stage_heights;
+#[cfg(test)]
+mod tests;
