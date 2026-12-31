@@ -6,6 +6,7 @@
 mod jobs;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,8 @@ use arvine_mux::edits::{Archive, Cleared, EditContext, EditEntry, EditError, Fin
 use arvine_mux::file_tree::{tree_rows, FileStatus, NodeKind, TreeFile, TreeRow};
 use arvine_mux::text_diff::FileDiff;
 
-use crate::line_comments::{message, LineComments, Side};
+use crate::comment_store::{Holder, Saved};
+use crate::line_comments::{message, Comment, LineComments, Side};
 
 pub(crate) use jobs::root_names;
 pub use jobs::{run, Done, Job, Loaded, Seen};
@@ -42,8 +44,71 @@ pub struct Message {
 #[derive(Debug)]
 struct Noted {
     name: String,
+    /// Root of its repository.
+    repo: PathBuf,
     wrote: Option<Wrote>,
     comments: LineComments,
+    /// The comments that came back, with their line as saved and their text as added.
+    // shortcut: one rewritten word for word after a delete takes the old time, keep it on
+    // the comment itself if that matters.
+    taken: Vec<Saved>,
+}
+
+impl Noted {
+    fn new(file: &File) -> Self {
+        Self {
+            name: file.path.clone(),
+            repo: file.item.root.clone(),
+            wrote: file.item.wrote.clone(),
+            comments: LineComments::default(),
+            taken: Vec::new(),
+        }
+    }
+
+    /// The comments as they would be saved now, the open input included.
+    fn unsent(&self) -> Vec<Saved> {
+        let finished = |comment: &Comment| {
+            let mut one = LineComments::default();
+            one.add(comment.clone(), 0);
+            one.take().pop()
+        };
+        let mut list = self.comments.list().to_vec();
+        if let Some((at, typed)) = self.comments.draft() {
+            // An emptied input has not removed its comment yet.
+            match (at, finished(typed)) {
+                (Some(at), Some(typed)) => list[at] = typed,
+                (None, Some(typed)) => list.push(typed),
+                (_, None) => {}
+            }
+        }
+        // Equal comments can have different times, so the one on its saved line comes first.
+        let mut taken: Vec<&Saved> = self.taken.iter().collect();
+        let mut saved_at = vec![0; list.len()];
+        for on_its_line in [true, false] {
+            for (c, at) in list.iter().zip(&mut saved_at).filter(|(_, at)| **at == 0) {
+                let its = |t: &&Saved| {
+                    (t.side, &t.quoted, &t.text) == (c.side, &c.quoted, &c.text)
+                        && (!on_its_line || t.line == c.line)
+                };
+                if let Some(found) = taken.iter().position(its) {
+                    *at = taken.remove(found).saved_at;
+                }
+            }
+        }
+        list.into_iter()
+            .zip(saved_at)
+            .map(|(c, saved_at)| Saved {
+                holder: Holder::Edit,
+                repo: self.repo.clone(),
+                file: self.name.clone(),
+                side: c.side,
+                line: c.line,
+                text: c.text,
+                quoted: c.quoted,
+                saved_at,
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -236,6 +301,8 @@ pub struct EditReview {
     counts: HashMap<String, Counts>,
     /// Line comments by entry id.
     comments: HashMap<String, Noted>,
+    /// Comments that came back and whose file is not pending.
+    waiting: Vec<Saved>,
     /// Messages not yet taken for delivery.
     messages: Vec<Message>,
     /// A writer from before this may name a pane of an earlier run.
@@ -275,16 +342,90 @@ impl EditReview {
         self.comments(id).map_or(0, LineComments::count)
     }
 
+    /// Every comment that was not sent yet, sorted by repository, file and line.
+    pub fn unsent(&self) -> Vec<Saved> {
+        let mut all = self.waiting.clone();
+        all.extend(self.comments.values().flat_map(Noted::unsent));
+        all.sort_by(|a, b| {
+            let key = |s: &Saved| (s.line, s.side == Side::New, s.saved_at);
+            (&a.repo, &a.file, key(a), &a.text).cmp(&(&b.repo, &b.file, key(b), &b.text))
+        });
+        all
+    }
+
+    /// Puts saved comments of this screen back. One whose file is not pending waits for it.
+    pub fn take_back(&mut self, list: Vec<Saved>) {
+        for saved in list.into_iter().filter(|s| s.holder == Holder::Edit) {
+            let there = |w: &Saved| {
+                let at = Saved {
+                    saved_at: saved.saved_at,
+                    ..w.clone()
+                };
+                at == saved
+            };
+            if !self.waiting.iter().any(there) {
+                self.waiting.push(saved);
+            }
+        }
+        self.restore();
+    }
+
+    /// Moves the waiting comments whose file is pending to it.
+    fn restore(&mut self) {
+        // How many comments each file had before this call: only those can be the same as
+        // one that comes back, two that come back together are two.
+        let mut had = HashMap::new();
+        for saved in std::mem::take(&mut self.waiting) {
+            let here = |f: &&File| f.item.root == saved.repo && f.path == saved.file;
+            let Some(file) = self.pending.iter().find(here) else {
+                self.waiting.push(saved);
+                continue;
+            };
+            let mut one = LineComments::default();
+            let comment = Comment {
+                side: saved.side,
+                line: saved.line,
+                quoted: saved.quoted.clone(),
+                text: saved.text.clone(),
+                lost: false,
+            };
+            one.add(comment, 0);
+            let Some(text) = one.list().first().map(|c| c.text.clone()) else {
+                continue;
+            };
+            let came = Saved { text, ..saved };
+            let noted = self.comments.entry(file.item.id.clone());
+            let noted = noted.or_insert_with(|| Noted::new(file));
+            // Taken before: it may have moved since, or be deleted.
+            let before = |t: &Saved| {
+                (t.side, t.line, &t.quoted, &t.text)
+                    == (came.side, came.line, &came.quoted, &came.text)
+            };
+            if noted.taken.iter().any(before) {
+                continue;
+            }
+            // A diff already loaded is not read again, so the line is looked up now.
+            let slot = self.diffs.get(&file.item.id);
+            let slot = slot.filter(|s| s.updated_ms == Some(file.item.updated_ms));
+            if let Some(diff) = slot.and_then(|s| s.diff.as_deref()) {
+                follow(&mut one, diff);
+            }
+            let among = *had
+                .entry(file.item.id.clone())
+                .or_insert(noted.comments.count());
+            for comment in one.take() {
+                noted.comments.add(comment, among);
+            }
+            noted.taken.push(came);
+        }
+    }
+
     /// Opens the input of a line of a pending file.
     pub fn start_comment(&mut self, id: &str, side: Side, line: usize, quoted: &str) {
         let Some(file) = self.pending.iter().find(|f| f.item.id == id) else {
             return;
         };
-        let noted = Noted {
-            name: file.path.clone(),
-            wrote: file.item.wrote.clone(),
-            comments: LineComments::default(),
-        };
+        let noted = Noted::new(file);
         self.save_inputs_but(id);
         let noted = self.comments.entry(id.into()).or_insert(noted);
         noted.comments.start(side, line, quoted);
@@ -804,6 +945,7 @@ impl EditReview {
         self.counts = loaded.counts;
         self.drop_missing();
         self.check_commented();
+        self.restore();
         // Only here, as a file that is acted on is on no list until the next load.
         let archived = self.archive.as_ref().and_then(|a| a.files.as_deref());
         let lists = [&self.pending, &self.accepted, &self.rejected];
