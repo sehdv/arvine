@@ -14,11 +14,12 @@ Early and in active development. CI builds and tests on Windows and Ubuntu; macO
 
 ## What it does
 
-- **Tabs and panes**: a row of tabs in the top bar, each with split panes and an icon per pane (agent or shell). Double-click a tab to rename it, middle-click to close it. Split right adds a full-height column; split down stacks panes inside a column, at most 3 per column. Drag the dividers to resize (double-click a divider to reset it), zoom one pane to the full canvas, or hide everything else in zen mode.
+- **Tabs and panes**: a row of tabs in the top bar, each with split panes and an icon for its active pane (agent or shell) with a count of the others. Double-click a tab to rename it, middle-click to close it. Split right adds a full-height column; split down stacks panes inside a column, at most 3 per column. Drag the dividers to resize (double-click a divider to reset it), zoom one pane to the full canvas, or hide everything else in zen mode.
 - **Overview panel**: a floating panel with sections for Worktrees, Pull Requests (each lists its changed files; hover one to peek at its diff, read through `gh`) and the barn, and a list of panes (click one to focus it). Rest the pointer at the window's right edge to reveal it.
 - **Worktree manager**: create an isolated git worktree in a tab of its own, list the repository's worktrees, open one or remove one. New worktrees are made from the app menu. Each pane is matched to the worktree its current directory is in, and a worktree's tooltip in the list shows its path and the agents in it.
 - **Pull requests**: the open pull requests of the active tab's repository, each with its check state (passing, failing, pending or none) and draft flag; click one to open it in the browser. This needs GitHub's command-line tool installed and signed in.
 - **Git diff**: the branch in each tab's tooltip, live `+insertions / -deletions` counters in the pane headers, and a diff view of changed files, each with a file type icon and a button that shows a file in your file explorer. Panes that report their directory (OSC 7, see `arvine shell-init`) keep the tab and its git status in step with where the shell actually is.
+- **Staging**: the switch above the diff page (All changes / Staging) lists staged and unstaged files and stages, unstages or discards a file, a hunk or marked lines (click a line, Shift+click a range); discarding asks first.
 - **Agent activity**: a barn per tab, the hook-fed log of tool use. Notifications mark panes that need attention, and Ctrl+Space `i` jumps to the next one. `arvine skill` prints agent-ready instructions for the CLI.
 - **Tab status**: a dot on each tab shows, most urgent first, that a pane needs input (amber), a review is waiting (purple), a pane finished (green) or a pane is working (blue); no dot means idle. The tooltip says the state in words.
 - **Pane pages**: when pane columns overflow the window, dots at the bottom of the canvas jump between pages.
@@ -85,6 +86,7 @@ You can comment on a line, removed ones too: on a pending edit in Whole file, an
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Shift+N` | New tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Go to the next / previous tab, Code Peek's included |
 | `Ctrl+Shift+D` | Split active pane right |
 | `Ctrl+Shift+E` | Split active pane down |
 | `Ctrl+Shift+W` | Close active pane (or the tab if it is the last pane) |

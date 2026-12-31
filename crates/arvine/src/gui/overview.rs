@@ -635,7 +635,9 @@ impl ArvineView {
 
         let body = match page {
             OverviewPage::Home => self.render_overview_home(active_ws, cx),
-            OverviewPage::Diff => self.render_diff_drawer(active_ws, cx),
+            OverviewPage::Diff => {
+                self.with_stage_switch(active_ws, cx, |cx| self.render_diff_drawer(active_ws, cx))
+            }
         };
 
         div()
