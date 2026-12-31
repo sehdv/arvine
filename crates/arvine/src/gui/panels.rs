@@ -64,18 +64,21 @@ pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement
     .into_any_element()
 }
 
-/// The heading above a palette row: it opens a group, and only while nothing is searched.
-fn palette_heading(
+/// The heading above a palette row: it opens a group, and except for files only while nothing
+/// is searched.
+pub(super) fn palette_heading(
     query: &str,
     previous: Option<&PaletteAction>,
     action: &PaletteAction,
 ) -> Option<&'static str> {
     let group = |action: &PaletteAction| match action {
         PaletteAction::FocusWorkspace(_) | PaletteAction::FocusPane(..) => "Tabs and panes",
+        PaletteAction::OpenFile { .. } => "Files",
         _ => "Commands",
     };
     let heading = group(action);
-    (query.is_empty() && previous.map(group) != Some(heading)).then_some(heading)
+    let headed = query.is_empty() || heading == "Files";
+    (headed && previous.map(group) != Some(heading)).then_some(heading)
 }
 
 fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
@@ -97,6 +100,8 @@ fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
         PaletteAction::ClosePane => icons::CLOSE,
         PaletteAction::FocusWorkspace(_) => icons::SIDEBAR,
         PaletteAction::FocusPane(..) => icons::SOLID,
+        // A file's row draws the icon of its type instead.
+        PaletteAction::OpenFile { .. } => icons::FILE_TEXT,
     };
     let glyph = icons::icon(path, 15., color);
     if *action == PaletteAction::ScrollBottom {
@@ -111,7 +116,9 @@ impl ArvineView {
     pub(super) fn palette_row(&self) -> usize {
         let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         let open: Vec<_> = mgr.workspaces().into_iter().cloned().collect();
-        let all = build_palette_entries(&open);
+        let all = self
+            .file_search
+            .with_files(build_palette_entries(&open), &self.palette_query);
         let count = filter_palette(&all, &self.palette_query).len();
         self.palette_selected.min(count.saturating_sub(1))
     }
@@ -122,7 +129,9 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let all = build_palette_entries(workspaces);
+        let all = self
+            .file_search
+            .with_files(build_palette_entries(workspaces), &self.palette_query);
         let filtered = filter_palette(&all, &self.palette_query);
         let total_matches = filtered.len();
         let matches: Vec<_> = filtered.into_iter().cloned().collect();
@@ -155,6 +164,7 @@ impl ArvineView {
                 cx.listener(|this, _, _, cx| {
                     this.show_palette = false;
                     this.palette_query.clear();
+                    this.file_search.close();
                     cx.notify();
                 }),
             )
@@ -263,7 +273,7 @@ impl ArvineView {
                                         .justify_center()
                                         .text_xs()
                                         .text_color(t.text_muted())
-                                        .child("No matching commands, tabs, or panes"),
+                                        .child("No matching commands, tabs, panes, or files"),
                                 )
                             })
                             .children(matches.into_iter().enumerate().map(|(idx, entry)| {
@@ -292,7 +302,12 @@ impl ArvineView {
                                     .flex_row()
                                     .items_center()
                                     .gap(Space::sm())
-                                    .child(palette_icon(&entry.action, t.icon()))
+                                    .child(match &entry.action {
+                                        PaletteAction::OpenFile { path, .. } => {
+                                            icons::file_icon(t, path).into_any_element()
+                                        }
+                                        action => palette_icon(action, t.icon()).into_any_element(),
+                                    })
                                     .child(
                                         div()
                                             .min_w(px(0.))

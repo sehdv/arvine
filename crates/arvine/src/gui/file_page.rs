@@ -272,10 +272,6 @@ fn line_row(t: Theme, row: usize, line: &str, numbers: f32, marked: bool) -> Div
 
 impl ArvineView {
     /// Shows the file at `path` in the repository at `root`, at `line` when one is given.
-    #[expect(
-        dead_code,
-        reason = "the file search and the terminal links will call it"
-    )]
     pub(super) fn open_file_page(
         &mut self,
         root: PathBuf,
