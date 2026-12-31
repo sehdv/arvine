@@ -25,6 +25,7 @@ pub enum AppShortcut {
     PasteClipboard,
     NextTab,
     PreviousTab,
+    ReopenTab,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,7 @@ pub fn map_keystroke(
     if control && shift && !alt {
         match lower.as_str() {
             "n" => return InputAction::Shortcut(AppShortcut::NewWorkspace),
+            "o" => return InputAction::Shortcut(AppShortcut::ReopenTab),
             "d" => return InputAction::Shortcut(AppShortcut::SplitRight),
             "e" => return InputAction::Shortcut(AppShortcut::SplitDown),
             "w" => return InputAction::Shortcut(AppShortcut::ClosePane),
