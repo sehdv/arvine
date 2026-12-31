@@ -10,6 +10,7 @@ use arvine_mux::commit::{commit, Committed};
 use tempfile::TempDir;
 
 type Setup<'a> = &'a dyn Fn(&Path) -> PathBuf;
+type Change<'a> = (&'a str, &'a dyn Fn(&Path));
 type Snapshot = (String, String, Vec<(PathBuf, Vec<u8>)>);
 
 fn base() -> PathBuf {
@@ -290,7 +291,7 @@ fn stopped(repo: &Path, args: &[&str], solve: bool) {
 
 #[test]
 fn a_state_git_should_not_commit_from_is_refused_and_left_alone() {
-    let states: [(&str, &dyn Fn(&Path)); 15] = [
+    let states: [Change; 15] = [
         ("empty repository", &|_| {}),
         ("clean", &|r| save(r, "a", "one\n")),
         ("only unstaged and untracked", &|r| {
@@ -569,7 +570,7 @@ fn an_operation_in_progress_is_seen_however_refs_are_stored() {
 
 #[test]
 fn a_finished_or_given_up_operation_does_not_block() {
-    let finished: [(&str, &dyn Fn(&Path)); 7] = [
+    let finished: [Change; 7] = [
         ("merge given up", &|r| {
             stopped(r, &["merge", "side"], false);
             git(r, &["merge", "--abort"]);
@@ -648,7 +649,7 @@ fn settings_that_change_what_git_prints_do_not_change_the_commit() {
         ["i18n.logOutputEncoding", "latin1"],
         ["color.ui", "always"],
     ];
-    let changes: [(&str, &dyn Fn(&Path)); 4] = [
+    let changes: [Change; 4] = [
         ("text", &|r| add(r, "a", "two\n")),
         ("mode only", &|r| {
             git(r, &["update-index", "--chmod=+x", "a"]);
