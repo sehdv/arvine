@@ -138,6 +138,7 @@ arvine ls [--json]                                                  # List works
 arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V] -- <program> [args]   # Split a pane and run a program in it
 arvine pane send [--workspace <ws>] [--enter] <pane> <text>        # Type text into a pane
 arvine pane tail [--workspace <ws>] [--lines N] [--json] <pane>      # Last lines of a pane's output (redacted)
+arvine pane wait [--workspace <ws>] [--timeout N] --ended <pane>   # Wait until the program ends; or --text <text>, --quiet <seconds> (after pane run: use --keep-open)
 arvine focus <ws> <pane>                                            # Focus a workspace and pane
 arvine close <ws> <pane>                                            # Close a pane
 arvine move <ws> <pane> --to <ws>                                   # Move a pane to another workspace (its program keeps running)
