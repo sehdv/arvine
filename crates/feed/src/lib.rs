@@ -820,14 +820,18 @@ impl Tail {
         };
         // shortcut: a gh?_ or npm_ token with letters or digits stuck to its end stays unmasked;
         // loosen the exact length only if such text turns up.
-        ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_"]
-            .iter()
-            .filter_map(|p| w.strip_prefix(p))
-            .any(|b| {
-                b.as_bytes().get(..36).is_some_and(|t| {
-                    alnum(t) && digit(t) && !b[36..].starts_with(char::is_alphanumeric)
+        let exact = |p: &str, n: usize| {
+            w.strip_prefix(p).is_some_and(|b| {
+                b.as_bytes().get(..n).is_some_and(|t| {
+                    alnum(t) && digit(t) && !b[n..].starts_with(char::is_alphanumeric)
                 })
             })
+        };
+        ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_"]
+            .iter()
+            .any(|p| exact(p, 36))
+            // A refresh token has 76.
+            || exact("ghr_", 76)
             || w.strip_prefix("github_pat_")
                 .and_then(|b| b.as_bytes().get(..82))
                 .is_some_and(|t| {
@@ -839,14 +843,17 @@ impl Tail {
             || w.strip_prefix("glpat-")
                 .and_then(|b| b.as_bytes().get(..20))
                 .is_some_and(|t| body(t) && digit(t))
-            // The kind ("api03-"): 3 to 5 lowercase letters and 2 digits.
+            // The kind ("api03-"): a known name and 2 digits.
+            // shortcut: a key of a new kind stays unmasked when glued; add the kind when
+            // Anthropic issues one.
             || w.strip_prefix("sk-ant-").is_some_and(|b| {
-                let b = b.as_bytes();
-                let n = b.iter().take(6).take_while(|x| x.is_ascii_lowercase()).count();
-                (3..=5).contains(&n)
-                    && matches!(b.get(n..n + 3), Some([x, y, b'-'])
-                        if x.is_ascii_digit() && y.is_ascii_digit())
-                    && body(&b[n + 3..])
+                ["api", "admin", "oat", "ort", "sid"]
+                    .iter()
+                    .filter_map(|k| b.strip_prefix(k))
+                    .any(|b| {
+                        matches!(b.as_bytes(), [x, y, b'-', rest @ ..]
+                            if x.is_ascii_digit() && y.is_ascii_digit() && body(rest))
+                    })
             })
     }
 
