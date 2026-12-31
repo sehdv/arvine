@@ -43,7 +43,21 @@ impl FeedEvent {
         raw_id: Option<&str>,
     ) -> Self {
         let clean = |raw: &str, max: usize| {
-            let text = one_line(&redact(cut(raw, MAX_RAW_BYTES)));
+            let head = cut(raw, MAX_RAW_BYTES);
+            let mut text = redact(head);
+            // Half a word can be half a secret that no shape check knows, so a cut word goes.
+            let inside = !head.ends_with(char::is_whitespace)
+                && raw[head.len()..].starts_with(|c: char| !c.is_whitespace());
+            if inside {
+                match text.rfind(char::is_whitespace) {
+                    Some(end) => text.truncate(end),
+                    // Redaction can make the text short enough to show the cut end.
+                    None if text != head || text.contains(REDACTED) => text = REDACTED.to_string(),
+                    // Untouched, it is longer than any field, so the cut end is never shown.
+                    None => {}
+                }
+            }
+            let text = one_line(&text);
             cut(&text, max).to_string()
         };
         // An id that needed redaction is dropped: a masked id could merge two calls.
