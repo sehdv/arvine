@@ -1,5 +1,7 @@
-//! Changed files under each pull request of the Overview panel, and the diff peek beside it.
+//! Changed files under each pull request of the Overview panel, and the diff peek beside it,
+//! which also shows the files of a recent commit.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use gpui::{
     SharedString, Transformation, Window,
 };
 
+use super::commits::clean_path;
 use super::diff_view::{
     parse_unified_diff, pr_color, render_diff_line, DiffLineKind, ParsedDiffLine,
 };
@@ -50,7 +53,7 @@ pub(super) struct FileDiff {
     lines: Vec<ParsedDiffLine>,
 }
 
-fn split_files(raw: &str) -> Vec<FileDiff> {
+pub(super) fn split_files(raw: &str) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
     for s in parse_unified_diff(raw) {
         let count = |kind| s.lines.iter().filter(|l| l.kind == kind).count();
@@ -77,6 +80,19 @@ fn split_files(raw: &str) -> Vec<FileDiff> {
 type Key = (PathBuf, u64, String);
 /// PR number and file path.
 type FileId = (u64, String);
+
+// A commit's file shares the type, so one peek serves both lists: number 0 is no pull
+// request, and no path holds NUL.
+const COMMIT: u64 = 0;
+
+fn commit_file(id: &str, path: &str) -> FileId {
+    (COMMIT, format!("{id}\0{path}"))
+}
+
+/// The commit id and path, if this names a commit's file.
+fn as_commit((number, name): &FileId) -> Option<(&str, &str)> {
+    name.split_once('\0').filter(|_| *number == COMMIT)
+}
 
 enum Entry {
     Loading,
@@ -110,13 +126,30 @@ impl PrDiffs {
                     .iter()
                     .any(|p| p.number == *number && p.head_oid == *head)
         });
-        if self.peek.as_ref().is_some_and(|id| !self.loaded(id)) {
+        self.drop_targets(|d, id| as_commit(id).is_none() && !d.loaded(id));
+    }
+
+    /// The same for commit files; `shows` says whether the row of one is still there.
+    fn retain_commits(&mut self, shows: impl Fn(&str, &str) -> bool) {
+        self.drop_targets(|_, id| as_commit(id).is_some_and(|(id, path)| !shows(id, path)));
+    }
+
+    fn drop_targets(&mut self, gone: impl Fn(&Self, &FileId) -> bool) {
+        if self.peek.as_ref().is_some_and(|id| gone(self, id)) {
             self.close_peek();
         }
-        let stale = matches!(&self.pending, Some(Some(id)) if !self.loaded(id));
+        let stale = matches!(&self.pending, Some(Some(id)) if gone(self, id));
         if stale {
             self.pending = None;
         }
+    }
+
+    pub(super) fn over_commit_file(&mut self, id: &str, path: &str) {
+        self.over_row = Some(commit_file(id, path));
+    }
+
+    pub(super) fn peeks_commit_file(&self, id: &str, path: &str) -> bool {
+        self.peek.as_ref().and_then(as_commit) == Some((id, path))
     }
 
     /// Only meaningful right after `retain`, when the cache holds one repository's current heads.
@@ -254,6 +287,30 @@ fn chevron_angle(open: bool) -> Radians {
     turns(if open { 0.25 } else { 0.0 })
 }
 
+/// The diff of one file of a commit, or one line saying why there is none.
+fn commit_lines<'a>(
+    patch: &'a Result<Vec<FileDiff>, String>,
+    path: &str,
+) -> Cow<'a, [ParsedDiffLine]> {
+    let why = match patch {
+        Err(why) => one_line(why),
+        Ok(files) => {
+            // Two names that are not UTF-8 can read the same, so neither is matched.
+            let exact = !path.contains(char::REPLACEMENT_CHARACTER);
+            match files.iter().find(|file| exact && file.path == path) {
+                Some(file) => return Cow::Borrowed(&file.lines),
+                None => "No diff could be matched to this file".to_string(),
+            }
+        }
+    };
+    Cow::Owned(vec![ParsedDiffLine {
+        kind: DiffLineKind::Meta,
+        old_line: None,
+        new_line: None,
+        text: why,
+    }])
+}
+
 /// Diff paths and `gh` messages are untrusted: keep them on one line.
 fn one_line(text: &str) -> String {
     text.replace(|c: char| c.is_control(), " ")
@@ -272,6 +329,11 @@ impl ArvineView {
             return;
         };
         self.pr_diffs.retain(&ws.cwd, &ws.prs);
+        let commits = &self.commits;
+        let expanded = self.overview_expanded.contains(&Section::Commits);
+        self.pr_diffs.retain_commits(|id, path| {
+            commits.shows_file((ws.id, ws.cwd.as_path()), expanded, id, path)
+        });
         if !visible {
             return;
         }
@@ -498,18 +560,35 @@ impl ArvineView {
         viewport_w: f32,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let t = self.theme;
         let ws = ws?;
-        let (number, path) = self.pr_diffs.peek.as_ref()?;
+        let peek = self.pr_diffs.peek.as_ref()?;
+        if let Some((id, path)) = as_commit(peek) {
+            let lines = commit_lines(self.commits.patch_of(id)?, path);
+            let scroll = format!("pr-peek-{id}-{path}");
+            return Some(self.peek_frame(scroll, clean_path(path), &lines, viewport_w, cx));
+        }
+        let (number, path) = peek;
         let pr = ws.prs.iter().find(|p| p.number == *number)?;
         let key = (ws.cwd.clone(), *number, pr.head_oid.clone());
         let Some(Entry::Ready(files)) = self.pr_diffs.cache.get(&key) else {
             return None;
         };
         let file = files.iter().find(|f| f.path == *path)?;
+        let scroll = format!("pr-peek-{number}-{path}");
+        Some(self.peek_frame(scroll, one_line(path), &file.lines, viewport_w, cx))
+    }
+
+    fn peek_frame(
+        &self,
+        scroll: String,
+        title: String,
+        all: &[ParsedDiffLine],
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = self.theme;
         let width = peek_width(viewport_w);
-        let lines: Vec<ParsedDiffLine> = file
-            .lines
+        let lines: Vec<ParsedDiffLine> = all
             .iter()
             .take(MAX_PEEK_LINES)
             .map(|l| ParsedDiffLine {
@@ -518,62 +597,63 @@ impl ArvineView {
             })
             .collect();
         let card = overview_panel_width(OverviewPage::Home);
-        Some(
-            div()
-                .id("pr-peek")
-                .occlude()
-                .absolute()
-                .top(px(PANEL_TOP_PX))
-                .right(px(PANEL_RIGHT_PX + card + PEEK_GAP_PX))
-                .bottom(px(PANEL_BOTTOM_PX))
-                .w(px(width))
-                .rounded(Radius::lg())
-                .bg(t.bg_floating())
-                .shadow_lg()
-                .border_1()
-                .border_color(t.border_focus())
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .text_xs()
-                // The pointer arrived: nothing it crossed on the way counts.
-                .on_mouse_move(cx.listener(|this, _, _, _| this.pr_diffs.pending = None))
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .px(Space::md())
-                        .py(Space::sm())
-                        .border_b_1()
-                        .border_color(t.border())
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis_start()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(t.text_primary())
-                        .child(one_line(path)),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("pr-peek-{number}-{path}")))
-                        .flex_1()
-                        .min_h(px(0.))
-                        .overflow_y_scroll()
-                        .children(lines.into_iter().map(|l| render_diff_line(t, l, true))),
-                )
-                .children(cut_note(&file.lines).map(|note| {
-                    div()
-                        .px(Space::md())
-                        .py(Space::xs())
-                        .border_t_1()
-                        .border_color(t.border())
-                        .text_color(t.text_muted())
-                        .child(note)
-                }))
-                .into_any_element(),
-        )
+        div()
+            .id("pr-peek")
+            .occlude()
+            .absolute()
+            .top(px(PANEL_TOP_PX))
+            .right(px(PANEL_RIGHT_PX + card + PEEK_GAP_PX))
+            .bottom(px(PANEL_BOTTOM_PX))
+            .w(px(width))
+            .rounded(Radius::lg())
+            .bg(t.bg_floating())
+            .shadow_lg()
+            .border_1()
+            .border_color(t.border_focus())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .text_xs()
+            // The pointer arrived: nothing it crossed on the way counts.
+            .on_mouse_move(cx.listener(|this, _, _, _| this.pr_diffs.pending = None))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(Space::md())
+                    .py(Space::sm())
+                    .border_b_1()
+                    .border_color(t.border())
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(t.text_primary())
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(scroll))
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .children(lines.into_iter().map(|l| render_diff_line(t, l, true))),
+            )
+            .children(cut_note(all).map(|note| {
+                div()
+                    .px(Space::md())
+                    .py(Space::xs())
+                    .border_t_1()
+                    .border_color(t.border())
+                    .text_color(t.text_muted())
+                    .child(note)
+            }))
+            .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod selfcheck_commit_peek;
 
 #[cfg(test)]
 mod tests {

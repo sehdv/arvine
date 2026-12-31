@@ -13,6 +13,7 @@ use super::code_peek_diff::visible;
 use super::edits_rail::{ago, small};
 use super::icons;
 use super::overview::{overview_visible, rows_shown, OverviewPage, Section};
+use super::pr_diffs::{split_files, FileDiff};
 use super::tooltips::tip;
 use super::ArvineView;
 use crate::theme::{Radius, Space};
@@ -60,6 +61,24 @@ impl Job {
     }
 }
 
+/// A commit's diff split into files, or why there is none.
+type Patch = Result<Vec<FileDiff>, String>;
+
+impl Job {
+    /// Blocking. [`Job::run`], with a commit's diff split here, off the UI thread.
+    pub(super) fn run_and_split(&self) -> (Loaded, Option<Patch>) {
+        let loaded = self.run();
+        let patch = match &loaded {
+            Loaded::Changes(Ok(changes)) => {
+                let diff = changes.diff.as_deref();
+                Some(diff.map(split_files).map_err(String::from))
+            }
+            _ => None,
+        };
+        (loaded, patch)
+    }
+}
+
 /// A commit's row.
 pub struct Row {
     pub id: String,
@@ -87,6 +106,9 @@ struct Shown {
     more_lines: usize,
     files: Vec<FileDiffStat>,
     more_files: usize,
+    /// The paths of `files` as git has them.
+    paths: Vec<String>,
+    patch: Patch,
 }
 
 #[derive(Default)]
@@ -188,6 +210,51 @@ impl Commits {
         self.failed = None;
     }
 
+    /// Keeps the split diff of the commit `job` loaded, after [`Commits::finish`].
+    pub(super) fn keep_patch(&mut self, job: &Job, patch: Option<Patch>) {
+        let (Job::Changes { id, .. }, Some(patch)) = (job, patch) else {
+            return;
+        };
+        if let Some((_, shown)) = self.kept.iter_mut().find(|(kept, _)| kept == id) {
+            shown.patch = patch;
+        }
+    }
+
+    fn kept_commit(&self, id: &str) -> Option<&Shown> {
+        let found = self.kept.iter().find(|(kept, _)| kept == id);
+        found.map(|(_, shown)| shown)
+    }
+
+    pub(super) fn patch_of(&self, id: &str) -> Option<&Patch> {
+        self.kept_commit(id).map(|shown| &shown.patch)
+    }
+
+    /// The commit id and path of file row `n` of the open commit.
+    pub(super) fn file_row(&self, n: usize) -> Option<(&str, &str)> {
+        let id = self.open.as_deref()?;
+        let path = self.kept_commit(id)?.paths.get(n)?;
+        Some((id, path))
+    }
+
+    /// Whether the row of this file is one of [`Commits::lines`] for this tab.
+    pub(super) fn shows_file(
+        &self,
+        tab: (WorkspaceId, &Path),
+        expanded: bool,
+        id: &str,
+        path: &str,
+    ) -> bool {
+        let same_tab = self.tab.as_ref().map(|(ws, cwd)| (*ws, cwd.as_path())) == Some(tab);
+        let listed = matches!(&self.list, Some(Ok(list))
+            if list.iter().take(rows_shown(PREVIEW, expanded)).any(|c| c.id == id));
+        same_tab
+            && listed
+            && self.open.as_deref() == Some(id)
+            && self
+                .kept_commit(id)
+                .is_some_and(|shown| shown.paths.iter().any(|p| p == path))
+    }
+
     /// How many commits are loaded.
     pub fn count(&self) -> usize {
         match &self.list {
@@ -267,7 +334,7 @@ fn plain(text: &str) -> String {
 }
 
 /// The end of a long path, which has the file's name.
-fn clean_path(path: &str) -> String {
+pub(super) fn clean_path(path: &str) -> String {
     match path.char_indices().rev().nth(MAX_CHARS) {
         Some((at, c)) => format!("…{}", plain(&path[at + c.len_utf8()..])),
         None => plain(path),
@@ -303,6 +370,7 @@ fn shown(changes: CommitChanges) -> Shown {
     let mut files = changes.files;
     let more_files = files.len().saturating_sub(MAX_FILES);
     files.truncate(MAX_FILES);
+    let paths = files.iter().map(|file| file.path.clone()).collect();
     for file in &mut files {
         file.path = clean_path(&file.path);
     }
@@ -311,6 +379,9 @@ fn shown(changes: CommitChanges) -> Shown {
         more_lines,
         files,
         more_files,
+        paths,
+        // Until `keep_patch`, no file has a diff to match.
+        patch: Ok(Vec::new()),
     }
 }
 
@@ -363,13 +434,14 @@ impl ArvineView {
         let tab = ws.map(|w| (w.id, w.cwd.as_path()));
         for job in self.commits.sync(tab, self.git_last, visible) {
             let task = cx.background_executor().spawn(async move {
-                let loaded = job.run();
-                (job, loaded)
+                let (loaded, patch) = job.run_and_split();
+                (job, loaded, patch)
             });
             cx.spawn(async move |view, cx| {
-                let (job, loaded) = task.await;
+                let (job, loaded, patch) = task.await;
                 let _ = view.update(cx, |this, cx| {
                     this.commits.finish(&job, loaded);
+                    this.commits.keep_patch(&job, patch);
                     cx.notify();
                 });
             })
@@ -381,6 +453,7 @@ impl ArvineView {
         let t = self.theme;
         let expanded = self.overview_expanded.contains(&Section::Commits);
         let indented = || div().pl(subject_start()).pr(Space::xs());
+        let mut file_rows = 0;
         self.commits
             .lines(expanded)
             .into_iter()
@@ -440,10 +513,23 @@ impl ArvineView {
                     .into_any_element(),
                 Line::File(file) => indented()
                     .py(px(2.))
+                    .rounded(Radius::sm())
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(Space::xs())
+                    .hover(|s| s.bg(t.bg_card_active()))
+                    .map(|el| {
+                        let row = self.commits.file_row(file_rows);
+                        file_rows += 1;
+                        let Some((id, path)) = row else { return el };
+                        let active = self.pr_diffs.peeks_commit_file(id, path);
+                        let (id, path) = (id.to_string(), path.to_string());
+                        el.when(active, |el| el.bg(t.bg_card_active()))
+                            .on_mouse_move(cx.listener(move |this, _, _, _| {
+                                this.pr_diffs.over_commit_file(&id, &path);
+                            }))
+                    })
                     .child(icons::file_icon(t, &file.path))
                     .child(
                         div()
