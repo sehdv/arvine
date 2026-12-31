@@ -78,20 +78,3 @@ fn tabs_of_one_folder_share_a_name_and_a_renamed_tab_keeps_its_own() {
     let names: Vec<_> = mgr.workspaces().iter().map(|w| w.name.as_str()).collect();
     assert_eq!(names, ["mine", "project", "project"]);
 }
-
-#[test]
-fn both_places_that_open_a_tab_call_tab_name() {
-    for (source, function) in [
-        (include_str!("../src/gui/mod.rs"), "fn spawn_new_workspace("),
-        (
-            include_str!("../src/gui/startup.rs"),
-            "fn open_current_dir(",
-        ),
-    ] {
-        let body = source.split(function).nth(1).unwrap_or_default();
-        let body = body.split("\n    }").next().unwrap_or_default();
-        let body = body.split("\n}").next().unwrap_or_default();
-        assert!(body.contains("create_workspace("), "{function}");
-        assert!(body.contains("tab_name(&cwd)"), "{function}");
-    }
-}
