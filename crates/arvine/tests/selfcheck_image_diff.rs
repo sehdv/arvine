@@ -549,7 +549,8 @@ fn a_link_on_disk_is_never_followed() {
             why(load(&root, &format!("{at}/a.png")).after);
             why(load(&root, at).after);
         } else {
-            assert!(!cfg!(windows), "a junction can always be made");
+            let may_fail = !cfg!(windows);
+            assert!(may_fail, "a junction can always be made");
         }
     }
 }
@@ -807,7 +808,8 @@ fn a_repository_reached_through_a_link_is_read() {
         let diff = load(&through, "d/a.png");
         assert_eq!((real(diff.before), real(diff.after)), ((3, 2), (3, 2)));
     } else {
-        assert!(cfg!(windows), "a link can be made here");
+        let may_fail = cfg!(windows);
+        assert!(may_fail, "a link can be made here");
     }
 }
 
