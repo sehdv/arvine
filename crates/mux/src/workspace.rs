@@ -1140,9 +1140,31 @@ pub fn detect_agent_from_hint(hint: &str) -> Option<AgentKind> {
     lower.split_whitespace().find_map(|word| {
         // Punctuation around a word goes; a leading dot or dash is part of the name.
         let keep = |c: char| c.is_alphanumeric() || "-_/\\".contains(c);
-        let word = word
-            .trim_start_matches(|c: char| !keep(c) && c != '.')
-            .trim_end_matches(|c: char| !keep(c));
+        let lead = |c: char| !keep(c) && c != '.';
+        let word = word.trim_end_matches(|c: char| !keep(c));
+        // An npm package, with or without a version; anything longer is a folder.
+        let scoped = word.trim_start_matches(|c: char| lead(c) && c != '@');
+        for (package, agent) in [
+            ("@openai/codex", AgentKind::Codex),
+            ("@anthropic-ai/claude-code", AgentKind::Claude),
+        ] {
+            let version = scoped.strip_prefix(package);
+            if version
+                .is_some_and(|v| v.is_empty() || v.starts_with('@') && !v.contains(['/', '\\']))
+            {
+                return Some(agent);
+            }
+        }
+        // tmux titles the terminal `session:index:name`.
+        // shortcut: any such word counts, e.g. grep's `src:12:codex`; telling them apart needs
+        // the title's source.
+        let word = word.trim_start_matches(lead);
+        let word = match word.split(':').collect::<Vec<_>>()[..] {
+            [_, index, name] if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) => {
+                name.trim_start_matches(lead)
+            }
+            _ => word,
+        };
         let mut parts = word.rsplit(['/', '\\']);
         let file = parts.next()?;
         let program = [".exe", ".cmd", ".ps1"]

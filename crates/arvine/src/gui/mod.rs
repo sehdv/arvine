@@ -65,7 +65,7 @@ use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::refresh::{git_refresh_due, may_refresh};
 use crate::shortcuts::{is_leader, leader_action, leader_live};
-use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
+use crate::terminal_input::{map_keystroke, tab_step, AppShortcut, InputAction};
 use crate::theme::{load_ui_prefs, pane_dimmed, Radius, Space, Theme, UiPrefs};
 
 /// Menubar height in px; matches gui/menu.rs.
@@ -955,7 +955,7 @@ impl ArvineView {
                         .and_then(|ws| mgr.workspace(ws).map(|w| (ws, w.active_pane)))
                 };
                 if let Some((ws_id, pane_id)) = target {
-                    self.close_pane_or_workspace(ws_id, pane_id, window, cx);
+                    self.ask_or_close_pane(ws_id, pane_id, window, cx);
                 }
             }
             AppShortcut::ToggleDiff => {
@@ -983,6 +983,38 @@ impl ArvineView {
             AppShortcut::NextUnread => self.jump_next_unread(window, cx),
             AppShortcut::CopyBuffer => self.copy_selection_or_buffer(cx),
             AppShortcut::PasteClipboard => self.paste_clipboard(cx),
+            AppShortcut::NextTab | AppShortcut::PreviousTab => {
+                let shown = self.wiring.tab.shown();
+                let edits = &self.wiring.edits;
+                let asked = edits.view == edits::PeekView::Edits
+                    && (edits.review.ask.is_some() || edits.review.compare.is_some());
+                // Stay rather than drop a typed tab name or deny reason.
+                let reason = self.wiring.code_peek.reason.as_ref();
+                let typed = reason.is_some_and(|(_, text)| !text.is_empty());
+                if self.rename_edit.is_some() || shown && (asked || typed) {
+                    return;
+                }
+                let listed = self.wiring.tab.listed;
+                let forward = shortcut == AppShortcut::NextTab;
+                let to = {
+                    let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+                    let ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
+                    let active = mgr.active_workspace_id();
+                    let to = tab_step(&ids, active, listed, shown, forward);
+                    if let Some(Some(id)) = to {
+                        let _ = mgr.select_workspace(id);
+                    }
+                    to
+                };
+                match to {
+                    Some(Some(_)) => {
+                        self.wiring.tab.leave();
+                        cx.notify();
+                    }
+                    Some(None) => self.open_peek(cx),
+                    None => {}
+                }
+            }
         }
     }
 
