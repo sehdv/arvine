@@ -1,6 +1,6 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -591,6 +591,17 @@ pub(crate) fn output_capped(cmd: &mut Command, limit: Duration, cap: u64) -> io:
     })
 }
 
+/// The text to show for a failed `gh pr list`.
+fn pr_list_error(stderr: &[u8], status: ExitStatus) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    match stderr.trim() {
+        "" => format!("gh pr list exited with {status}"),
+        e if e.contains("not a git repository") => "Not a git repository".to_string(),
+        e if e.contains("no git remotes found") => "This repository has no remote".to_string(),
+        e => e.to_string(),
+    }
+}
+
 pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
     let mut gh = Command::new("gh");
     gh.current_dir(cwd).args([
@@ -610,12 +621,7 @@ pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
         Err(e) => return Err(format!("failed to run gh: {e}")),
     };
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("gh pr list exited with {}", out.status)
-        } else {
-            stderr
-        });
+        return Err(pr_list_error(&out.stderr, out.status));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_pull_requests_json(&stdout)
@@ -745,6 +751,10 @@ pub(crate) fn parse_numstat(numstat: &str) -> Vec<FileDiffStat> {
 }
 
 #[cfg(test)]
+#[path = "selfcheck_pr_list_error.rs"]
+mod selfcheck;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -789,6 +799,39 @@ mod tests {
         let mut cmd = Command::new(sh);
         cmd.args([flag, script]);
         cmd
+    }
+
+    #[test]
+    fn pr_list_errors_are_said_plainly_and_others_stay_as_they_are() {
+        let status = shell("exit 3").output().expect("shell").status;
+        let no_repo = "failed to run git: fatal: not a git repository \
+            (or any of the parent directories): .git";
+        let no_remote = "no git remotes found";
+        let around = |line: &str| format!("warning: first\r\n{line}\r\nsecond line\n");
+        for stderr in [no_repo.to_string(), around(no_repo), format!("{no_repo}\n")] {
+            let said = pr_list_error(stderr.as_bytes(), status);
+            assert_eq!(said, "Not a git repository", "{stderr:?}");
+        }
+        for stderr in [no_remote.to_string(), around(no_remote)] {
+            let said = pr_list_error(stderr.as_bytes(), status);
+            assert_eq!(said, "This repository has no remote", "{stderr:?}");
+        }
+        for stderr in [
+            "HTTP 401: Bad credentials",
+            "none of the git remotes configured for this repository point to a known GitHub host",
+            "failed to run git: fatal: detected dubious ownership in repository\nmore",
+        ] {
+            let padded = format!("  {stderr}\n");
+            assert_eq!(pr_list_error(padded.as_bytes(), status), stderr);
+        }
+        for stderr in ["", " \r\n"] {
+            let said = pr_list_error(stderr.as_bytes(), status);
+            assert_eq!(
+                said,
+                format!("gh pr list exited with {status}"),
+                "{stderr:?}"
+            );
+        }
     }
 
     #[test]

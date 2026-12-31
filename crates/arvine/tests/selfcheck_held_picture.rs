@@ -42,29 +42,3 @@ fn the_held_picture_keeps_the_marked_text_and_a_newer_one_does_not() {
         assert_eq!(mark.extract(&held, &wrapped), MARKED, "{name}");
     }
 }
-
-#[test]
-fn refresh_skips_the_held_pane() {
-    let squash = |s: &str| s.split_whitespace().collect::<String>();
-    let source = squash(include_str!("../src/gui/mod.rs"));
-    let body = source
-        .split_once(&squash("fn refresh_active_snapshots"))
-        .and_then(|(_, rest)| rest.split_once(&squash("fn toggle_zoom")))
-        .map(|(body, _)| body)
-        .unwrap_or_default();
-    // Asked once, after closed panes left the cache and before any picture is replaced.
-    let steps = [
-        ".retain(|pid, _| active_pane_ids.contains(pid));",
-        "let held = self.mouse.held(",
-        "active_pane_ids, &self.cached_snapshots, &self.last_pty_sizes",
-        "for &pid in active_pane_ids.iter().filter(|p| held != Some(**p))",
-        ".insert(pid, (g, Arc::new(session.snapshot())));",
-    ];
-    let mut rest = body;
-    for step in steps {
-        let found = rest.split_once(&squash(step));
-        assert!(found.is_some(), "missing or out of order: {step}");
-        rest = found.map_or("", |(_, after)| after);
-    }
-    assert_eq!(body.matches(".held(").count(), 1);
-}

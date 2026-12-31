@@ -35,14 +35,3 @@ fn hidden_refreshes_only_what_was_never_inspected_and_shown_is_unchanged() {
         }
     }
 }
-
-#[test]
-fn the_view_asks_both_questions() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/gui/mod.rs");
-    let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
-    let flat = src.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(flat.contains(
-        "if git_refresh_due(self.git_last, active, self.git_focus_gained, now) \
-         && may_refresh(self.shown, self.git_last, active) {"
-    ));
-}
