@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::code_peek_diff::visible;
+use super::edits::{Opened, PeekView};
 use super::edits_diff::{CODE, CODE_FONT, ROW};
 use super::sheen::sheen;
 use super::tooltips::tip;
@@ -293,6 +294,34 @@ impl ArvineView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Shows the file the window was asked for, if any. Call it on a wake and never while
+    /// drawing: it notifies the view.
+    pub(super) fn show_requested_file(&mut self, cx: &mut Context<Self>) {
+        let asked = {
+            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.take_file_to_show()
+        };
+        let Some(file) = asked else {
+            return;
+        };
+        if self.show_palette {
+            self.toggle_palette(cx);
+        }
+        if self.show_view_settings {
+            self.show_view_settings = false;
+            self.end_dragging_opacity();
+        }
+        self.show_menu = false;
+        self.worktree_input = None;
+        self.close_context_menu();
+        // The Edits view's file menu is drawn above the page. Opening the view it already shows
+        // closes that menu and changes nothing else.
+        if self.wiring.edits.view == PeekView::Edits {
+            self.wiring.edits.opened(Opened::Button);
+        }
+        self.open_file_page(file.root, file.path, file.line, cx);
     }
 
     /// Takes the keys of the open page; true when nothing else may have this one.

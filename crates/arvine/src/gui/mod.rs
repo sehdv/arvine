@@ -205,6 +205,7 @@ impl ArvineView {
             let keep_going = view
                 .update(cx, |this, cx| {
                     this.poll_edits(cx);
+                    this.show_requested_file(cx);
                     if this.poll_dirty_events() | this.approval_changed() | this.poll_wiring() {
                         cx.notify();
                     }
