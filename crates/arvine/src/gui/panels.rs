@@ -1,10 +1,12 @@
 use arvine_mux::flatten_line;
 use arvine_mux::workspace::Workspace;
 use gpui::{
-    canvas, div, point, prelude::*, px, turns, Context, MouseButton, PathBuilder, Transformation,
+    canvas, div, point, prelude::*, px, turns, Context, Modifiers, MouseButton, PathBuilder,
+    Transformation,
 };
 
 use super::sheen::sheen;
+use crate::gui::file_search::{name_and_line, Group};
 use crate::gui::{feed_view, icons, ArvineView};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::theme::{Radius, Space, Theme};
@@ -71,14 +73,23 @@ pub(super) fn palette_heading(
     previous: Option<&PaletteAction>,
     action: &PaletteAction,
 ) -> Option<&'static str> {
-    let group = |action: &PaletteAction| match action {
-        PaletteAction::FocusWorkspace(_) | PaletteAction::FocusPane(..) => "Tabs and panes",
-        PaletteAction::OpenFile { .. } => "Files",
-        _ => "Commands",
-    };
-    let heading = group(action);
-    let headed = query.is_empty() || heading == "Files";
-    (headed && previous.map(group) != Some(heading)).then_some(heading)
+    let heading = Group::of(action);
+    let headed = query.is_empty() || heading == Group::Files;
+    (headed && previous.map(Group::of) != Some(heading)).then_some(heading.label())
+}
+
+/// Which way Tab steps the groups of command search, `true` for back; none with Ctrl or Alt.
+fn chip_step(control: bool, alt: bool, shift: bool) -> Option<bool> {
+    (!control && !alt).then_some(shift)
+}
+
+/// What command search says when its list is empty.
+fn empty_text(group: Group, query: &str) -> &'static str {
+    if group == Group::Files && name_and_line(query).is_none() {
+        "Type at least two letters of a file name"
+    } else {
+        "No matching commands, tabs, panes, or files"
+    }
 }
 
 fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
@@ -121,6 +132,60 @@ impl ArvineView {
             .with_files(build_palette_entries(&open), &self.palette_query);
         let count = filter_palette(&all, &self.palette_query).len();
         self.palette_selected.min(count.saturating_sub(1))
+    }
+
+    /// Tab in command search: the next group, or the previous one with Shift.
+    pub(super) fn tab_palette_group(&mut self, keys: Modifiers, cx: &mut Context<Self>) {
+        if let Some(back) = chip_step(keys.control, keys.alt, keys.shift) {
+            self.file_search.step(back);
+            self.show_palette_group(cx);
+        }
+    }
+
+    /// Marks the first row of the group just chosen.
+    fn show_palette_group(&mut self, cx: &mut Context<Self>) {
+        self.select_palette(0);
+        cx.notify();
+    }
+
+    /// One chip for each group. A narrow window cuts the row.
+    fn render_palette_chips(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .flex_shrink_0()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .gap(Space::xs())
+            .px(px(8.))
+            .pt(px(8.))
+            .children(Group::EACH.into_iter().map(|group| {
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(Radius::md())
+                    .text_size(px(11.))
+                    .cursor_pointer()
+                    .map(|el| {
+                        if group == self.file_search.group() {
+                            el.bg(t.bg_card_active()).text_color(t.text_primary())
+                        } else {
+                            el.text_color(t.text_muted()).hover(|s| s.bg(t.bg_card()))
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.file_search.choose(group);
+                            this.show_palette_group(cx);
+                        }),
+                    )
+                    .child(group.label())
+            }))
     }
 
     pub(super) fn render_palette_overlay(
@@ -255,6 +320,7 @@ impl ArvineView {
                                     ),
                             ),
                     )
+                    .child(self.render_palette_chips(cx))
                     .child(
                         div()
                             .id("palette-list")
@@ -273,7 +339,10 @@ impl ArvineView {
                                         .justify_center()
                                         .text_xs()
                                         .text_color(t.text_muted())
-                                        .child("No matching commands, tabs, panes, or files"),
+                                        .child(empty_text(
+                                            self.file_search.group(),
+                                            &self.palette_query,
+                                        )),
                                 )
                             })
                             .children(matches.into_iter().enumerate().map(|(idx, entry)| {
@@ -560,3 +629,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_search_chips.rs"]
+mod chip_tests;
