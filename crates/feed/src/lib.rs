@@ -717,7 +717,7 @@ fn long_after_auth_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
 }
 
 /// Known credential shapes and the word after `Bearer`.
-fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>, pieces: &mut Vec<(usize, usize)>) {
     let c = ends.c;
     let mut i = 0;
     while i < c.len() {
@@ -737,23 +737,45 @@ fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
                 out.push((s, e));
             }
         }
-        let tail = Tail::new(&run);
-        for (p, _) in run.char_indices() {
-            // Only ASCII letters and digits are part of a token: one before the start
-            // makes this the inside of a word (`task-` holds `sk-`).
-            let inside_word = run[..p]
-                .chars()
-                .next_back()
-                .is_some_and(|x| x.is_ascii_alphanumeric());
-            if inside_word {
-                continue;
-            }
-            if tail.shaped(&run[p..]) {
-                let off = run[..p].chars().count();
-                out.push((start + off, i));
-                break;
-            }
+        run_ranges(&run, start, i, out, pieces);
+    }
+}
+
+/// Byte positions where a token can start. Only ASCII letters and digits are part of a token:
+/// one before the start makes this the inside of a word (`task-` holds `sk-`).
+fn token_starts(w: &str) -> impl Iterator<Item = usize> + '_ {
+    w.char_indices().map(|(p, _)| p).filter(|&p| {
+        !w[..p]
+            .chars()
+            .next_back()
+            .is_some_and(|x| x.is_ascii_alphanumeric())
+    })
+}
+
+/// The credential shapes in one run of name characters, which covers `start..end` of the text.
+/// Tokens that end at a non-ASCII letter or digit go to `pieces`.
+fn run_ranges(
+    run: &str,
+    start: usize,
+    end: usize,
+    out: &mut Vec<(usize, usize)>,
+    pieces: &mut Vec<(usize, usize)>,
+) {
+    // Some shapes count any letter, so their match hides the rest of the run.
+    let tail = Tail::new(run);
+    if let Some(p) = token_starts(run).find(|&p| tail.shaped(&run[p..])) {
+        out.push((start + run[..p].chars().count(), end));
+    }
+    // A body has ASCII only, so such a token also ends at the first other letter or digit.
+    let mut at = start;
+    for part in run.split_inclusive(|x: char| !x.is_ascii()) {
+        // ASCII, so its byte positions are character positions.
+        let piece = part.trim_end_matches(|x: char| !x.is_ascii());
+        let tail = Tail::new(piece);
+        if let Some(p) = token_starts(piece).find(|&p| tail.body_shaped(&piece[p..])) {
+            pieces.push((at + p, at + piece.len()));
         }
+        at += part.chars().count();
     }
 }
 
@@ -807,8 +829,8 @@ impl Tail {
         }
     }
 
-    /// Whether `w`, a suffix of the run, has a known credential shape.
-    fn shaped(&self, w: &str) -> bool {
+    /// Whether `w`, a suffix of the run, has a shape whose body must be all secret characters.
+    fn body_shaped(&self, w: &str) -> bool {
         [
             ("github_pat_", 20),
             ("glpat-", 16),
@@ -828,6 +850,11 @@ impl Tail {
             ]
             .iter()
             .any(|p| self.body_secret(w, p, 10))
+    }
+
+    /// Whether `w`, a suffix of the run, has a known credential shape.
+    fn shaped(&self, w: &str) -> bool {
+        self.body_shaped(w)
             || (w.starts_with("sk-") && at_least(w, 10))
             || (["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
                 .iter()
@@ -884,8 +911,31 @@ pub fn redact_output(input: &str) -> String {
     flag_ranges(&ends, &mut ranges);
     userinfo_ranges(&c, &mut ranges);
     short_flag_ranges(&ends, &mut ranges);
-    token_ranges(&ends, &mut ranges);
+    let mut pieces = Vec::new();
+    token_ranges(&ends, &mut ranges, &mut pieces);
     long_after_auth_ranges(&c, &mut ranges);
+    ranges.sort_unstable();
+    // A token before another letter adds no second marker: not where the other rules hide all of
+    // it, and a range that starts inside it and reaches its end starts at the token instead.
+    // `pieces` come in text order.
+    let (mut k, mut reach) = (0, 0);
+    pieces.retain(|&(s, e)| {
+        while k < ranges.len() && ranges[k].0 <= s {
+            reach = reach.max(ranges[k].1);
+            k += 1;
+        }
+        if e <= reach {
+            return false;
+        }
+        match ranges.get_mut(k) {
+            Some(next) if next.0 < e && next.1 >= e => {
+                next.0 = s;
+                false
+            }
+            _ => true,
+        }
+    });
+    ranges.append(&mut pieces);
     ranges.sort_unstable();
     let mut out = String::with_capacity(input.len());
     let mut pos = 0;
