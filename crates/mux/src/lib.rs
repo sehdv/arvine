@@ -11,6 +11,7 @@ pub mod osc;
 pub mod pane_io;
 pub mod pr_files;
 pub mod review;
+pub mod show_file;
 pub mod syntax;
 pub mod text_diff;
 pub mod wake;
