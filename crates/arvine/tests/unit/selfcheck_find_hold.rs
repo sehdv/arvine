@@ -76,12 +76,7 @@ impl Pane {
         self.send(&format!("{kind}{n}"));
         self.hits += n;
         self.wait_for(&format!("hit {}.", self.hits - 1));
-        // The break after the last line may arrive after its text.
-        let until = Instant::now() + Duration::from_secs(30);
-        while kind == 'l' && self.session.snapshot().cursor_col != 0 {
-            assert!(Instant::now() < until, "no line break");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        super::tests::settle(&self.session);
     }
 
     fn fill(&mut self, n: usize) {

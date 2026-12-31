@@ -139,11 +139,17 @@ fn print(session: &PtySession, lines: usize, total: &mut usize) {
         .expect("the running program must take input");
     *total += lines;
     wait_for(session, &format!("hit {}.", *total - 1));
-    // The break after the last line may arrive after its text.
+    settle(session);
+}
+
+/// Waits until the output rests: the break after a line may arrive in pieces after its text.
+pub fn settle(session: &PtySession) {
     let until = Instant::now() + Duration::from_secs(30);
-    while session.snapshot().cursor_col != 0 {
-        assert!(Instant::now() < until, "no line break");
-        std::thread::sleep(Duration::from_millis(5));
+    let mut seen = None;
+    while seen != Some(session.generation()) {
+        assert!(Instant::now() < until, "the output never rests");
+        seen = Some(session.generation());
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
