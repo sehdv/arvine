@@ -421,6 +421,20 @@ mod tests {
     }
 
     #[test]
+    fn a_line_after_input_ends_what_a_repaint_needs() {
+        for (input, marked) in [(false, true), (true, false)] {
+            let mut e = emu(20, 3, "\x1b]133;A\x07$ ");
+            e.resize(30, 3);
+            if input {
+                e.typed();
+            }
+            let _ = e.advance(b"\n\x1b[?25l\x1b[H$ \x1b[K\x1b[?25h");
+            let row = &e.term.grid()[Line(0)];
+            assert_eq!(marks::begins_prompt(row), marked, "{input}");
+        }
+    }
+
+    #[test]
     fn alternate_screen_does_not_reflow_but_the_primary_behind_it_does() {
         let mut e = emu(8, 3, "primary!\r\n$ \x1b[?1049h\x1b[Habcdefgh");
         e.resize(4, 3);
