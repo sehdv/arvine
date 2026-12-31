@@ -20,6 +20,39 @@ type Listed = (PathBuf, Vec<String>);
 /// What one search needs: the opening it belongs to, the top folder and the files.
 type Wanted = (u64, PathBuf, Arc<Vec<String>>);
 
+/// The part of its list that command search shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Group {
+    #[default]
+    All,
+    Commands,
+    Places,
+    Files,
+}
+
+impl Group {
+    /// In the order of the declaration, which `step` counts on.
+    pub(super) const EACH: [Group; 4] = [Group::All, Group::Commands, Group::Places, Group::Files];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Group::All => "All",
+            Group::Commands => "Commands",
+            Group::Places => "Tabs and panes",
+            Group::Files => "Files",
+        }
+    }
+
+    /// The group of an entry that runs `action`; never `All`.
+    pub(super) fn of(action: &PaletteAction) -> Group {
+        match action {
+            PaletteAction::FocusWorkspace(_) | PaletteAction::FocusPane(..) => Group::Places,
+            PaletteAction::OpenFile { .. } => Group::Files,
+            _ => Group::Commands,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FileSearch {
     /// Counts the opens and closes: a late answer for an earlier one is dropped.
@@ -27,6 +60,7 @@ pub(super) struct FileSearch {
     files: Option<(PathBuf, Arc<Vec<String>>)>,
     /// The last result, with the query it answers.
     found: Option<(String, Vec<PaletteEntry>)>,
+    group: Group,
 }
 
 impl FileSearch {
@@ -39,6 +73,22 @@ impl FileSearch {
         self.latest += 1;
         self.files = None;
         self.found = None;
+        self.group = Group::All;
+    }
+
+    pub(super) fn group(&self) -> Group {
+        self.group
+    }
+
+    pub(super) fn choose(&mut self, group: Group) {
+        self.group = group;
+    }
+
+    /// Chooses the next group, or the previous one when `back`; round at the ends.
+    pub(super) fn step(&mut self, back: bool) {
+        let count = Group::EACH.len();
+        let by = if back { count - 1 } else { 1 };
+        self.group = Group::EACH[(self.group as usize + by) % count];
     }
 
     /// Takes the list the opening `ticket` asked for; true when there is one to search.
@@ -71,7 +121,8 @@ impl FileSearch {
         current
     }
 
-    /// The whole list of command search: `commands`, then the files found for `query`.
+    /// The list of command search: `commands`, then the files found for `query`, both
+    /// limited to the chosen group.
     pub(super) fn with_files(
         &self,
         mut commands: Vec<PaletteEntry>,
@@ -81,6 +132,9 @@ impl FileSearch {
             if asked == query {
                 commands.extend_from_slice(files);
             }
+        }
+        if self.group != Group::All {
+            commands.retain(|entry| Group::of(&entry.action) == self.group);
         }
         commands
     }
@@ -182,3 +236,7 @@ impl ArvineView {
 #[cfg(test)]
 #[path = "../../tests/unit/selfcheck_file_search.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_search_group.rs"]
+mod group_tests;
