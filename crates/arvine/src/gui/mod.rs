@@ -1114,7 +1114,8 @@ impl ArvineView {
                             .text_color(t.text_primary())
                             .child(terminal),
                     )
-                    .map(|pane| self.measured(pid, is_focused, self.drag_probe(pid, pane)))
+                    .map(|pane| self.drag_probe(pid, pane))
+                    .map(|pane| self.measured(pid, is_focused, pane))
             }
             SplitNode::Split {
                 axis,

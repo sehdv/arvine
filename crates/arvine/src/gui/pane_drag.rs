@@ -436,3 +436,16 @@ impl ArvineView {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_drag_probe_is_on_the_card_before_it_is_measured() {
+        let src = include_str!("mod.rs");
+        let probe = src.find(".map(|pane| self.drag_probe(pid, pane))");
+        let measured = src.find(".map(|pane| self.measured(pid, is_focused, pane))");
+        assert!(probe.is_some(), "no drag probe on the card");
+        assert!(measured.is_some(), "no measuring probe on the card");
+        assert!(probe < measured);
+    }
+}
