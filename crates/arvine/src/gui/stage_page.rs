@@ -6,18 +6,20 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use arvine_mux::commit::Committed;
 use arvine_mux::file_tree::FileStatus;
 use arvine_mux::stage::{FileDiff, LineKind, Part, Seen};
 use arvine_mux::stage_list::{changed_files, Changed, ChangedFile, Kind};
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{
     div, prelude::*, px, uniform_list, AnyElement, Context, Div, MouseButton, MouseDownEvent,
-    PromptLevel, Stateful, Subscription, Window,
+    PromptLevel, ScrollHandle, Stateful, Subscription, Window,
 };
 
 use super::code_peek_diff::visible;
 use super::diff_view::{render_diff_line, DiffLineKind, ParsedDiffLine};
 use super::edits_rail::{pill_look, status_letter};
+use super::stage_commit::{Messages, Sent};
 use super::tooltips::tip;
 use super::ArvineView;
 use crate::refresh::{git_refresh_due, GIT_REFRESH_INTERVAL};
@@ -128,6 +130,8 @@ pub struct Page {
     /// When the latest load started; none: read as soon as possible.
     last: Option<(WorkspaceId, Instant)>,
     hold: Hold,
+    /// The commit messages; unlike the rest they stay when the tab or folder changes.
+    pub messages: Messages,
 }
 
 impl Page {
@@ -138,6 +142,7 @@ impl Page {
         *self = Page {
             place,
             request: self.request + 1,
+            messages: std::mem::take(&mut self.messages),
             ..Page::default()
         };
     }
@@ -237,7 +242,7 @@ impl Page {
 
     /// The job a button press asks for. None: the button is inert now.
     pub fn press(&mut self, act: Act, target: Target) -> Option<Job> {
-        if self.hold != Hold::Free {
+        if self.hold != Hold::Free || self.committing() {
             return None;
         }
         let (_, cwd) = self.place.as_ref()?;
@@ -314,6 +319,45 @@ impl Page {
         self.hold = Hold::Rereading;
         self.last = None;
         true
+    }
+
+    pub fn tab(&self) -> Option<WorkspaceId> {
+        self.place.as_ref().map(|p| p.0)
+    }
+
+    pub fn committing(&self) -> bool {
+        let place = self.place.as_ref();
+        place.is_some_and(|(tab, cwd)| self.messages.busy(*tab, cwd))
+    }
+
+    /// Whether the Commit button works now.
+    pub fn can_commit(&self) -> bool {
+        self.hold == Hold::Free
+            && !self.committing()
+            && !self.lists.staged.is_empty()
+            && self
+                .tab()
+                .is_some_and(|tab| !self.messages.text(tab).trim().is_empty())
+    }
+
+    /// The commit the button asks for. None: the button is inert now.
+    pub fn start_commit(&mut self) -> Option<Sent> {
+        if !self.can_commit() {
+            return None;
+        }
+        let (tab, cwd) = self.place.clone()?;
+        self.note = None;
+        Some(self.messages.send(tab, cwd))
+    }
+
+    pub fn committed(&mut self, sent: &Sent, done: Result<Committed, String>) {
+        self.messages.answer(sent, done);
+        let place = self.place.as_ref();
+        if place.is_some_and(|(tab, cwd)| *tab == sent.tab || *cwd == sent.cwd) {
+            // Lists read before the commit ended are old.
+            self.drop_answers();
+            self.hold = Hold::Rereading;
+        }
     }
 
     pub fn choice(&self) -> Option<&Choice> {
@@ -484,9 +528,10 @@ fn rows(diff: &FileDiff) -> Vec<DiffRow> {
 /// The page as a view of its own: it reads git from its render only, so never while hidden.
 pub(super) struct StagePage {
     /// The switch: this page in place of the diff page.
-    on: bool,
+    pub(super) on: bool,
     theme: Theme,
-    page: Page,
+    pub(super) page: Page,
+    pub(super) message_scroll: ScrollHandle,
     focus_gained: bool,
     watch: Option<Subscription>,
 }
@@ -497,6 +542,7 @@ impl StagePage {
             on: false,
             theme,
             page: Page::default(),
+            message_scroll: ScrollHandle::new(),
             focus_gained: false,
             watch: None,
         }
@@ -832,14 +878,17 @@ impl Render for StagePage {
                 .child(text.to_string())
         };
         if let Some(why) = self.page.error() {
-            return page.child(line(why));
+            let page = page.child(line(why));
+            return page.children(self.commit_area(t, cx));
         }
         if !self.page.read {
-            return page.child("Reading...");
+            let page = page.child("Reading...");
+            return page.children(self.commit_area(t, cx));
         }
         page.children(self.page.note().map(line))
             .child(self.file_list(Side::Staged, cx))
             .child(self.file_list(Side::Unstaged, cx))
+            .children(self.commit_area(t, cx))
             .children(self.marked_bar(cx))
             .child(self.diff_area(cx))
     }
