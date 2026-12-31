@@ -223,6 +223,11 @@ fn write_git(git: &mut Command) -> Result<(), String> {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(50));
             }
+            Err(e) if e.contains("appears as both a file and as a directory") => {
+                return Err("a file and a folder cannot share a name: \
+                            stage or unstage the other one first"
+                    .into());
+            }
             done => return done.map(drop),
         }
     }
@@ -305,23 +310,30 @@ impl Repo {
     }
 
     fn unstaged(&self, path: &str) -> Result<FileDiff, String> {
-        let raw = &[
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--ignore-submodules=none",
-        ];
-        let listed = entries(&checked(self.git(raw).args(["--", path]))?);
-        if listed.iter().any(|e| e.path != path) {
-            return Err(format!("is a folder: {path}"));
-        }
+        // "diff-files", because "diff" writes the index when a file's time has changed.
+        let raw = &["diff-files", "--raw", "-z", "--ignore-submodules=none"];
+        let mut listed = entries(&checked(self.git(raw).args(["--", path]))?);
+        // A pathspec naming a folder takes in every file below it.
+        let below = listed.iter().any(|e| e.path != path);
+        listed.retain(|e| e.path == path);
         if listed.is_empty() {
+            // A file or a link may stand where a folder was; a junction is a folder to git.
+            let full = self.top.join(path);
+            let file = full.symlink_metadata().is_ok_and(|m| !m.is_dir())
+                && !(cfg!(windows) && full.is_dir());
+            if below && !file {
+                return Err(format!("is a folder: {path}"));
+            }
             return self.untracked(path);
         }
-        let mut git = self.git(&["diff"]);
-        git.args(DIFF_FLAGS).args(["--no-renames", "--", path]);
-        parse(path, &listed, &checked(&mut git)?)
+        let mut git = self.git(&["diff-files", "-p"]);
+        git.args(DIFF_FLAGS).args(["--", path]);
+        let text = checked(&mut git)?;
+        // A file whose time or line endings alone differ is listed with an empty patch.
+        if text.is_empty() {
+            listed.clear();
+        }
+        parse(path, &listed, &text)
     }
 
     /// An untracked file as a new one, read through a throwaway index so that line endings
@@ -356,18 +368,28 @@ impl Repo {
             let below = format!("{name}/");
             listed.iter().any(|e| e.path.starts_with(&below))
         };
-        let renamed_from = listed.iter().find(|e| e.path == path).map(|e| &e.old_path);
-        if folder(path) || renamed_from.is_some_and(|old| folder(old)) {
-            return Err(format!("is a folder: {path}"));
-        }
-        listed.retain(|e| e.path == path);
-        let Some(entry) = listed.first() else {
+        let Some(at) = listed.iter().position(|e| e.path == path) else {
+            if folder(path) {
+                return Err(format!("is a folder: {path}"));
+            }
             return parse(path, &[], &[]);
         };
-        let mut git = self.git(&["diff", "--cached"]);
-        git.args(DIFF_FLAGS)
-            .args(["-M", "--", &entry.old_path, path]);
-        parse(path, &listed, &checked(&mut git)?)
+        let entry = listed.swap_remove(at);
+        let mut git = self.git(&["diff"]);
+        git.args(DIFF_FLAGS);
+        let renamed = entry.status == "R";
+        if renamed && entry.modes[0] != SUBMODULE {
+            // Blob against blob: with pathspecs git may pair a name with another file below it.
+            git.arg(format!("HEAD:{}", entry.old_path))
+                .arg(format!(":0:{path}"));
+        } else {
+            // Below a file there is only the other side of a swap, which has another status.
+            git.args(["--cached", if renamed { "-M" } else { "--no-renames" }])
+                .arg(format!("--diff-filter={}", entry.status))
+                .args(["--", &entry.old_path, path]);
+        }
+        let text = checked(&mut git)?;
+        parse(path, &[entry], &text)
     }
 
     fn whole(&self, action: Action, path: &str, diff: &FileDiff) -> Result<(), String> {
@@ -383,32 +405,44 @@ impl Repo {
             Action::Discard => {
                 // shortcut: a change made between the "seen" check and this call is lost; git
                 // has no call that restores a file only if it still has a given content.
+                self.clear(path)?;
                 write_git(self.git(&["checkout-index", "-f", "--"]).arg(path))
             }
         }
     }
 
+    /// Removes the empty folders that stand where "path" is to be written.
+    fn clear(&self, path: &str) -> Result<(), String> {
+        for folder in self.nothing_in_the_way(path)? {
+            std::fs::remove_dir(folder).map_err(|e| format!("remove a folder at {path}: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Checking a file out would delete a folder in its place, or a file in place of one of
-    /// its folders, together with whatever is in there.
-    fn nothing_in_the_way(&self, path: &str) -> Result<(), String> {
+    /// its folders, together with whatever is in there. A folder that holds only folders is
+    /// not in the way: those are returned, deepest first.
+    fn nothing_in_the_way(&self, path: &str) -> Result<Vec<PathBuf>, String> {
         let full = self.top.join(path);
         let is_dir = |p: &Path| p.symlink_metadata().map(|m| m.is_dir()).ok();
         let mut folders = full.ancestors().skip(1).take_while(|p| *p != self.top);
         // Git on Windows takes a junction for a folder and may empty it.
-        if is_dir(&full) == Some(true)
-            || (cfg!(windows) && full.is_dir())
-            || folders.any(|p| is_dir(p) == Some(false))
-        {
+        let mut empty = Vec::new();
+        let blocked = match is_dir(&full) {
+            Some(true) => !only_folders(&full, &mut empty),
+            _ => cfg!(windows) && full.is_dir(),
+        };
+        if blocked || folders.any(|p| is_dir(p) == Some(false)) {
             return Err(format!("something else is in the way of {path}"));
         }
-        Ok(())
+        Ok(empty)
     }
 
     /// Puts the index entries of "path", and of its old name, back to what HEAD has, in one
     /// write of the index.
     fn reset(&self, path: &str, old_path: Option<&str>) -> Result<(), String> {
         let head = output(&mut self.git(&["rev-parse", "--verify", "-q", "HEAD"]))?;
-        let mut update = self.git(&["update-index", "--add"]);
+        let mut back = Vec::new();
         let mut gone = Vec::new();
         for name in old_path.into_iter().chain([path]) {
             let listed = if head.status.success() {
@@ -424,16 +458,17 @@ impl Repo {
                 (found == name && kind != "tree").then(|| format!("{mode},{oid},{name}"))
             });
             match entry {
-                Some(entry) => {
-                    update.args(["--cacheinfo", &entry]);
-                }
-                None => gone.push(name),
+                Some(entry) => back.extend(["--cacheinfo".to_string(), entry]),
+                // "./" so that no name is read as an option.
+                None => gone.push(format!("./{name}")),
             }
         }
+        // Removals first: after a swap a name to remove stands where one to restore goes.
+        let mut update = self.git(&["update-index", "--add"]);
         if !gone.is_empty() {
-            update.args(["--force-remove", "--"]).args(gone);
+            update.arg("--force-remove").args(gone);
         }
-        write_git(&mut update)
+        write_git(update.args(back))
     }
 
     fn apply(
@@ -473,8 +508,26 @@ impl Repo {
         if reverse {
             git.arg("--reverse");
         }
+        if action == Action::Discard {
+            self.clear(path)?;
+        }
         write_git(git.arg("--").arg(&file))
     }
+}
+
+/// Whether there are only folders in "dir", which are collected with it, deepest first.
+/// Links are not followed and count as something else.
+fn only_folders(dir: &Path, found: &mut Vec<PathBuf>) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let folders = entries.all(|entry| {
+        entry.is_ok_and(|e| {
+            e.file_type().is_ok_and(|t| t.is_dir()) && only_folders(&e.path(), found)
+        })
+    });
+    found.push(dir.to_path_buf());
+    folders
 }
 
 fn parse(path: &str, listed: &[Entry], text: &[u8]) -> Result<FileDiff, String> {
@@ -495,8 +548,9 @@ fn parse(path: &str, listed: &[Entry], text: &[u8]) -> Result<FileDiff, String> 
         modes: entry.map(|e| e.modes.clone()).unwrap_or_default(),
         untracked: false,
     };
-    // The modes too: they are all that changes when only the executable bit does.
-    diff.modes.hash(&mut hasher);
+    // The modes too: they are all that changes when only the executable bit does. And the old
+    // name, which the text of a rename without a change does not hold.
+    (&diff.modes, &diff.old_path).hash(&mut hasher);
     diff.seen = Seen(hasher.finish());
     let mut in_header = true;
     for line in text.split_inclusive(|&b| b == b'\n') {
