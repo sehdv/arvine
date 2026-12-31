@@ -142,6 +142,7 @@ arvine pane tail [--workspace <ws>] [--lines N] [--json] <pane>      # Last line
 arvine focus <ws> <pane>                                            # Focus a workspace and pane
 arvine close <ws> <pane>                                            # Close a pane
 arvine move <ws> <pane> --to <ws>                                   # Move a pane to another workspace (its program keeps running)
+arvine move <ws> <pane> --left-of|--right-of|--above|--below|--swap-with <pane>  # Move a pane beside another pane of the same workspace, or swap the two
 arvine detach <ws> <pane> [--name <n>]                              # Move a pane into its own new workspace
 arvine rename <ws> <name>                                           # Rename a workspace (trimmed, at most 48 characters)
 arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] [--kind needs-input|finished] <body>
