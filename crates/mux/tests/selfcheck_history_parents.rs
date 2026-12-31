@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::slice;
 
 use arvine_mux::history::{find_commits, recent_commits, recent_with_parents, Commit};
 
@@ -115,7 +116,7 @@ fn a_merge_and_an_octopus_keep_the_order_of_their_parents() {
     let side = repo.branch("side", &root, 7);
     let merge = repo.merge(8, &["side"]);
     assert_eq!(listed(repo.path(), 1), [entry(&merge, &[&octopus, &side])]);
-    assert_eq!(parents_of(repo.path(), &side), [root.clone()]);
+    assert_eq!(parents_of(repo.path(), &side), slice::from_ref(&root));
     for limit in [0, 2, 5, 100] {
         listed(repo.path(), limit);
     }
@@ -132,7 +133,7 @@ fn dates_that_run_backwards_change_nothing() {
         listed(repo.path(), limit);
     }
     assert_eq!(parents_of(repo.path(), &merge), [old.clone(), side.clone()]);
-    assert_eq!(parents_of(repo.path(), &old), [root.clone()]);
+    assert_eq!(parents_of(repo.path(), &old), slice::from_ref(&root));
     assert_eq!(parents_of(repo.path(), &side), [root]);
 }
 
@@ -355,7 +356,7 @@ fn grafts_replaced_parents_and_an_orphan_branch() {
     repo.git(&["replace", "--graft", &b]);
     assert_eq!(listed(repo.path(), 9), [entry(&c, &[&b]), entry(&b, &[])]);
     repo.git(&["config", "core.useReplaceRefs", "false"]);
-    assert_eq!(parents_of(repo.path(), &b), [a.clone()]);
+    assert_eq!(parents_of(repo.path(), &b), slice::from_ref(&a));
 
     repo.git(&["checkout", "-q", "--orphan", "new"]);
     assert_eq!(recent_with_parents(repo.path(), 9), Ok(Vec::new()));
