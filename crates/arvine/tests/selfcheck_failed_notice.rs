@@ -299,7 +299,7 @@ fn a_real_program_stopped_with_ctrl_c_is_no_failure() {
     for (program, args, ready) in &table {
         let session = start(program, args).expect("spawn");
         let code = stop_with_ctrl_c(&session, ready);
-        if code.map_or(true, |c| failed_body(c).is_some()) {
+        if code.is_none_or(|c| failed_body(c).is_some()) {
             wrong.push(format!("{program} {args:?}: {code:?}"));
         }
     }

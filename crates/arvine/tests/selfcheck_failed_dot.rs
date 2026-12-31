@@ -171,14 +171,14 @@ mod gui {
                     appearance,
                     ..UiPrefs::default()
                 };
-                all.push(Theme::from_prefs(prefs.clone()));
+                all.push(Theme::from_prefs(prefs));
                 for glass_style in [GlassStyle::FrostedLiquid, GlassStyle::Liquid] {
                     for opacity_pct in 0..=100 {
                         all.push(Theme::from_prefs(UiPrefs {
                             frosted: true,
                             glass_style,
                             opacity_pct,
-                            ..prefs.clone()
+                            ..prefs
                         }));
                     }
                 }
