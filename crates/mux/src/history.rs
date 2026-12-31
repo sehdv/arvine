@@ -37,7 +37,7 @@ pub fn recent_commits(cwd: &Path, limit: usize) -> Result<Vec<Commit>, String> {
     if !has_commit(cwd, deadline)? {
         return Ok(Vec::new());
     }
-    log(cwd, deadline, &[&count(limit), "HEAD"])
+    log(cwd, deadline, &[], &[&count(limit), "HEAD"])
 }
 
 /// Blocking. The newest `limit` commits from HEAD that have `text` in the message
@@ -56,10 +56,6 @@ pub fn find_commits(cwd: &Path, text: &str, limit: usize) -> Result<Vec<Commit>,
         return Ok(Vec::new());
     }
     let count = count(limit);
-    let search = |args: &[&str]| {
-        let all = [&[&count, "-i", "--no-notes"], args, &["HEAD"]].concat();
-        log(cwd, deadline, &all)
-    };
     // git ignores the case of non-ASCII letters only for fixed text. It reads
     // fixed text wrongly after `\E`, so that goes as a regular expression.
     // shortcut: with `\E` the case of such letters counts; drop the rule when
@@ -69,6 +65,13 @@ pub fn find_commits(cwd: &Path, text: &str, limit: usize) -> Result<Vec<Commit>,
         ("--fixed-strings", text.to_string())
     } else {
         ("--basic-regexp", escape(text))
+    };
+    // In a UTF-8 locale a regular expression does not match over bytes that are
+    // not UTF-8. In the C locale it reads bytes, and ASCII case is still ignored.
+    let env: &[(&str, &str)] = if fixed { &[] } else { &[("LC_ALL", "C")] };
+    let search = |args: &[&str]| {
+        let all = [&[&count, "-i", "--no-notes"], args, &["HEAD"]].concat();
+        log(cwd, deadline, env, &all)
     };
     let mut runs = vec![search(&[mode, &format!("--grep={pattern}")])?];
     // A name has no angle bracket.
@@ -84,7 +87,8 @@ pub fn find_commits(cwd: &Path, text: &str, limit: usize) -> Result<Vec<Commit>,
         }
         runs.push(found);
     }
-    if text.len() >= 4 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // No id is longer than 64 digits, and git aborts on a longer start.
+    if (4..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit()) {
         runs.push(find_by_id(
             cwd,
             deadline,
@@ -130,7 +134,7 @@ fn find_by_id(
     let mut commits = Vec::new();
     // A command line holds only so many ids.
     for some in objects.chunks(300) {
-        commits.extend(log(cwd, deadline, &[&["--no-walk"], some].concat())?);
+        commits.extend(log(cwd, deadline, &[], &[&["--no-walk"], some].concat())?);
     }
     // A tag leads to a commit with another id.
     commits.retain(|c| c.id.starts_with(start));
@@ -193,10 +197,15 @@ fn count(limit: usize) -> String {
 }
 
 /// The commits that `git log` lists for `args`, with the names as written.
-fn log(cwd: &Path, deadline: Instant, args: &[&str]) -> Result<Vec<Commit>, String> {
+fn log(
+    cwd: &Path,
+    deadline: Instant,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Result<Vec<Commit>, String> {
     let format = "--format=%H%x00%h%x00%an%x00%ct%x00%P%x00%s";
     let args = [&LOG[..], &["--no-mailmap", format], args, &["--"]].concat();
-    Ok(parse_log(&whole(git(cwd, deadline, &args)?)?))
+    Ok(parse_log(&whole(git_with(cwd, deadline, env, &args)?)?))
 }
 
 /// Records of six NUL-ended fields; one that was cut off is left out.
@@ -306,6 +315,16 @@ const DIFF: [&str; 13] = [
 
 /// Git's output, at most one byte over [`CAP`]. It fails with git's short reason.
 fn git(cwd: &Path, deadline: Instant, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_with(cwd, deadline, &[], args)
+}
+
+/// [`git`] with `env` added to what it inherits.
+fn git_with(
+    cwd: &Path,
+    deadline: Instant,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
     let mut git = Command::new("git");
     git.arg("--no-optional-locks")
         .arg("-C")
@@ -317,6 +336,7 @@ fn git(cwd: &Path, deadline: Instant, args: &[&str]) -> Result<Vec<u8>, String> 
         // The driver of files without an attribute could call every file binary.
         .args(["-c", "diff.default.binary=auto"])
         .args(args)
+        .envs(env.iter().copied())
         // It would change the lines of context.
         .env_remove("GIT_DIFF_OPTS")
         // A partial clone would download the missing files into the repository.
