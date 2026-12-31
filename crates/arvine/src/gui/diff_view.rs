@@ -749,10 +749,10 @@ impl ArvineView {
                                                     icons::icon(
                                                         icons::FOLDER_OPEN,
                                                         12.,
-                                                        t.icon(),
+                                                        t.text_muted(),
                                                     )
                                                     .group_hover("diff-file-open", |s| {
-                                                        s.text_color(t.text_primary())
+                                                        s.text_color(t.icon())
                                                     }),
                                                 ),
                                         ),
