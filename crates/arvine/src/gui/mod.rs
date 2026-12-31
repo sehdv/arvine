@@ -77,7 +77,7 @@ use gpui::{
 
 use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
-use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
+use crate::palette::{build_palette_entries, filter_palette};
 use crate::refresh::{git_refresh_due, may_refresh};
 use crate::shortcuts::{is_leader, leader_action, leader_live, prompt_key, PromptKey};
 use crate::terminal_input::{map_keystroke, tab_step, AppShortcut, InputAction};
@@ -676,64 +676,6 @@ impl ArvineView {
         self.zen_mode = !self.zen_mode;
         self.overview_mode = overview::mode_on_zen_change(self.zen_mode);
         self.overview_hover = false;
-    }
-
-    pub(super) fn execute_palette_action(
-        &mut self,
-        action: PaletteAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_palette = false;
-        self.palette_query.clear();
-        self.palette_selected = 0;
-        self.file_search.close();
-        match action {
-            PaletteAction::NewWorkspace => self.spawn_new_workspace(window, cx),
-            PaletteAction::NewWorktree => self.spawn_worktree_workspace(window, cx),
-            PaletteAction::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
-            PaletteAction::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
-            PaletteAction::ClosePane => self.run_shortcut(AppShortcut::ClosePane, window, cx),
-            PaletteAction::CodePeek => self.open_peek(cx),
-            PaletteAction::ToggleBarn => {
-                self.open_overview_section(overview::Section::Barn, cx);
-            }
-            PaletteAction::ToggleDiff => {
-                self.open_overview_page(overview::OverviewPage::Diff, cx);
-            }
-            PaletteAction::ToggleGlass => self.toggle_frosted(window, cx),
-            PaletteAction::ToggleSync => {
-                self.sync_input = !self.sync_input;
-                cx.notify();
-            }
-            PaletteAction::ToggleZoom => self.toggle_zoom(cx),
-            PaletteAction::ToggleZen => {
-                self.toggle_zen_mode();
-                cx.notify();
-            }
-            PaletteAction::NextUnread => self.jump_next_unread(window, cx),
-            PaletteAction::CopyBuffer => self.run_shortcut(AppShortcut::CopyBuffer, window, cx),
-            PaletteAction::ScrollBottom => self.scroll_active_pty(false, usize::MAX, cx),
-            PaletteAction::FocusWorkspace(ws_id) => {
-                self.wiring.tab.leave();
-                let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = mgr.select_workspace(ws_id);
-                drop(mgr);
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
-            }
-            PaletteAction::OpenFile { root, path, line } => {
-                self.open_file_page(root, path, line, cx);
-            }
-            PaletteAction::FocusPane(ws_id, pane_id) => {
-                self.wiring.tab.leave();
-                let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = mgr.focus_pane(ws_id, pane_id);
-                drop(mgr);
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
-            }
-        }
     }
 
     fn write_active_pty(&mut self, data: &[u8]) {
