@@ -8,6 +8,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::git_turn::{take, Action};
 use crate::stage::{checked, command};
 
 /// Hooks can be slow.
@@ -35,6 +36,7 @@ fn commit_within(cwd: &Path, message: &str, limit: Duration) -> Result<Committed
         return Err("write a commit message first".into());
     }
     let top = PathBuf::from(read(cwd, &["rev-parse", "--show-toplevel"])?);
+    let _turn = take(cwd, Action::Commit)?;
     refuse(&top)?;
     let before = head(&top);
 

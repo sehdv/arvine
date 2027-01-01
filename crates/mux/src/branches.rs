@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::git_turn::{take, Action};
 use crate::history::{git, whole};
 
 /// For all the git runs that only read, together. The switch itself has no limit.
@@ -107,6 +108,7 @@ pub fn switch_branch(cwd: &Path, name: &str) -> Result<(), String> {
         let name: String = name.chars().take(100).collect();
         return Err(format!("no such local branch: {name:?}"));
     }
+    let _turn = take(cwd, Action::Switch)?;
     // The switch can remove the folder it was asked from, so HEAD is read from the top.
     let top = git(cwd, deadline, &["rev-parse", "--show-toplevel"]);
     let top = top

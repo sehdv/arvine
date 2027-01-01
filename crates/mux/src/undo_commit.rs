@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::commit::{busy, read};
+use crate::git_turn::{take, Action};
 
 /// Written to the reflog.
 const REASON: &str = "arvine: undo commit";
@@ -42,6 +43,7 @@ fn head(cwd: &Path) -> Option<(Option<String>, Undoable)> {
 /// detached HEAD the first commit is refused, as there is no branch to empty.
 pub fn undo_commit(cwd: &Path, made: &Undoable) -> Result<String, String> {
     let top = PathBuf::from(read(cwd, &["rev-parse", "--show-toplevel"])?);
+    let _turn = take(cwd, Action::Undo)?;
     busy(&top)?;
     let name = match head(&top) {
         Some((name, at)) if at == *made => name,
