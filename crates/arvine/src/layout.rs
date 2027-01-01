@@ -5,24 +5,23 @@ use arvine_mux::workspace::{PaneId, SplitAxis, SplitNode};
 // Header is h(px(30)) at gui/pane_header.rs:37; the pane has border_1 top and bottom.
 const PANE_HEADER_PX: f32 = 30.0 + 2.0;
 const PANE_PADDING_PX: f32 = 16.0;
-use crate::resize::GAP_PX as SPLIT_GAP_PX;
-use crate::resize::MIN_H_PX as MIN_PANE_HEIGHT_PX;
-use crate::resize::MIN_W_PX as MIN_PANE_WIDTH_PX;
+use crate::resize::{min_extent, GAP_PX as SPLIT_GAP_PX};
 const PANE_BORDER_PX: f32 = 2.0;
 /// `(width, height)` of a cell until the first paint: Consolas at `text_xs`.
 pub const FALLBACK_CELL_PX: (f32, f32) = (6.6, 19.0);
 
 /// Compute `(cols, rows)` for every leaf pane in `layout` given the available
-/// canvas pixel dimensions. Respects pane minimum dimensions and clamps safely
-/// against `NaN`, infinite, or negative bounds.
+/// canvas pixel dimensions, from the size each pane is drawn with: no side of a
+/// split goes under its minimum, and the canvas grows when the minimums need it.
+/// `NaN`, infinite, or negative bounds count as the smallest canvas.
 pub fn compute_pane_grid_sizes(
     layout: &SplitNode,
     canvas_width_px: f32,
     canvas_height_px: f32,
     cell_px: (f32, f32),
 ) -> BTreeMap<PaneId, (u16, u16)> {
-    let w = sanitize_dim(canvas_width_px, MIN_PANE_WIDTH_PX);
-    let h = sanitize_dim(canvas_height_px, MIN_PANE_HEIGHT_PX);
+    let w = sanitize_dim(canvas_width_px, min_extent(layout, SplitAxis::Horizontal));
+    let h = sanitize_dim(canvas_height_px, min_extent(layout, SplitAxis::Vertical));
     let mut out = BTreeMap::new();
     walk(layout, w, h, cell_px, &mut out);
     out
@@ -38,10 +37,26 @@ fn sanitize_dim(value: f32, min: f32) -> f32 {
 
 fn px_to_cells(width_px: f32, height_px: f32, (cell_w, cell_h): (f32, f32)) -> (u16, u16) {
     let inner_w = (width_px - PANE_BORDER_PX - PANE_PADDING_PX).max(150.0);
-    let inner_h = (height_px - PANE_HEADER_PX - PANE_PADDING_PX).max(96.0);
+    let inner_h = height_px - PANE_HEADER_PX - PANE_PADDING_PX;
     let cols = (inner_w / cell_w).floor().clamp(20.0, 400.0) as u16;
-    let rows = (inner_h / cell_h).floor().clamp(6.0, 150.0) as u16;
+    let rows = (inner_h / cell_h).floor().clamp(2.0, 150.0) as u16;
     (cols, rows)
+}
+
+/// The lengths of both sides of a split `len` long, as drawn: each its share of the
+/// ratio, but not under its minimum.
+fn sides(
+    len: f32,
+    ratio: f32,
+    first: &SplitNode,
+    second: &SplitNode,
+    axis: SplitAxis,
+) -> (f32, f32) {
+    let avail = (len - SPLIT_GAP_PX).max(0.0);
+    let a = (avail * ratio)
+        .min(avail - min_extent(second, axis))
+        .max(min_extent(first, axis));
+    (a, avail - a)
 }
 
 fn walk(
@@ -53,9 +68,7 @@ fn walk(
 ) {
     match node {
         SplitNode::Leaf(pid) => {
-            let eff_w = width_px.max(MIN_PANE_WIDTH_PX);
-            let eff_h = height_px.max(MIN_PANE_HEIGHT_PX);
-            out.insert(*pid, px_to_cells(eff_w, eff_h, cell_px));
+            out.insert(*pid, px_to_cells(width_px, height_px, cell_px));
         }
         SplitNode::Split {
             axis,
@@ -70,14 +83,14 @@ fn walk(
             };
             match axis {
                 SplitAxis::Horizontal => {
-                    let avail = (width_px - SPLIT_GAP_PX).max(0.0);
-                    walk(first, avail * r, height_px, cell_px, out);
-                    walk(second, avail * (1.0 - r), height_px, cell_px, out);
+                    let (a, b) = sides(width_px, r, first, second, *axis);
+                    walk(first, a, height_px, cell_px, out);
+                    walk(second, b, height_px, cell_px, out);
                 }
                 SplitAxis::Vertical => {
-                    let avail = (height_px - SPLIT_GAP_PX).max(0.0);
-                    walk(first, width_px, avail * r, cell_px, out);
-                    walk(second, width_px, avail * (1.0 - r), cell_px, out);
+                    let (a, b) = sides(height_px, r, first, second, *axis);
+                    walk(first, width_px, a, cell_px, out);
+                    walk(second, width_px, b, cell_px, out);
                 }
             }
         }
@@ -87,6 +100,7 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resize::MIN_H_PX;
 
     fn hsplit(a: PaneId, b: PaneId) -> SplitNode {
         SplitNode::Split {
@@ -132,9 +146,10 @@ mod tests {
         };
         let l = SplitNode::Leaf;
         let tree = v(v(l(1), l(2)), v(l(3), l(4)));
-        let h = 4.0 * MIN_PANE_HEIGHT_PX + 3.0 * SPLIT_GAP_PX;
+        let h = 4.0 * MIN_H_PX + 3.0 * SPLIT_GAP_PX;
         let m = compute_pane_grid_sizes(&tree, 1000.0, h, FALLBACK_CELL_PX);
-        assert!(m.values().all(|c| c.1 >= 6), "{m:?}");
+        // Each pane is at the 100 px minimum, which shows two rows.
+        assert!(m.values().all(|c| c.1 == 2), "{m:?}");
         assert!(m.values().all(|c| c.0 == m[&1].0), "{m:?}");
     }
 
