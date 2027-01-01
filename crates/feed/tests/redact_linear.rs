@@ -77,7 +77,7 @@ fn results_match_the_previous_implementation() {
         }
     }
     // Recorded again when the rules for tokens beside letters were joined.
-    assert_eq!(hash, 5_718_512_483_810_454_023);
+    assert_eq!(hash, 15_582_903_763_538_230_143);
 }
 
 #[test]

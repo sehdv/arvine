@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 const REDACTED: &str = "[redacted]";
 const MAX_SUMMARY_BYTES: usize = 200;
@@ -242,8 +242,23 @@ struct Ends<'a> {
     cookie: Vec<usize>,
     colon: Vec<usize>,
     blocks: Blocks<'a>,
-    /// Token shapes that will be hidden, in text order, overlaps joined.
-    tokens: Vec<(usize, usize)>,
+    /// Token shapes that will be hidden.
+    tokens: Hidden,
+}
+
+/// Ranges that will be hidden, start to end, overlapping ones joined.
+type Hidden = BTreeMap<usize, usize>;
+
+/// Adds `s..e`, joined with what it overlaps; ranges that only touch keep a marker each.
+fn hide(hidden: &mut Hidden, mut s: usize, mut e: usize) {
+    while let Some((&a, &b)) = hidden.range(..e).next_back() {
+        if b <= s {
+            break;
+        }
+        hidden.remove(&a);
+        (s, e) = (s.min(a), e.max(b));
+    }
+    hidden.insert(s, e);
 }
 
 /// For every index, the first position at or after it where the scan stops, else `len`.
@@ -260,11 +275,14 @@ fn scan(len: usize, step: impl Fn(usize) -> usize) -> Vec<usize> {
 }
 
 impl<'a> Ends<'a> {
-    fn new(c: &'a [char]) -> Self {
+    fn new(c: &'a [char], tokens: Hidden) -> Self {
         let n = c.len();
         let bare = scan(n, |k| match c[k] {
             x if x.is_whitespace() || is_quote(x) || matches!(x, '&' | ';') => 0,
-            '\\' if matches!(c.get(k + 1), None | Some('n' | 'r' | 't' | '"' | '\'')) => 0,
+            '\\' if matches!(c.get(k + 1), None | Some('"' | '\'')) => 0,
+            // An escaped line break ends a value, unless a token starts at its letter: after the
+            // first pass a marker stands there, and the value goes on.
+            '\\' if matches!(c[k + 1], 'n' | 'r' | 't') && !tokens.contains_key(&(k + 1)) => 0,
             '\\' => 2,
             _ => 1,
         });
@@ -307,7 +325,7 @@ impl<'a> Ends<'a> {
             cookie,
             colon,
             blocks: Blocks::new(c),
-            tokens: Vec::new(),
+            tokens,
         }
     }
 
@@ -363,7 +381,7 @@ fn word_eq(c: &[char], s: usize, e: usize, w: &str) -> bool {
 }
 
 /// `NAME=value`, `NAME: value`, `"NAME":"value"` where NAME looks like a secret.
-fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>, typed: &mut Vec<usize>) {
     let c = ends.c;
     for i in 0..c.len() {
         if c[i] != '=' && c[i] != ':' {
@@ -412,7 +430,7 @@ fn assignment_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
             v = skip_ws_escapes(c, e);
         }
         if c[i] == ':' {
-            typed_value(ends, v, out);
+            typed.push(v);
         }
         let mut escaped = false;
         while c.get(v) == Some(&'\\') {
@@ -529,39 +547,41 @@ fn expr_end(c: &[char], v: usize) -> Option<usize> {
 /// The value of `name: Type = value`, where `t` starts the type. The `=` is not the name's if an
 /// unbalanced `,` `)` or `;` comes first. A value that is not quoted or bracketed is an
 /// expression; only one left open (`Some(`) goes with its whole block.
-fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
+fn typed_value(ends: &Ends, mut t: usize, hidden: &Hidden) -> Option<(usize, usize)> {
     let c = ends.c;
     // Bounded so repeated `key:` stays linear.
     let mut limit = t + 200;
     let mut depth = 0_usize;
     while t < limit.min(c.len()) {
-        // A token that will be hidden counts as its marker, so a second pass reads the same.
-        let next = ends.tokens.partition_point(|&(_, e)| e <= t);
-        if let Some(&(s, e)) = ends.tokens.get(next) {
-            if s <= t {
-                limit += (e - t).saturating_sub(REDACTED.len());
-                t = e;
-                continue;
-            }
+        // What will be hidden counts as its marker, so a second pass reads the same.
+        if let Some((&s, &e)) = hidden.range(..=t).next_back().filter(|(_, &e)| e > t) {
+            let cost = if s < t {
+                (e - t).min(REDACTED.len())
+            } else {
+                REDACTED.len()
+            };
+            limit = (limit + (e - t)).saturating_sub(cost);
+            t = e;
+            continue;
         }
         if matches!(c[t], ',' | ')') && depth == 0 {
-            return;
+            return None;
         }
         depth += usize::from(matches!(c[t], '(' | '[' | '<'));
         depth = depth.saturating_sub(usize::from(matches!(c[t], ')' | ']' | '>')));
         match (c[t], c.get(t + 1)) {
             // The arrow's `>` closes nothing.
             ('=', Some('>')) => t += 2,
-            ('=', Some('=')) => return,
+            ('=', Some('=')) => return None,
             ('=', _) => break,
             // `[u8; 32]`
             (';', _) if depth > 0 => t += 1,
             (x, _) if x.is_alphanumeric() || " \t_.:<>[](),&'|?*".contains(x) => t += 1,
-            _ => return,
+            _ => return None,
         }
     }
     if t >= limit.min(c.len()) {
-        return;
+        return None;
     }
     let v = skip_ws_escapes(c, t + 1);
     let (s, e) = match c.get(v) {
@@ -569,15 +589,13 @@ fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
         Some('[') if c.get(v + 1) == Some(&']') => (v, ends.blocks.end_of(v)),
         Some(&x) if is_quote(x) || x == '{' || x == '[' => ends.value_range_in(v, false, true),
         Some(_) => (v, expr_end(c, v).unwrap_or_else(|| ends.blocks.end_of(v))),
-        None => return,
+        None => return None,
     };
-    if e > s {
-        out.push((s, e));
-    }
+    (e > s).then_some((s, e))
 }
 
 /// Go's `var password string = "x"`: the name and type have no `:` between them.
-fn go_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+fn go_ranges(ends: &Ends, typed: &mut Vec<usize>) {
     let c = ends.c;
     for w in words(c).windows(3) {
         let [(ks, ke), (s, e), (t, _)] = [w[0], w[1], w[2]];
@@ -586,7 +604,7 @@ fn go_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
             && sensitive_name(&c[s..e])
             && !matches!(c[t], '=' | ':')
         {
-            typed_value(ends, t, out);
+            typed.push(t);
         }
     }
 }
@@ -742,9 +760,8 @@ fn long_after_auth_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// Known credential shapes and the word after `Bearer`.
-fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>, tokens: &mut Vec<(usize, usize)>) {
-    let c = ends.c;
+/// Collects the known credential shapes, and where each bare `bearer` word ends.
+fn token_ranges(c: &[char], tokens: &mut Vec<(usize, usize)>, bearers: &mut Vec<usize>) {
     let mut i = 0;
     while i < c.len() {
         if !is_name(c[i]) {
@@ -757,11 +774,7 @@ fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>, tokens: &mut Vec<(us
         }
         let run: String = c[start..i].iter().collect();
         if run.eq_ignore_ascii_case("bearer") {
-            let v = skip_spaces(c, i);
-            let (s, e) = ends.value_range(v);
-            if e > s {
-                out.push((s, e));
-            }
+            bearers.push(i);
         }
         run_ranges(&run, start, i, tokens);
     }
@@ -902,8 +915,9 @@ impl Tail {
                     .all(|&x| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'-' | b'.'))
             })
         };
-        // shortcut: a gh?_ or npm_ token with ASCII letters or digits stuck to its end stays
-        // unmasked; loosen the exact length only if such text turns up.
+        // shortcut: a gh?_ or npm_ token right after an ASCII letter or digit stays unmasked when
+        // letters or digits, ASCII or not, are stuck to its end; loosen the exact length only if
+        // such text turns up.
         let exact = |p: &str, n: usize| {
             w.strip_prefix(p).is_some_and(|b| {
                 b.as_bytes().get(..n).is_some_and(|t| {
@@ -1013,27 +1027,45 @@ pub fn redact(input: &str) -> String {
 /// [`redact`] for command output: a credentials file name alone does not blank the text.
 pub fn redact_output(input: &str) -> String {
     let c: Vec<char> = input.chars().collect();
-    let mut ends = Ends::new(&c);
-    let mut ranges = Vec::new();
-    let mut tokens = Vec::new();
-    token_ranges(&ends, &mut ranges, &mut tokens);
-    tokens.sort_unstable();
-    tokens.dedup_by(|next, kept| {
-        let overlaps = next.0 < kept.1;
-        if overlaps {
-            kept.1 = kept.1.max(next.1);
+    let (mut found, mut bearers) = (Vec::new(), Vec::new());
+    token_ranges(&c, &mut found, &mut bearers);
+    let mut tokens = Hidden::new();
+    for (s, e) in found {
+        hide(&mut tokens, s, e);
+    }
+    let mut ranges: Vec<_> = tokens.iter().map(|(&s, &e)| (s, e)).collect();
+    let ends = Ends::new(&c, tokens);
+    for i in bearers {
+        let (s, e) = ends.value_range(skip_spaces(&c, i));
+        if e > s {
+            ranges.push((s, e));
         }
-        overlaps
-    });
-    ranges.extend_from_slice(&tokens);
-    ends.tokens = tokens;
+    }
+    let mut typed = Vec::new();
     pem_ranges(&c, &mut ranges);
-    assignment_ranges(&ends, &mut ranges);
-    go_ranges(&ends, &mut ranges);
+    assignment_ranges(&ends, &mut ranges, &mut typed);
+    go_ranges(&ends, &mut typed);
     flag_ranges(&ends, &mut ranges);
     userinfo_ranges(&c, &mut ranges);
     short_flag_ranges(&ends, &mut ranges);
     long_after_auth_ranges(&c, &mut ranges);
+    // A typed value is looked for past the tokens, and once more past everything that will be
+    // hidden, which is what a second pass sees.
+    typed.sort_unstable();
+    for &t in &typed {
+        ranges.extend(typed_value(&ends, t, &ends.tokens));
+    }
+    let mut hidden = Hidden::new();
+    for &(s, e) in &ranges {
+        hide(&mut hidden, s, e);
+    }
+    // In text order, so that a later start sees what an earlier one found.
+    for &t in &typed {
+        if let Some((s, e)) = typed_value(&ends, t, &hidden) {
+            hide(&mut hidden, s, e);
+            ranges.push((s, e));
+        }
+    }
     ranges.sort_unstable();
     let mut out = String::with_capacity(input.len());
     let mut pos = 0;
