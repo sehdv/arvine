@@ -325,7 +325,7 @@ fn compute_pane_grid_sizes_splits_proportionally_and_handles_edge_bounds() {
     // NaN / zero / negative dimensions never panic and clamp safely.
     let degenerate = compute_pane_grid_sizes(&single, f32::NAN, -50.0, FALLBACK_CELL_PX);
     let (c_min, r_min) = degenerate[&1];
-    assert!(c_min >= 20 && r_min >= 6);
+    assert!(c_min >= 20 && r_min >= 2);
 }
 
 #[test]

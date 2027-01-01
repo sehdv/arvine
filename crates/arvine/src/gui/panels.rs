@@ -176,6 +176,7 @@ impl ArvineView {
                 let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = mgr.focus_pane(ws_id, pane_id);
                 drop(mgr);
+                self.reveal_again();
                 window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
