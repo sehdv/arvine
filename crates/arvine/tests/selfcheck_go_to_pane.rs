@@ -24,7 +24,7 @@ fn every_way_to_a_named_pane_asks_for_it_to_be_in_view() {
     for (file, from, to) in [
         // Leaving full size: header button, shortcut, menu and command search.
         ("mod.rs", "fntoggle_zoom(", "fncycle_workspace("),
-        ("mod.rs", "PaletteAction::FocusPane(", "fnwrite_active_pty("),
+        ("panels.rs", "PaletteAction::FocusPane(", "fnpalette_row("),
         ("mod.rs", "fnjump_next_unread(", "fntoggle_zen_mode("),
         // The Overview's list.
         ("overview.rs", "mgr.focus_pane(ws_id,pid);", "cx.notify();"),

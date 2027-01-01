@@ -46,6 +46,8 @@ pub enum Control {
     Theme,
     Surface,
     Opacity,
+    TerminalFont,
+    TerminalSize,
     ReviewMode,
     AutoAdvance,
     KeepHistory,
@@ -101,6 +103,18 @@ pub fn rows() -> Vec<Row> {
             Control::Opacity,
         ),
         row(
+            Appearance,
+            "Terminal font",
+            "Only installed fonts are offered.",
+            Control::TerminalFont,
+        ),
+        row(
+            Appearance,
+            "Terminal text size",
+            "How large the terminal font is.",
+            Control::TerminalSize,
+        ),
+        row(
             Review,
             "Commit and merge review",
             "Hold agent commits and merges until each file is approved.",
@@ -118,17 +132,35 @@ pub fn rows() -> Vec<Row> {
             "Archive the review log when a session is cleared.",
             Control::KeepHistory,
         ),
-        chord("New workspace", S::NewWorkspace),
+        chord("New tab", S::NewWorkspace),
+        chord("Reopen closed tab", S::ReopenTab),
+        keys(
+            "Next or previous tab",
+            format!(
+                "{} / {}",
+                long_label(S::NextTab).unwrap_or_default(),
+                long_label(S::PreviousTab).unwrap_or_default()
+            ),
+        ),
         chord("Split right", S::SplitRight),
         chord("Split down", S::SplitDown),
         chord("Close pane", S::ClosePane),
         chord("Command palette", S::TogglePalette),
         chord("Code Peek", S::CodePeek),
         chord("Git diff", S::ToggleDiff),
-        chord("Workspace Barn", S::ToggleBarn),
+        chord("Barn", S::ToggleBarn),
         chord("Broadcast sync input", S::ToggleSync),
         chord("Zen focus mode", S::ToggleZen),
         chord("Frosted glass", S::ToggleFrost),
+        chord("Find in terminal", S::Find),
+        keys(
+            "Previous or next prompt",
+            format!(
+                "{} / {}",
+                long_label(S::PreviousPrompt).unwrap_or_default(),
+                long_label(S::NextPrompt).unwrap_or_default()
+            ),
+        ),
         keys("Zoom pane", leader(S::ToggleZoom)),
         keys("Next unread pane", leader(S::NextUnread)),
         keys("Shrink or grow pane", resize),
@@ -171,22 +203,22 @@ mod tests {
     #[test]
     fn pages_have_their_labels_icons_and_rows() {
         let want = [
-            ("Appearance", icons::GLASS, 3),
+            ("Appearance", icons::GLASS, 5),
             ("Review", icons::CHECK, 2),
             ("Edit history", icons::FILE_TEXT, 1),
-            ("Keyboard", icons::SETTINGS, 16),
+            ("Keyboard", icons::SETTINGS, 20),
         ];
         for (page, (label, icon, count)) in Page::ALL.into_iter().zip(want) {
             assert_eq!((page.label(), page.icon()), (label, icon));
             assert_eq!(titles(page, "").len(), count, "{label}");
         }
-        assert_eq!(rows().len(), 22);
+        assert_eq!(rows().len(), 28);
     }
 
     #[test]
     fn rows_come_in_order_with_their_controls() {
         let all = rows();
-        let got: Vec<_> = all[..6]
+        let got: Vec<_> = all[..8]
             .iter()
             .map(|r| (r.title, r.control.clone()))
             .collect();
@@ -196,6 +228,8 @@ mod tests {
                 ("Theme", Control::Theme),
                 ("Surface", Control::Surface),
                 ("Opacity", Control::Opacity),
+                ("Terminal font", Control::TerminalFont),
+                ("Terminal text size", Control::TerminalSize),
                 ("Commit and merge review", Control::ReviewMode),
                 ("Open the next file automatically", Control::AutoAdvance),
                 ("Keep history", Control::KeepHistory),
@@ -216,17 +250,21 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("New workspace", "Ctrl+Shift+N"),
+                ("New tab", "Ctrl+Shift+N"),
+                ("Reopen closed tab", "Ctrl+Shift+O"),
+                ("Next or previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
                 ("Split right", "Ctrl+Shift+D"),
                 ("Split down", "Ctrl+Shift+E"),
                 ("Close pane", "Ctrl+Shift+W"),
                 ("Command palette", "Ctrl+Shift+P"),
                 ("Code Peek", "Ctrl+Shift+R"),
                 ("Git diff", "Ctrl+Shift+G"),
-                ("Workspace Barn", "Ctrl+Shift+B"),
+                ("Barn", "Ctrl+Shift+B"),
                 ("Broadcast sync input", "Ctrl+Shift+S"),
                 ("Zen focus mode", "Ctrl+Shift+Z"),
                 ("Frosted glass", "Ctrl+Shift+T"),
+                ("Find in terminal", "Ctrl+Shift+F"),
+                ("Previous or next prompt", "Ctrl+Shift+Up / Ctrl+Shift+Down"),
                 ("Zoom pane", "Ctrl+Space M"),
                 ("Next unread pane", "Ctrl+Space I"),
                 ("Shrink or grow pane", "Ctrl+Space H / L"),
@@ -280,7 +318,27 @@ mod tests {
                 assert_eq!(titles(page, query), want, "{query:?} on {page:?}");
             }
         }
-        assert_eq!(titles(Page::Review, "keyboard").len(), 16);
+        assert_eq!(titles(Page::Review, "keyboard").len(), 20);
+    }
+
+    #[test]
+    fn no_text_of_any_row_says_workspace() {
+        for r in rows() {
+            let keys = match &r.control {
+                Control::Keys(k) => k.as_str(),
+                _ => "",
+            };
+            for text in [r.title, r.detail, r.page.label(), keys] {
+                assert!(!text.to_lowercase().contains("workspace"), "{text}");
+            }
+        }
+        for page in Page::ALL {
+            assert!(titles(page, "WorkSpace").is_empty(), "{page:?}");
+            let tabs = ["New tab", "Reopen closed tab", "Next or previous tab"];
+            assert_eq!(titles(page, "tab"), tabs, "{page:?}");
+            assert_eq!(titles(page, "new tab"), ["New tab"], "{page:?}");
+            assert_eq!(titles(page, "barn"), ["Barn"], "{page:?}");
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,7 @@ use crate::review::{ReviewMode, ReviewQueue};
 use crate::wake::Wake;
 
 mod lineage;
+pub mod restore;
 mod review;
 
 pub(crate) use review::review_files;
@@ -54,6 +56,7 @@ pub enum NoticeKind {
     NeedsInput,
     #[default]
     Finished,
+    Failed,
 }
 
 /// Wording in unlabelled notices (OSC 9/99/777, `notify` without `--kind`) that waits on the user.
@@ -107,6 +110,9 @@ pub struct PaneState {
     #[serde(default)]
     pub spawned_by: Option<PaneId>,
     pub notification: Option<Notification>,
+    /// When the unread notice came. Kept in memory only.
+    #[serde(skip)]
+    pub waiting_since: crate::waiting::Since,
     pub listening_ports: Vec<u16>,
     pub alive: bool,
     #[serde(default)]
@@ -114,12 +120,15 @@ pub struct PaneState {
 }
 
 impl PaneState {
-    /// Raises a notice; without `kind` the text decides. An unread NeedsInput is never downgraded.
+    /// Raises a notice; without `kind` the text decides. Finished never hides an unread NeedsInput or Failed.
     pub fn notify(&mut self, title: Option<String>, body: String, kind: Option<NoticeKind>) {
         let kind = kind.unwrap_or_else(|| NoticeKind::classify(title.as_deref(), &body));
-        let waiting = |n: &Notification| n.kind == NoticeKind::NeedsInput;
-        if kind == NoticeKind::Finished && self.notification.as_ref().is_some_and(waiting) {
+        let outranks = |n: &Notification| n.kind != NoticeKind::Finished;
+        if kind == NoticeKind::Finished && self.notification.as_ref().is_some_and(outranks) {
             return;
+        }
+        if self.notification.as_ref().map(|n| n.kind) != Some(kind) {
+            self.waiting_since.0 = Some(Instant::now());
         }
         self.notification = Some(Notification { title, body, kind });
     }
@@ -136,7 +145,7 @@ pub enum SplitNode {
     },
 }
 
-fn h_split(first: SplitNode, second: SplitNode) -> SplitNode {
+pub(crate) fn h_split(first: SplitNode, second: SplitNode) -> SplitNode {
     SplitNode::Split {
         axis: SplitAxis::Horizontal,
         ratio: 0.5,
@@ -183,7 +192,7 @@ impl SplitNode {
     }
 
     /// Tallest column if `target` were split down: target counts 2, other leaves 1.
-    fn stack_height_if_split_down(&self, target: PaneId) -> usize {
+    pub(crate) fn stack_height_if_split_down(&self, target: PaneId) -> usize {
         match self {
             SplitNode::Leaf(id) => {
                 if *id == target {
@@ -211,7 +220,7 @@ impl SplitNode {
         }
     }
 
-    fn contains(&self, id: PaneId) -> bool {
+    pub(crate) fn contains(&self, id: PaneId) -> bool {
         match self {
             SplitNode::Leaf(x) => *x == id,
             SplitNode::Split { first, second, .. } => first.contains(id) || second.contains(id),
@@ -237,7 +246,7 @@ impl SplitNode {
         true
     }
 
-    fn split_leaf(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
+    pub(crate) fn split_leaf(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
         match self {
             SplitNode::Leaf(id) if *id == target => {
                 *self = SplitNode::Split {
@@ -256,7 +265,7 @@ impl SplitNode {
         }
     }
 
-    fn remove_leaf(&mut self, target: PaneId) -> RemoveOutcome {
+    pub(crate) fn remove_leaf(&mut self, target: PaneId) -> RemoveOutcome {
         match self {
             SplitNode::Leaf(id) if *id == target => RemoveOutcome::RemovedSelf,
             SplitNode::Leaf(_) => RemoveOutcome::NotFound,
@@ -287,7 +296,7 @@ impl SplitNode {
     }
 }
 
-enum RemoveOutcome {
+pub(crate) enum RemoveOutcome {
     RemovedSelf,
     Collapsed,
     NotFound,
@@ -310,6 +319,12 @@ pub struct Workspace {
     pub layout: SplitNode,
     pub panes: BTreeMap<PaneId, PaneState>,
     pub git: Option<GitSummary>,
+    /// Git answered that it cannot read `cwd`.
+    #[serde(skip)]
+    pub git_unreadable: bool,
+    /// The folder `git` was read in.
+    #[serde(skip)]
+    git_cwd: Option<PathBuf>,
     #[serde(default)]
     pub worktrees: Vec<WorktreeInfo>,
     #[serde(default)]
@@ -323,10 +338,12 @@ pub struct Workspace {
 
 impl Workspace {
     /// Workspace directory (crumb, git summary, diff) tracks the active pane's live cwd.
-    fn follow_active_cwd(&mut self) {
+    pub(crate) fn follow_active_cwd(&mut self) {
         if let Some(p) = self.panes.get(&self.active_pane) {
             if self.cwd != p.cwd {
                 self.cwd = p.cwd.clone();
+                // `git` stays until git answers for the new directory.
+                self.git_unreadable = false;
                 // They belong to the old directory; a failed re-listing must not keep them.
                 self.worktrees.clear();
                 self.prs.clear();
@@ -356,9 +373,13 @@ pub struct WorkspaceManager {
     review_mode: ReviewMode,
     #[serde(skip)]
     stale_worktrees: BTreeSet<WorkspaceId>,
+    #[serde(skip)]
+    pub(crate) file_to_show: Option<crate::show_file::FileToShow>,
     active_workspace: Option<WorkspaceId>,
     order: Vec<WorkspaceId>,
     workspaces: BTreeMap<WorkspaceId, Workspace>,
+    #[serde(skip)]
+    closed: Vec<restore::ClosedWorkspace>,
 }
 
 impl WorkspaceManager {
@@ -377,7 +398,7 @@ impl WorkspaceManager {
         self.wake.clone()
     }
 
-    fn bump(&mut self) {
+    pub(crate) fn bump(&mut self) {
         self.revision += 1;
         self.wake.notify();
     }
@@ -388,14 +409,33 @@ impl WorkspaceManager {
     }
 
     pub fn set_workspace_git(&mut self, ws_id: WorkspaceId, cwd: &Path, git: GitSummary) -> bool {
-        if let Some(ws) = self.still_at(ws_id, cwd) {
-            if ws.git.as_ref() != Some(&git) {
-                ws.git = Some(git);
-                self.bump();
-                return true;
-            }
+        let Some(ws) = self.still_at(ws_id, cwd) else {
+            return false;
+        };
+        let changed = ws.git_unreadable || ws.git.as_ref() != Some(&git);
+        ws.git = Some(git);
+        ws.git_cwd = Some(cwd.to_path_buf());
+        ws.git_unreadable = false;
+        if changed {
+            self.bump();
         }
-        false
+        changed
+    }
+
+    /// Git gave no summary of `cwd`. A time-out says nothing about the folder, so it drops only
+    /// the state of another one.
+    pub fn git_failed(&mut self, ws_id: WorkspaceId, cwd: &Path, timed_out: bool) -> bool {
+        let Some(ws) = self.still_at(ws_id, cwd) else {
+            return false;
+        };
+        let stale = !timed_out || ws.git_cwd.as_deref() != Some(cwd);
+        let dropped = stale && ws.git.take().is_some();
+        let marked = !timed_out && !ws.git_unreadable;
+        ws.git_unreadable |= !timed_out;
+        if dropped || marked {
+            self.bump();
+        }
+        dropped || marked
     }
 
     pub fn set_workspace_worktrees(
@@ -449,6 +489,15 @@ impl WorkspaceManager {
         let Some(pane) = ws.panes.get_mut(&pane_id) else {
             return false;
         };
+        // `/` or `C:` as a shell reports it on Windows: a restart would drop the pane.
+        let path = if path.is_absolute() {
+            path
+        } else {
+            match std::path::absolute(&path) {
+                Ok(full) => full,
+                Err(_) => return false,
+            }
+        };
         if pane.cwd == path || !path.is_dir() {
             return false;
         }
@@ -496,6 +545,7 @@ impl WorkspaceManager {
             agent: None,
             spawned_by: None,
             notification: None,
+            waiting_since: Default::default(),
             listening_ports: Vec::new(),
             alive: true,
             launch: None,
@@ -512,6 +562,8 @@ impl WorkspaceManager {
             layout: SplitNode::Leaf(pane_id),
             panes,
             git: None,
+            git_unreadable: false,
+            git_cwd: None,
             worktrees: Vec::new(),
             prs: Vec::new(),
             prs_error: None,
@@ -536,6 +588,7 @@ impl WorkspaceManager {
     }
 
     pub fn close_workspace(&mut self, ws_id: WorkspaceId) -> Result<(), String> {
+        self.remember_closed(ws_id);
         if self.workspaces.remove(&ws_id).is_none() {
             return Err(format!("workspace {ws_id} not found"));
         }
@@ -587,6 +640,7 @@ impl WorkspaceManager {
                 agent: None,
                 spawned_by: None,
                 notification: None,
+                waiting_since: Default::default(),
                 listening_ports: Vec::new(),
                 alive: true,
                 launch: None,
@@ -755,6 +809,8 @@ impl WorkspaceManager {
                     layout: SplitNode::Leaf(pane),
                     panes: BTreeMap::from([(pane, state)]),
                     git: None,
+                    git_unreadable: false,
+                    git_cwd: None,
                     worktrees: Vec::new(),
                     prs: Vec::new(),
                     prs_error: None,
@@ -879,19 +935,6 @@ impl WorkspaceManager {
         pane.notify(title, body, kind);
         self.bump();
         Ok(())
-    }
-
-    pub fn next_unread_pane(&self) -> Option<(WorkspaceId, PaneId)> {
-        for &ws_id in &self.order {
-            if let Some(ws) = self.workspaces.get(&ws_id) {
-                for (&pane_id, pane) in &ws.panes {
-                    if pane.notification.is_some() {
-                        return Some((ws_id, pane_id));
-                    }
-                }
-            }
-        }
-        None
     }
 
     fn barn_put(
@@ -1090,18 +1133,56 @@ pub fn clean_workspace_name(raw: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Guess the agent from a terminal title or command line.
+/// Guess the agent from a terminal title or command line: its name as a word of its own, or
+/// as the program at the end of a path. A folder with the name is not an agent.
+// shortcut: paths are split at spaces, so a folder such as "the claude notes" still counts;
+// telling them apart needs the program and working folder as separate fields.
 pub fn detect_agent_from_hint(hint: &str) -> Option<AgentKind> {
     let lower = hint.to_ascii_lowercase();
-    for token in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
-        match token {
-            "claude" | "claude-code" => return Some(AgentKind::Claude),
-            "codex" | "openai-codex" => return Some(AgentKind::Codex),
-            "agy" | "antigravity" => return Some(AgentKind::Agy),
-            _ => {}
+    lower.split_whitespace().find_map(|word| {
+        // Punctuation around a word goes; a leading dot or dash is part of the name.
+        let keep = |c: char| c.is_alphanumeric() || "-_/\\".contains(c);
+        let lead = |c: char| !keep(c) && c != '.';
+        let word = word.trim_end_matches(|c: char| !keep(c));
+        // An npm package, with or without a version; anything longer is a folder.
+        let scoped = word.trim_start_matches(|c: char| lead(c) && c != '@');
+        for (package, agent) in [
+            ("@openai/codex", AgentKind::Codex),
+            ("@anthropic-ai/claude-code", AgentKind::Claude),
+        ] {
+            let version = scoped.strip_prefix(package);
+            if version
+                .is_some_and(|v| v.is_empty() || v.starts_with('@') && !v.contains(['/', '\\']))
+            {
+                return Some(agent);
+            }
         }
-    }
-    None
+        // tmux titles the terminal `session:index:name`.
+        // shortcut: any such word counts, e.g. grep's `src:12:codex`; telling them apart needs
+        // the title's source.
+        let word = word.trim_start_matches(lead);
+        let word = match word.split(':').collect::<Vec<_>>()[..] {
+            [_, index, name] if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) => {
+                name.trim_start_matches(lead)
+            }
+            _ => word,
+        };
+        let mut parts = word.rsplit(['/', '\\']);
+        let file = parts.next()?;
+        let program = [".exe", ".cmd", ".ps1"]
+            .iter()
+            .find_map(|ext| file.strip_suffix(ext));
+        // A bare file at the end of a path is a folder, unless it sits in a bin folder.
+        if program.is_none() && !matches!(parts.next(), None | Some("bin" | ".bin")) {
+            return None;
+        }
+        match program.unwrap_or(file) {
+            "claude" | "claude-code" => Some(AgentKind::Claude),
+            "codex" | "openai-codex" => Some(AgentKind::Codex),
+            "agy" | "antigravity" => Some(AgentKind::Agy),
+            _ => None,
+        }
+    })
 }
 
 /// `PATH` with `shims` first, under the variable's inherited spelling (`Path` on Windows).

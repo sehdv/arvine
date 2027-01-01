@@ -4,6 +4,8 @@
 use arvine_mux::flatten_line;
 use arvine_mux::text_diff::TextDiff;
 
+use crate::comment_store::quote_matches;
+
 pub use crate::terminal_input::{type_key, Typed, MAX_CHARS};
 pub use arvine_mux::text_diff::Side;
 
@@ -82,6 +84,32 @@ impl LineComments {
         self.draft = self.list.get(index).map(|c| (Some(index), c.clone()));
     }
 
+    /// Adds a finished comment, unless it is empty or the same as one of the first `among`.
+    pub fn add(&mut self, mut comment: Comment, among: usize) {
+        comment.text = clean(&comment.text).trim().to_string();
+        let same = |c: &Comment| {
+            c.side == comment.side
+                && c.line == comment.line
+                && c.text == comment.text
+                && (quote_matches(&c.quoted, &comment.quoted)
+                    || quote_matches(&comment.quoted, &c.quoted))
+        };
+        if comment.text.is_empty() || self.list.iter().take(among).any(same) {
+            return;
+        }
+        // The same one still being typed becomes an edit of this one.
+        if let Some((at @ None, typed)) = self.draft.as_mut() {
+            let typed = Comment {
+                text: clean(&typed.text).trim().to_string(),
+                ..typed.clone()
+            };
+            if same(&typed) {
+                *at = Some(self.list.len());
+            }
+        }
+        self.list.push(comment);
+    }
+
     /// True while the input owns the keyboard; feeds it one key.
     pub fn key(&mut self, key: &str, key_char: Option<&str>, ctrl: bool, alt: bool) -> bool {
         let Some((_, comment)) = self.draft.as_mut() else {
@@ -137,7 +165,7 @@ impl LineComments {
             };
             let found = lines
                 .iter()
-                .filter(|l| l.text == comment.quoted)
+                .filter(|l| quote_matches(&l.text, &comment.quoted))
                 .min_by_key(|l| (l.number.abs_diff(comment.line), l.number));
             comment.lost = found.is_none();
             if let Some(line) = found {
@@ -224,7 +252,7 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
-fn is_bidi(c: char) -> bool {
+pub(crate) fn is_bidi(c: char) -> bool {
     matches!(
         c,
         '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'

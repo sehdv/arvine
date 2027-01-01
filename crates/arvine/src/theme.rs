@@ -141,14 +141,19 @@ const TEXT_PRIMARY_HEX: u32 = 0xf2f2f2;
 const TEXT_SECONDARY_HEX: u32 = 0xb8b8b8;
 const TEXT_MUTED_HEX: u32 = 0x808080;
 
+// How strongly the text of a pane without the focus is drawn.
+const DARK_IDLE_OPACITY: f32 = 0.65;
+/// Keeps 2.5:1 for text on the pane's own color that is at the 3:1 of [`Theme::readable`], but
+/// text on cells a program colored can fall below it.
+const LIGHT_IDLE_OPACITY: f32 = 0.87;
+
 // Semantic accents (used strictly for notifications & git diff lines).
 const NOTIFY_HEX: u32 = 0xe5e5e5;
 
-/// Warm accents (deliberately outside the neutral surface set).
-pub const WARM_ORANGE_HEX: u32 = 0xfb923c;
+/// The dark theme's accent, an off-white; the name is from when it was orange.
+pub const WARM_ORANGE_HEX: u32 = 0xfaf9f5;
+/// Warm yellow (deliberately outside the neutral surface set).
 pub const WARM_YELLOW_HEX: u32 = 0xfacc15;
-const ICON_ORANGE_HEX: u32 = 0xf7630c;
-const LIGHT_ICON_ORANGE_HEX: u32 = 0xe2550b;
 const DIFF_ADD_HEX: u32 = 0x73c991;
 const DIFF_DEL_HEX: u32 = 0xe06c75;
 const DIFF_HUNK_HEX: u32 = 0xa3a3a3;
@@ -164,7 +169,7 @@ const LIGHT_TEXT_PRIMARY_HEX: u32 = 0x1a1a1a;
 const LIGHT_TEXT_SECONDARY_HEX: u32 = 0x454545;
 const LIGHT_TEXT_MUTED_HEX: u32 = 0x6b6b68;
 const LIGHT_NOTIFY_HEX: u32 = 0x262626;
-const LIGHT_ORANGE_HEX: u32 = 0xc2560c;
+const LIGHT_ACCENT_HEX: u32 = 0x373734;
 const LIGHT_YELLOW_HEX: u32 = 0x8a6a00;
 const LIGHT_DIFF_ADD_HEX: u32 = 0x1a7f37;
 const LIGHT_DIFF_DEL_HEX: u32 = 0xc0343f;
@@ -427,9 +432,9 @@ impl Theme {
         with_alpha(self.pick(0x73c991, 0x007100), 0xff)
     }
 
-    /// Warm orange (unread, sync) at the given alpha.
+    /// Accent (unread, sync) at the given alpha.
     pub fn warm_orange(&self, alpha: u8) -> Rgba {
-        with_alpha(self.pick(WARM_ORANGE_HEX, LIGHT_ORANGE_HEX), alpha)
+        with_alpha(self.pick(WARM_ORANGE_HEX, LIGHT_ACCENT_HEX), alpha)
     }
 
     /// Warm yellow (activity pulse) at the given alpha.
@@ -437,13 +442,22 @@ impl Theme {
         with_alpha(self.pick(WARM_YELLOW_HEX, LIGHT_YELLOW_HEX), alpha)
     }
 
-    /// Accent matching the raster icon, darker on light surfaces.
+    /// Accent for icons and filled controls: off-white on dark, charcoal on light.
     pub fn icon(&self) -> Rgba {
-        with_alpha(self.pick(ICON_ORANGE_HEX, LIGHT_ICON_ORANGE_HEX), 0xff)
+        self.warm_orange(0xff)
+    }
+
+    /// Text and marks on an accent fill.
+    pub fn on_accent(&self) -> Rgba {
+        with_alpha(self.pick(LIGHT_TEXT_PRIMARY_HEX, WARM_ORANGE_HEX), 0xff)
     }
 
     pub fn ring_needs_input(&self) -> Rgba {
         with_alpha(self.pick(0xfbbf24, 0xb45309), 0xff)
+    }
+
+    pub fn ring_failed(&self) -> Rgba {
+        with_alpha(self.pick(0xf87171, 0xbe123c), 0xff)
     }
 
     pub fn ring_review(&self) -> Rgba {
@@ -488,6 +502,15 @@ impl Theme {
             dark
         } else {
             pale
+        }
+    }
+
+    /// Opacity of the terminal text in a pane that [`pane_dimmed`] picks.
+    pub fn idle_opacity(&self) -> f32 {
+        if self.light {
+            LIGHT_IDLE_OPACITY
+        } else {
+            DARK_IDLE_OPACITY
         }
     }
 
@@ -536,7 +559,14 @@ impl Theme {
     }
 }
 
-/// Dark-mode warm orange; the UI uses [`Theme::warm_orange`].
+/// Whether a pane's terminal is drawn weaker, so the pane that takes the keys stands out.
+/// Not while typing goes to all panes (`sync`) or while the pane asks for the user.
+/// A single or zoomed pane always has the focus.
+pub fn pane_dimmed(focused: bool, sync: bool, has_notif: bool) -> bool {
+    !focused && !sync && !has_notif
+}
+
+/// Dark-mode accent; the UI uses [`Theme::warm_orange`].
 pub fn warm_orange(alpha: u8) -> Rgba {
     with_alpha(WARM_ORANGE_HEX, alpha)
 }
@@ -751,7 +781,7 @@ mod tests {
 
     #[test]
     fn icon_colour_stands_out_on_every_surface() {
-        for (appearance, hex) in [(Appearance::Dark, 0xf7630c), (Appearance::Light, 0xe2550b)] {
+        for (appearance, hex) in [(Appearance::Dark, 0xfaf9f5), (Appearance::Light, 0x373734)] {
             let t = themed(appearance);
             assert_eq!(t.icon(), with_alpha(hex, 0xff));
             for (name, bg) in [
@@ -777,6 +807,7 @@ mod tests {
             let t = themed(appearance);
             let rings = [
                 t.ring_needs_input(),
+                t.ring_failed(),
                 t.ring_review(),
                 t.ring_finished(),
                 t.ring_working(),
@@ -831,7 +862,7 @@ mod tests {
             (t.bg_base(), 0x070707ff),
             (t.bg_pane(), 0x090909ff),
             (t.text_primary(), 0xf2f2f2ff),
-            (t.warm_orange(0xff), 0xfb923cff),
+            (t.warm_orange(0xff), 0xfaf9f5ff),
             (t.warm_yellow(0xff), 0xfacc15ff),
             (t.diff_add_bg(), 0x73c9911a),
             (t.diff_del_bg(), 0xe06c751a),

@@ -33,7 +33,7 @@ pub fn accepts_input(shown_for: Duration) -> bool {
 pub fn overlay_lines(req: &ApprovalRequest, pending: usize) -> Vec<String> {
     let mut lines = vec![
         req.command.clone(),
-        format!("from workspace {} pane {}", req.workspace, req.pane),
+        format!("from tab {} pane {}", req.workspace, req.pane),
         "Enter / A: allow once    S: allow for this session    Esc / D: deny".to_string(),
     ];
     if pending > 1 {
@@ -175,10 +175,29 @@ mod tests {
     fn lines_show_command_origin_and_queue() {
         let one = overlay_lines(&req(1), 1);
         assert_eq!(one[0], "claude --model haiku");
-        assert!(one[1].starts_with("from workspace "));
         assert!(one[2].contains("Enter") && one[2].contains("Esc"));
         assert_eq!(one.len(), 3);
         let three = overlay_lines(&req(1), 3);
         assert_eq!(three.last().map(String::as_str), Some("2 more waiting"));
+    }
+
+    #[test]
+    fn origin_names_the_tab_and_nothing_else_changes() {
+        let keys = "Enter / A: allow once    S: allow for this session    Esc / D: deny";
+        for (workspace, pane) in [(0, 0), (3, 7), (7, 3), (u64::MAX, 1)] {
+            let r = ApprovalRequest {
+                workspace,
+                pane,
+                command: "echo workspace".into(),
+                ..req(1)
+            };
+            let origin = format!("from tab {workspace} pane {pane}");
+            let base = ["echo workspace", origin.as_str(), keys];
+            assert_eq!(overlay_lines(&r, 1), base);
+            assert_eq!(overlay_lines(&r, 2)[3], "1 more waiting");
+            let mut queued = base.to_vec();
+            queued.push("2 more waiting");
+            assert_eq!(overlay_lines(&r, 3), queued);
+        }
     }
 }

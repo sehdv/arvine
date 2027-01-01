@@ -48,7 +48,7 @@ pub(super) enum Action {
     Retry,
 }
 
-/// The Code Peek workspace: whether it has a sidebar entry and whether it fills the canvas.
+/// The Code Peek workspace: whether it has a tab and whether it fills the canvas.
 /// It is not a mux workspace, so nothing in it owns a pane.
 #[derive(Debug, Default)]
 pub(super) struct PeekTab {
@@ -161,6 +161,8 @@ pub(super) struct CodePeekState {
     pub reason: Option<(String, String)>,
     /// Last error or result, shown above the diff.
     pub status: Option<String>,
+    /// A status that another review must not clear.
+    pub notice: Option<String>,
     /// Diffs of the shown review; `None` while loading.
     pub diff: Option<Result<Loaded, String>>,
     /// Line comments of held reviews, by review id and file path.
@@ -170,7 +172,10 @@ pub(super) struct CodePeekState {
 impl CodePeekState {
     /// Shows `review` with its first file and asks for its diffs.
     pub fn open(&mut self, review: &PendingReview) -> Job {
+        let status = self.status.take();
         *self = Self {
+            status: status.filter(|s| self.notice.as_ref() == Some(s)),
+            notice: self.notice.take(),
             held: std::mem::take(&mut self.held),
             review_id: Some(review.id),
             selected: review.files.first().map(|f| f.path.clone()),
@@ -851,7 +856,12 @@ mod tests {
 
     #[test]
     fn layout_actions_are_blocked_while_shown() {
-        let gui = [include_str!("mod.rs"), include_str!("mouse.rs")].concat();
+        let gui = [
+            include_str!("mod.rs"),
+            include_str!("mouse.rs"),
+            include_str!("pane_splits.rs"),
+        ]
+        .concat();
         let gui = gui.replace('\r', "");
         for name in [
             "toggle_zoom",

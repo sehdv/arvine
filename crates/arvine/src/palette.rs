@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use arvine_mux::workspace::{PaneId, Workspace, WorkspaceId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +21,12 @@ pub enum PaletteAction {
     ScrollBottom,
     FocusWorkspace(WorkspaceId),
     FocusPane(WorkspaceId, PaneId),
+    /// Shows a file of the repository at `root`, at `line` when one is given.
+    OpenFile {
+        root: PathBuf,
+        path: String,
+        line: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,18 +38,18 @@ pub struct PaletteEntry {
 }
 
 /// Build the full Command Palette catalog including static actions and live
-/// workspace/pane jump targets.
+/// tab/pane jump targets.
 pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
     let mut items = vec![
         PaletteEntry {
-            title: "New Workspace".into(),
-            subtitle: "Create a fresh workspace in current directory".into(),
+            title: "New Tab".into(),
+            subtitle: "Create a fresh tab in current directory".into(),
             shortcut: Some("Ctrl+Shift+N"),
             action: PaletteAction::NewWorkspace,
         },
         PaletteEntry {
             title: "New Isolated Git Worktree".into(),
-            subtitle: "Allocate sibling git worktree branch + workspace".into(),
+            subtitle: "Allocate sibling git worktree branch + tab".into(),
             shortcut: None,
             action: PaletteAction::NewWorktree,
         },
@@ -58,7 +66,7 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
             action: PaletteAction::SplitDown,
         },
         PaletteEntry {
-            title: "Toggle Workspace Barn".into(),
+            title: "Toggle Barn".into(),
             subtitle: "Open in-memory shared scratchpad drawer".into(),
             shortcut: Some("Ctrl+Shift+B"),
             action: PaletteAction::ToggleBarn,
@@ -71,7 +79,7 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             title: "Open Code Peek".into(),
-            subtitle: "Review held commits and merges side by side".into(),
+            subtitle: "Read files whole, comment on lines, approve or deny commits".into(),
             shortcut: Some("Ctrl+Shift+R"),
             action: PaletteAction::CodePeek,
         },
@@ -83,7 +91,7 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             title: "Toggle Broadcast Sync Input".into(),
-            subtitle: "Type simultaneously into every pane in the active workspace".into(),
+            subtitle: "Type simultaneously into every pane in the active tab".into(),
             shortcut: Some("Ctrl+Shift+S"),
             action: PaletteAction::ToggleSync,
         },
@@ -95,7 +103,7 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             title: "Toggle Zen Focus Mode".into(),
-            subtitle: "Hide sidebar and drawers for full-bleed glass".into(),
+            subtitle: "Hide drawers for full-bleed glass".into(),
             shortcut: Some("Ctrl+Shift+Z"),
             action: PaletteAction::ToggleZen,
         },
@@ -119,7 +127,7 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
         },
         PaletteEntry {
             title: "Close Active Pane".into(),
-            subtitle: "Close active pane (or workspace if last pane)".into(),
+            subtitle: "Close active pane (or tab if last pane)".into(),
             shortcut: Some("Ctrl+Shift+W"),
             action: PaletteAction::ClosePane,
         },
@@ -133,15 +141,15 @@ pub fn build_palette_entries(workspaces: &[Workspace]) -> Vec<PaletteEntry> {
             .or(ws.worktree_branch.as_deref())
             .unwrap_or("local");
         items.push(PaletteEntry {
-            title: format!("Switch Workspace: {}", ws.name),
-            subtitle: format!("ws {} · {branch} · {} pane(s)", ws.id, ws.panes.len()),
+            title: format!("Switch Tab: {}", ws.name),
+            subtitle: format!("tab {} · {branch} · {} pane(s)", ws.id, ws.panes.len()),
             shortcut: None,
             action: PaletteAction::FocusWorkspace(ws.id),
         });
         for pane in ws.panes.values() {
             items.push(PaletteEntry {
                 title: format!("Focus Pane {}: {}", pane.id, pane.title),
-                subtitle: format!("workspace {} ({})", ws.id, ws.name),
+                subtitle: format!("tab {} ({})", ws.id, ws.name),
                 shortcut: None,
                 action: PaletteAction::FocusPane(ws.id, pane.id),
             });
@@ -195,14 +203,17 @@ pub fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
     Some(score - (h.len() as i32))
 }
 
-/// Filter and rank `entries` by fuzzy match against `title` and `subtitle`.
+/// Filter and rank `entries` by fuzzy match against `title` and `subtitle`. Files are searched
+/// before they get here: they keep their order, after everything else.
 pub fn filter_palette<'a>(entries: &'a [PaletteEntry], query: &str) -> Vec<&'a PaletteEntry> {
     if query.trim().is_empty() {
         return entries.iter().collect();
     }
+    let is_file = |entry: &PaletteEntry| matches!(entry.action, PaletteAction::OpenFile { .. });
     let mut scored: Vec<(i32, usize, &'a PaletteEntry)> = entries
         .iter()
         .enumerate()
+        .filter(|(_, entry)| !is_file(entry))
         .filter_map(|(idx, entry)| {
             let title_score = fuzzy_score(&entry.title, query).map(|s| s + 500);
             let sub_score = fuzzy_score(&entry.subtitle, query);
@@ -216,5 +227,113 @@ pub fn filter_palette<'a>(entries: &'a [PaletteEntry], query: &str) -> Vec<&'a P
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().map(|(_, _, e)| e).collect()
+    let files = entries.iter().filter(|entry| is_file(entry));
+    scored.into_iter().map(|(_, _, e)| e).chain(files).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_palette_entries, filter_palette};
+    use arvine_mux::workspace::{SplitAxis, WorkspaceManager};
+
+    const COMMANDS: [(&str, &str); 15] = [
+        ("New Tab", "Create a fresh tab in current directory"),
+        (
+            "New Isolated Git Worktree",
+            "Allocate sibling git worktree branch + tab",
+        ),
+        ("Split Pane Right", "Split active pane horizontally"),
+        ("Split Pane Down", "Split active pane vertically"),
+        ("Toggle Barn", "Open in-memory shared scratchpad drawer"),
+        (
+            "Toggle Git Diff Drawer",
+            "Inspect live staged & unstaged diff against HEAD",
+        ),
+        (
+            "Open Code Peek",
+            "Read files whole, comment on lines, approve or deny commits",
+        ),
+        (
+            "Toggle Frosted Glass / Solid Mode",
+            "Switch between translucent Acrylic/Mica glass and solid black",
+        ),
+        (
+            "Toggle Broadcast Sync Input",
+            "Type simultaneously into every pane in the active tab",
+        ),
+        (
+            "Toggle Pane Zoom",
+            "Expand active pane to 100% canvas without losing splits",
+        ),
+        ("Toggle Zen Focus Mode", "Hide drawers for full-bleed glass"),
+        (
+            "Jump to Next Unread Pane",
+            "Focus next pane with unread notification",
+        ),
+        (
+            "Copy Active Terminal Buffer",
+            "Copy visible terminal text to clipboard",
+        ),
+        (
+            "Jump Terminal to Bottom",
+            "Exit scrollback history and return to live output",
+        ),
+        (
+            "Close Active Pane",
+            "Close active pane (or tab if last pane)",
+        ),
+    ];
+
+    #[test]
+    fn every_entry_says_tab_and_never_workspace() {
+        let mut manager = WorkspaceManager::new();
+        for tabs in 0..4 {
+            let open: Vec<_> = manager.workspaces().into_iter().cloned().collect();
+            let mut want: Vec<(String, String)> = COMMANDS
+                .iter()
+                .map(|(title, sub)| (title.to_string(), sub.to_string()))
+                .collect();
+            for ws in &open {
+                let (id, name) = (ws.id, &ws.name);
+                let branch = ws
+                    .git
+                    .as_ref()
+                    .and_then(|g| g.branch.as_deref())
+                    .or(ws.worktree_branch.as_deref())
+                    .unwrap_or("local");
+                want.push((
+                    format!("Switch Tab: {name}"),
+                    format!("tab {id} · {branch} · {} pane(s)", ws.panes.len()),
+                ));
+                for pane in ws.panes.values() {
+                    want.push((
+                        format!("Focus Pane {}: {}", pane.id, pane.title),
+                        format!("tab {id} ({name})"),
+                    ));
+                }
+            }
+            let entries = build_palette_entries(&open);
+            let got: Vec<_> = entries
+                .iter()
+                .map(|e| (e.title.clone(), e.subtitle.clone()))
+                .collect();
+            assert_eq!(got, want, "{tabs} tabs");
+            for text in got.iter().flat_map(|(title, sub)| [title, sub]) {
+                let text = text.to_lowercase();
+                assert!(!text.contains("workspace"), "{text}");
+                assert!(
+                    !text
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|w| w == "ws"),
+                    "{text}"
+                );
+            }
+            assert!(filter_palette(&entries, "workspace").is_empty());
+
+            let (id, pane) = manager.create_workspace(format!("n{tabs}"), std::env::temp_dir());
+            manager
+                .split_pane(id, pane, SplitAxis::Horizontal)
+                .expect("split");
+        }
+    }
 }

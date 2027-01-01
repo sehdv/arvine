@@ -4,9 +4,7 @@
 
 use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
 
-use gpui::{
-    div, img, prelude::*, px, rgb, svg, App, AssetSource, Div, Img, Rgba, SharedString, Svg,
-};
+use gpui::{div, prelude::*, px, rgb, svg, App, AssetSource, Div, Rgba, SharedString, Svg};
 
 use crate::theme::Theme;
 
@@ -19,19 +17,15 @@ macro_rules! icons {
                 $name,
                 include_bytes!(concat!("../../assets/icons/", $file, ".svg")),
             ),)*
-            (CODE_PEEK_PNG, include_bytes!("../../assets/icons/code-peek.png")),
             ("icons/sheen.png", SHEEN_PNG_BYTES),
             ("icons/sheen-light.png", SHEEN_LIGHT_PNG_BYTES),
         ];
     };
 }
 
-/// Pre-coloured raster of `CODE_PEEK`.
-const CODE_PEEK_PNG: &str = "icons/code-peek.png";
-
 /// Pointer highlight sprite, painted by `gui/sheen.rs`.
 pub const SHEEN_PNG_BYTES: &[u8] = include_bytes!("../../assets/icons/sheen.png");
-/// The same sprite in orange, for the light theme where white does not show.
+/// The same sprite in charcoal, for the light theme where white does not show.
 pub const SHEEN_LIGHT_PNG_BYTES: &[u8] = include_bytes!("../../assets/icons/sheen-light.png");
 
 /// Glyph, dark colour and light colour of a file type.
@@ -47,6 +41,7 @@ static TYPES: LazyLock<HashMap<(&str, &str), Mark>> =
     LazyLock::new(|| TYPE_TABLE.lines().filter_map(type_row).collect());
 
 icons! {
+    AGENT = "bot",
     ARROW_LEFT = "arrow-left",
     ARROW_RIGHT = "arrow-right",
     BARN = "warehouse",
@@ -81,6 +76,7 @@ icons! {
     SPLIT_DOWN = "rows-2",
     SPLIT_RIGHT = "columns-2",
     SYNC = "arrow-left-right",
+    TERMINAL = "square-terminal",
     UNDO = "undo",
     ZEN = "focus",
     ZOOM = "maximize-2",
@@ -114,9 +110,9 @@ pub fn icon(path: &'static str, size: f32, color: Rgba) -> Svg {
         .text_color(color)
 }
 
-/// The pre-coloured code peek icon, square.
-pub fn code_peek(size: f32) -> Img {
-    img(CODE_PEEK_PNG).size(px(size)).flex_shrink_0()
+/// The code peek icon in the theme accent, square.
+pub fn code_peek(size: f32, t: Theme) -> Svg {
+    icon(CODE_PEEK, size, t.icon())
 }
 
 /// The type symbol of a file: by its name, else its longest listed extension, else the default.
@@ -210,10 +206,25 @@ mod tests {
     }
 
     #[test]
-    fn code_peek_png_is_embedded_at_64px() {
-        let bytes = Assets.load(CODE_PEEK_PNG).expect("load").expect("embedded");
-        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert_eq!(bytes[16..24], [0, 0, 0, 64, 0, 0, 0, 64]);
+    fn code_peek_is_a_square_in_the_theme_accent() {
+        let mut t = Theme::from_frosted(false);
+        let mut colours = Vec::new();
+        for light in [false, true] {
+            t.light = light;
+            for size in [14.0, 16.0, 20.0] {
+                let mut mark = code_peek(size, t);
+                let style = mark.style();
+                assert_eq!(style.size.width, Some(px(size).into()), "{size}");
+                assert_eq!(style.size.height, Some(px(size).into()), "{size}");
+                assert_eq!(style.flex_shrink, Some(0.), "{size}");
+                assert_eq!(style.text.color, Some(t.icon().into()), "{size}");
+            }
+            colours.push(t.icon());
+        }
+        assert_ne!(
+            colours[0], colours[1],
+            "the accent does not follow the theme"
+        );
     }
 
     fn word(at: usize) -> u16 {

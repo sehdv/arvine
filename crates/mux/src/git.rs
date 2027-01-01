@@ -1,10 +1,12 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::workspace::{WorkspaceId, WorkspaceManager};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDiffStat {
@@ -13,7 +15,7 @@ pub struct FileDiffStat {
     pub deletions: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitSummary {
     pub branch: Option<String>,
     pub insertions: usize,
@@ -31,6 +33,9 @@ pub struct WorktreeAllocation {
 
 /// Generous, because killing `worktree add` mid-checkout leaves a partial worktree behind.
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What a git call that ran out of time fails with.
+pub const GIT_TIMED_OUT: &str = "failed to run git: timed out";
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let mut git = Command::new("git");
@@ -586,6 +591,17 @@ pub(crate) fn output_capped(cmd: &mut Command, limit: Duration, cap: u64) -> io:
     })
 }
 
+/// The text to show for a failed `gh pr list`.
+fn pr_list_error(stderr: &[u8], status: ExitStatus) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    match stderr.trim() {
+        "" => format!("gh pr list exited with {status}"),
+        e if e.contains("not a git repository") => "Not a git repository".to_string(),
+        e if e.contains("no git remotes found") => "This repository has no remote".to_string(),
+        e => e.to_string(),
+    }
+}
+
 pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
     let mut gh = Command::new("gh");
     gh.current_dir(cwd).args([
@@ -605,12 +621,7 @@ pub fn list_pull_requests(cwd: &Path) -> Result<Vec<PullRequestInfo>, String> {
         Err(e) => return Err(format!("failed to run gh: {e}")),
     };
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("gh pr list exited with {}", out.status)
-        } else {
-            stderr
-        });
+        return Err(pr_list_error(&out.stderr, out.status));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_pull_requests_json(&stdout)
@@ -638,23 +649,37 @@ pub fn pull_request_diff(cwd: &Path, number: u64) -> Result<String, String> {
     diff_text(&out.stdout)
 }
 
-fn diff_text(stdout: &[u8]) -> Result<String, String> {
+pub(crate) fn diff_text(stdout: &[u8]) -> Result<String, String> {
     if stdout.len() > MAX_PR_DIFF_BYTES {
         return Err("Diff too large to preview (over 2 MiB)".to_string());
     }
     Ok(String::from_utf8_lossy(stdout).into_owned())
 }
 
+/// An error when git cannot read a repository in `cwd`, never a clean-looking summary.
 pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
-    let branch = run_git(cwd, &["branch", "--show-current"])
-        .ok()
-        .filter(|b| !b.is_empty());
-    let has_head = run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok();
-    let diff = |format: &[&str]| run_diff(cwd, has_head, format).unwrap_or_default();
-    let files = parse_numstat(&diff(&["--numstat", "-z"]));
+    // Git's reason can run to several lines; the fatal one says what is wrong.
+    let short = |e: String| {
+        let fatal = e.lines().find(|l| l.starts_with("fatal:"));
+        fatal.or(e.lines().next()).unwrap_or_default().to_string()
+    };
+    let git = |args: &[&str]| run_git(cwd, args).map_err(short);
+    // Outside a repository `diff` answers with its whole usage text, so ask first.
+    git(&["rev-parse", "--show-toplevel"])?;
+    // `branch` also fails for a HEAD outside refs/heads, which has changes and no branch.
+    let branch = match git(&["branch", "--show-current"]) {
+        Err(e) if e == GIT_TIMED_OUT => return Err(e),
+        name => name.ok().filter(|b| !b.is_empty()),
+    };
+    let has_head = match git(&["rev-parse", "--verify", "HEAD"]) {
+        Err(e) if e == GIT_TIMED_OUT => return Err(e),
+        head => head.is_ok(),
+    };
+    let diff = |format: &[&str]| run_diff(cwd, has_head, format).map_err(short);
+    let files = parse_numstat(&diff(&["--numstat", "-z"])?);
     let insertions = files.iter().map(|f| f.insertions).sum();
     let deletions = files.iter().map(|f| f.deletions).sum();
-    let unified_diff = diff(&["--src-prefix=a/", "--dst-prefix=b/"]);
+    let unified_diff = diff(&["--src-prefix=a/", "--dst-prefix=b/"])?;
     Ok(GitSummary {
         branch,
         insertions,
@@ -662,6 +687,18 @@ pub fn inspect_git(cwd: &Path) -> Result<GitSummary, String> {
         files,
         unified_diff,
     })
+}
+
+/// The summary of a refresh of `cwd`, to be stored by the caller. A failure is recorded here,
+/// by [`WorkspaceManager::git_failed`].
+pub fn readable_git(
+    mgr: &mut WorkspaceManager,
+    ws_id: WorkspaceId,
+    cwd: &Path,
+    git: Result<GitSummary, String>,
+) -> Option<GitSummary> {
+    git.map_err(|e| mgr.git_failed(ws_id, cwd, e == GIT_TIMED_OUT))
+        .ok()
 }
 
 /// The line totals of [`inspect_git`] without building the unified diff.
@@ -686,7 +723,7 @@ fn run_diff(cwd: &Path, has_head: bool, format: &[&str]) -> Result<String, Strin
     run_git(cwd, &args)
 }
 
-fn parse_numstat(numstat: &str) -> Vec<FileDiffStat> {
+pub(crate) fn parse_numstat(numstat: &str) -> Vec<FileDiffStat> {
     let mut files = Vec::new();
     let mut records = numstat.split('\0');
     while let Some(record) = records.next() {
@@ -712,6 +749,10 @@ fn parse_numstat(numstat: &str) -> Vec<FileDiffStat> {
     }
     files
 }
+
+#[cfg(test)]
+#[path = "selfcheck_pr_list_error.rs"]
+mod selfcheck;
 
 #[cfg(test)]
 mod tests {
@@ -758,6 +799,39 @@ mod tests {
         let mut cmd = Command::new(sh);
         cmd.args([flag, script]);
         cmd
+    }
+
+    #[test]
+    fn pr_list_errors_are_said_plainly_and_others_stay_as_they_are() {
+        let status = shell("exit 3").output().expect("shell").status;
+        let no_repo = "failed to run git: fatal: not a git repository \
+            (or any of the parent directories): .git";
+        let no_remote = "no git remotes found";
+        let around = |line: &str| format!("warning: first\r\n{line}\r\nsecond line\n");
+        for stderr in [no_repo.to_string(), around(no_repo), format!("{no_repo}\n")] {
+            let said = pr_list_error(stderr.as_bytes(), status);
+            assert_eq!(said, "Not a git repository", "{stderr:?}");
+        }
+        for stderr in [no_remote.to_string(), around(no_remote)] {
+            let said = pr_list_error(stderr.as_bytes(), status);
+            assert_eq!(said, "This repository has no remote", "{stderr:?}");
+        }
+        for stderr in [
+            "HTTP 401: Bad credentials",
+            "none of the git remotes configured for this repository point to a known GitHub host",
+            "failed to run git: fatal: detected dubious ownership in repository\nmore",
+        ] {
+            let padded = format!("  {stderr}\n");
+            assert_eq!(pr_list_error(padded.as_bytes(), status), stderr);
+        }
+        for stderr in ["", " \r\n"] {
+            let said = pr_list_error(stderr.as_bytes(), status);
+            assert_eq!(
+                said,
+                format!("gh pr list exited with {status}"),
+                "{stderr:?}"
+            );
+        }
     }
 
     #[test]

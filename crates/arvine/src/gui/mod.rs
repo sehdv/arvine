@@ -1,9 +1,12 @@
 mod approval;
+pub mod branches;
 mod canvas;
+mod closing;
 mod code_peek;
 mod code_peek_diff;
 mod code_peek_view;
 mod comment_messages;
+pub mod commits;
 pub mod cwd;
 mod diff_view;
 mod edits;
@@ -11,44 +14,59 @@ mod edits_diff;
 mod edits_rail;
 pub mod eye_mark;
 pub mod feed_view;
+mod file_page;
+mod file_search;
+mod find_bar;
 mod icons;
+mod image_diff_view;
+mod keep_comments;
 mod menu;
 mod mouse;
 use mouse::wire_pane_mouse;
 mod overview;
 mod pane_diffs;
+pub mod pane_drag;
 mod pane_header;
 mod pane_io;
+mod pane_splits;
 mod panels;
+mod paste_question;
+pub mod poll_dirty;
 mod pr_diffs;
 mod pr_list;
+pub mod refresh;
 mod rename;
 mod resize;
 mod ring;
 mod settings_overlay;
 mod settings_rows;
 mod sheen;
+pub mod stage_commit;
+pub mod stage_page;
+pub mod start_failure;
+mod startup;
+mod tabs;
 mod terminal_element;
+mod terminal_look;
 mod tooltips;
+mod waiting_button;
 pub mod whole_file;
 mod wiring;
 mod worktrees_view;
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arvine_mux::approval::Approvals;
-use arvine_mux::git::{inspect_git, list_pull_requests, list_worktrees};
+use arvine_mux::git::{inspect_git, list_pull_requests, list_worktrees, readable_git};
 use arvine_mux::ipc::IpcServer;
-use arvine_mux::osc::OscEvent;
 use arvine_mux::pane_io::PaneIo;
 use arvine_mux::wake::Wake;
 use arvine_mux::workspace::{
-    detect_agent_from_hint, pane_env, AgentKind, PaneId, SplitAxis, SplitNode, WorkspaceId,
-    WorkspaceManager,
+    pane_env, AgentKind, PaneId, SplitAxis, SplitNode, WorkspaceId, WorkspaceManager,
 };
 use arvine_pty::{PtyConfig, PtySession, ScreenSnapshot};
 use gpui::{
@@ -59,20 +77,23 @@ use gpui::{
 
 use crate::layout::{compute_pane_grid_sizes, FALLBACK_CELL_PX};
 use crate::metrics::{format_mib, process_rss_bytes, rss_changed};
-use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
-use crate::refresh::git_refresh_due;
-use crate::shortcuts::{is_leader, leader_action, leader_live};
-use crate::terminal_input::{map_keystroke, AppShortcut, InputAction};
-use crate::theme::{load_ui_prefs, Radius, Space, Theme, UiPrefs};
+use crate::palette::{build_palette_entries, filter_palette};
+use crate::refresh::{git_refresh_due, may_refresh};
+use crate::shortcuts::{is_leader, leader_action, leader_live, prompt_key, PromptKey};
+use crate::terminal_input::{map_keystroke, tab_step, AppShortcut, InputAction};
+use crate::theme::{load_ui_prefs, pane_dimmed, Radius, Space, Theme, UiPrefs};
 
 /// Menubar height in px; matches gui/menu.rs.
 const MENUBAR_PX: f32 = 36.0;
 /// Bottom status bar height in px (tall enough for the full layered-glass View logo without squishing).
 pub(super) const STATUS_BAR_PX: f32 = 32.0;
-/// Compact monogram rail width (px); must match gui/panels.rs.
-const SIDEBAR_COMPACT_W_PX: f32 = 48.0;
-/// Expanded workspace sidebar width (px); must match gui/panels.rs.
-const SIDEBAR_W_PX: f32 = 236.0;
+
+/// A new tab's name: the last part of its folder, else the path itself (a drive root).
+pub fn tab_name(cwd: &Path) -> String {
+    let name = cwd.file_name().unwrap_or(cwd.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
 pub(super) struct ArvineView {
     home: PathBuf,
     pub(super) manager: Arc<Mutex<WorkspaceManager>>,
@@ -86,23 +107,30 @@ pub(super) struct ArvineView {
     pub(super) overview_page: overview::OverviewPage,
     pub(super) overview_expanded: HashSet<overview::Section>,
     pr_diffs: pr_diffs::PrDiffs,
+    commits: commits::Commits,
+    branches: branches::Branches,
+    image_diffs: image_diff_view::ImageDiffs,
     pub(super) feed_filter: Option<u64>,
     pub(super) selected_diff_file: Option<String>,
     pub(super) diff_tab: diff_view::DiffTab,
+    /// The staging page behind the switch above the diff page.
+    stage: gpui::Entity<stage_page::StagePage>,
     pub(super) worktree_input: Option<worktrees_view::WorktreeInput>,
     pub(super) worktree_status: Option<String>,
     pub(super) worktree_creating: bool,
     pub(super) show_palette: bool,
     pub(super) show_menu: bool,
+    waiting_list: std::cell::RefCell<Option<waiting_button::Open>>,
     menu_at_press: bool,
     show_review_flyout: bool,
-    pub(super) show_sidebar: bool,
-    sidebar_hover: bool,
     pub(super) show_view_settings: bool,
     settings_page: settings_rows::Page,
+    terminal_settings: terminal_look::TerminalSettings,
     settings_query: String,
     pub(super) dragging_opacity: bool,
     pub(super) sync_input: bool,
+    /// A paste of several lines that waits for an answer.
+    paste_ask: Option<paste_question::Ask>,
     pub(super) zen_mode: bool,
     pub(super) leader_armed: Option<Instant>,
     pub(super) zoomed_pane: Option<PaneId>,
@@ -115,25 +143,34 @@ pub(super) struct ArvineView {
     pub(super) palette_query: String,
     pub(super) palette_selected: usize,
     pub(super) palette_scroll: gpui::ScrollHandle,
+    file_page: file_page::FilePage,
+    file_search: file_search::FileSearch,
     pub(super) theme: Theme,
     mouse: mouse::MouseState,
     canvas_scroll: canvas::CanvasScroll,
     pub(super) overview_scroll: gpui::ScrollHandle,
     resize: resize::ResizeState,
+    pane_drag: pane_drag::DragState,
     rename_edit: Option<crate::rename::NameEdit>,
+    find_bar: Option<find_bar::FindBar>,
     pub(super) focus_handle: FocusHandle,
     last_mux_revision: u64,
     wake: Wake,
     git_last: Option<(WorkspaceId, Instant)>,
     git_focus_gained: bool,
+    /// False while the window is minimised: no timed work runs then.
+    shown: bool,
     git_cwd: Option<(WorkspaceId, PathBuf)>,
     /// Bumped by every newer git write, so a late background result is dropped.
     pub(super) git_gen: Arc<AtomicU64>,
     last_pty_gens: BTreeMap<PaneId, u64>,
     last_pty_sizes: BTreeMap<PaneId, (u16, u16)>,
+    launches_seen: std::collections::BTreeSet<PaneId>,
     approvals: Arc<Approvals>,
     approval_seen: Option<(u64, Instant)>,
     wiring: wiring::Wiring,
+    keeper: keep_comments::Keeper,
+    tab_row: tabs::TabRow,
     eye: eye_mark::EyeMark,
     _ipc: Option<IpcServer>,
     _runtime: Arc<tokio::runtime::Runtime>,
@@ -141,7 +178,6 @@ pub(super) struct ArvineView {
 
 impl ArvineView {
     fn new(home: PathBuf, prefs: UiPrefs, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -149,33 +185,10 @@ impl ArvineView {
                 .expect("build tokio runtime"),
         );
 
-        let mut mgr = WorkspaceManager::new();
-        let ws_name = cwd
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("workspace")
-            .to_string();
-        let (ws_id, pane_id) = mgr.create_workspace(ws_name, cwd.clone());
+        let (mut mgr, ptys) = startup::start(&home);
         mgr.set_review_mode(prefs.review_mode);
-        if let Ok(git) = inspect_git(&cwd) {
-            mgr.set_workspace_git(ws_id, &cwd, git);
-        }
-
-        let mut ptys = BTreeMap::new();
-        let env = pane_env(&home, Some(&ws_id.to_string()), Some(&pane_id.to_string()));
-        if let Ok(session) = PtySession::spawn(PtyConfig {
-            cwd,
-            cols: 110,
-            rows: 32,
-            env,
-            wake: Some(mgr.wake()),
-            ..Default::default()
-        }) {
-            ptys.insert(pane_id, session);
-        }
-
         let wake = mgr.wake();
-        let git_last = Some((ws_id, Instant::now()));
+        let git_last = mgr.active_workspace_id().map(|id| (id, Instant::now()));
         let manager = Arc::new(Mutex::new(mgr));
         let ptys = Arc::new(Mutex::new(ptys));
 
@@ -217,6 +230,7 @@ impl ArvineView {
             let keep_going = view
                 .update(cx, |this, cx| {
                     this.poll_edits(cx);
+                    this.show_requested_file(cx);
                     if this.poll_dirty_events() | this.approval_changed() | this.poll_wiring() {
                         cx.notify();
                     }
@@ -228,7 +242,7 @@ impl ArvineView {
         })
         .detach();
 
-        // Coarse 2s tick, only for what has no event source: the RSS label and the 30s git refresh.
+        // Coarse 2s tick for what has no event source; a minimised window has no use for it.
         let tick_wake = wake.clone();
         cx.spawn(async move |view, cx| loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -238,7 +252,11 @@ impl ArvineView {
                 if this.last_activity.values().any(recent) {
                     cx.notify();
                 }
-                tick_wake.notify();
+                this.save_layout();
+                this.keep_comments(cx);
+                if this.shown || this.launch_exited() {
+                    tick_wake.notify();
+                }
             });
             if ticked.is_err() {
                 break;
@@ -246,17 +264,15 @@ impl ArvineView {
         })
         .detach();
 
-        cx.observe_window_activation(window, |this, window, cx| {
-            this.eye_window_active(window.is_window_active(), cx);
-            if window.is_window_active() {
-                this.git_focus_gained = true;
-                this.wake.notify();
-            }
-        })
-        .detach();
+        Self::watch_window(window, cx);
 
         let mut view = Self {
             wiring: wiring::Wiring::new(&home, prefs),
+            keeper: Default::default(),
+            tab_row: Default::default(),
+            terminal_settings: terminal_look::TerminalSettings::load(&home, || {
+                cx.text_system().all_font_names()
+            }),
             home,
             manager,
             ptys,
@@ -267,23 +283,27 @@ impl ArvineView {
             overview_page: overview::OverviewPage::Home,
             overview_expanded: HashSet::new(),
             pr_diffs: Default::default(),
+            commits: Default::default(),
+            branches: Default::default(),
+            image_diffs: Default::default(),
             feed_filter: None,
             selected_diff_file: None,
             diff_tab: diff_view::DiffTab::default(),
+            stage: cx.new(|_| stage_page::StagePage::new(theme)),
             worktree_input: None,
             worktree_status: None,
             worktree_creating: false,
             show_palette: false,
             show_menu: false,
+            waiting_list: Default::default(),
             menu_at_press: false,
             show_review_flyout: false,
-            show_sidebar: false,
-            sidebar_hover: false,
             show_view_settings: false,
             settings_page: settings_rows::Page::Appearance,
             settings_query: String::new(),
             dragging_opacity: false,
             sync_input: false,
+            paste_ask: None,
             zen_mode: false,
             leader_armed: None,
             zoomed_pane: None,
@@ -299,10 +319,14 @@ impl ArvineView {
             cached_snapshots: BTreeMap::new(),
             mouse: mouse::MouseState::default(),
             resize: Default::default(),
+            pane_drag: Default::default(),
             rename_edit: None,
+            find_bar: None,
             palette_query: String::new(),
             palette_selected: 0,
             palette_scroll: gpui::ScrollHandle::new(),
+            file_page: Default::default(),
+            file_search: Default::default(),
             theme,
             focus_handle,
             last_mux_revision: 0,
@@ -310,16 +334,22 @@ impl ArvineView {
             git_last,
             git_gen: Arc::default(),
             git_focus_gained: false,
+            shown: window.is_visible(),
             git_cwd: None,
             last_pty_gens: BTreeMap::new(),
             last_pty_sizes: BTreeMap::new(),
+            launches_seen: Default::default(),
             approvals,
             approval_seen: None,
             eye: Default::default(),
             _ipc: ipc,
             _runtime: runtime,
         };
+        view.poll_dirty_events();
+        startup::save_on_quit(view.home.clone(), Arc::clone(&view.manager), cx);
         view.eye_look_around(cx);
+        view.start_keeping_comments(cx);
+        closing::ask_before_close(window, cx);
         view
     }
 
@@ -335,15 +365,8 @@ impl ArvineView {
         }
 
         // a non-keep-open launch that has exited falls back to a plain shell
-        let exited: Vec<(WorkspaceId, PaneId)> = mgr
-            .workspaces()
-            .iter()
-            .flat_map(|ws| ws.panes.keys().map(move |&pid| (ws.id, pid)))
-            .filter(|&(ws, pid)| {
-                mgr.pane_launch(ws, pid).is_some_and(|l| !l.keep_open)
-                    && ptys.get(&pid).is_some_and(|s| s.exit_code().is_some())
-            })
-            .collect();
+        let (exited, raised) = refresh::sweep_launches(&mut mgr, &ptys, &mut self.launches_seen);
+        dirty |= raised;
         for (ws, pid) in exited {
             ptys.remove(&pid);
             self.last_pty_gens.remove(&pid);
@@ -391,6 +414,10 @@ impl ArvineView {
             dirty = true;
         }
 
+        // Asked before the spawns below, which give an ended launch's pane a new shell.
+        dirty |= (self.wiring.edits.messages)
+            .program_ended(|pane| ptys.get(&pane).is_none_or(|s| s.exit_code().is_some()));
+
         for (ws_id, pid, cwd, launch) in missing {
             let env = pane_env(&self.home, Some(&ws_id.to_string()), Some(&pid.to_string()));
             let mut cfg = PtyConfig {
@@ -414,13 +441,17 @@ impl ArvineView {
                 Err(err) => {
                     let msg = format!("could not start {program}: {err}");
                     failures.insert(pid, msg.clone());
-                    let _ = mgr.notify_pane(ws_id, pid, Some("could not start".into()), msg);
+                    refresh::could_not_start(&mut mgr, ws_id, pid, launch.as_ref(), msg);
                 }
             }
             dirty = true;
         }
 
+        // After the spawns, so a pane that got its new shell is never seen as ended.
+        dirty |= refresh::sync_alive(&mut mgr, &ptys);
+
         let mut cwd_reports = Vec::new();
+        let drawn = poll_dirty::drawn_panes(&mgr, self.zoomed_pane, self.wiring.tab.shown());
         let ws_ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
         for ws_id in &ws_ids {
             let pane_ids: Vec<PaneId> = mgr
@@ -430,45 +461,29 @@ impl ArvineView {
             for pid in pane_ids {
                 if let Some(session) = ptys.get(&pid) {
                     let g = session.generation();
-                    if self.last_pty_gens.get(&pid) != Some(&g) {
+                    let output = self.last_pty_gens.get(&pid) != Some(&g);
+                    let mut changed = false;
+                    if output {
                         self.last_pty_gens.insert(pid, g);
-                        self.last_activity.insert(pid, Instant::now());
-                        dirty = true;
+                        let last = self.last_activity.insert(pid, Instant::now());
+                        // output after a pause lights the workspace's ring
+                        changed = last.is_none_or(|at| at.elapsed() >= canvas::STREAMING);
                     }
-                    let alive = session.is_alive();
                     let events = session.drain_events();
-                    if !events.is_empty() {
-                        dirty = true;
-                    }
                     if let Some(ws) = mgr.workspace_mut(*ws_id) {
                         if let Some(pane) = ws.panes.get_mut(&pid) {
-                            if pane.alive != alive {
-                                pane.alive = alive;
-                                dirty = true;
-                            }
-                            for ev in events {
-                                match ev {
-                                    OscEvent::Title(title) => {
-                                        if let Some(agent) = detect_agent_from_hint(&title) {
-                                            pane.agent = Some(agent);
-                                        }
-                                        pane.title = title;
-                                    }
-                                    OscEvent::Cwd(path) => cwd_reports.push((*ws_id, pid, path)),
-                                    OscEvent::Notification { title, body } => {
-                                        pane.notify(title, body, None);
-                                    }
-                                }
-                            }
+                            changed |=
+                                poll_dirty::apply_events(*ws_id, pane, events, &mut cwd_reports);
                         }
                     }
+                    dirty |= poll_dirty::redraws(drawn.contains(&pid), output, changed);
                 }
             }
         }
         if !cwd_reports.is_empty() {
             cwd::apply_reports(&mut mgr, cwd_reports);
         }
-        if self.last_rss_refresh.elapsed() >= Duration::from_secs(2) {
+        if self.shown && self.last_rss_refresh.elapsed() >= Duration::from_secs(2) {
             self.last_rss_refresh = Instant::now();
             if let Some(bytes) = process_rss_bytes() {
                 if rss_changed(self.last_rss_bytes, bytes) {
@@ -485,12 +500,15 @@ impl ArvineView {
             self.git_last = None;
         }
         dirty |= self.pane_diffs.take_changed();
-        if git_refresh_due(self.git_last, active, self.git_focus_gained, now) {
+        if git_refresh_due(self.git_last, active, self.git_focus_gained, now)
+            && may_refresh(self.shown, self.git_last, active)
+        {
             let target = active.and_then(|id| mgr.workspace(id).map(|w| (id, w.cwd.clone())));
             if let Some((id, cwd)) = target {
                 self.git_last = Some((id, now));
                 self.git_focus_gained = false;
                 dirty |= self.pr_diffs.retry_failed();
+                dirty |= overview::overview_visible(self.overview_mode, self.overview_hover);
                 self.refresh_pane_diffs(mgr.workspace(id));
                 let bg_mgr = Arc::clone(&self.manager);
                 let git_gen = Arc::clone(&self.git_gen);
@@ -504,7 +522,7 @@ impl ArvineView {
                         if git_gen.load(Ordering::SeqCst) != gen {
                             return;
                         }
-                        if let Ok(git) = git {
+                        if let Some(git) = readable_git(&mut m, id, &cwd, git) {
                             m.set_workspace_git(id, &cwd, git);
                         }
                         m.set_workspace_worktrees(id, &cwd, wts.unwrap_or_default());
@@ -566,23 +584,15 @@ impl ArvineView {
         cx.notify();
     }
 
-    pub(super) fn cycle_workspace(&mut self, delta: isize) {
-        self.wiring.tab.leave();
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
-        let cur = mgr
-            .active_workspace_id()
-            .and_then(|a| ids.iter().position(|id| *id == a))
-            .unwrap_or(0);
-        if let Some(next) = crate::menu_state::wrap_index(ids.len(), cur, delta) {
-            let _ = mgr.select_workspace(ids[next]);
-        }
-    }
-
     pub(super) fn toggle_palette(&mut self, cx: &mut Context<Self>) {
         self.show_palette = !self.show_palette;
         self.palette_query.clear();
         self.select_palette(0);
+        if self.show_palette {
+            self.open_file_search(cx);
+        } else {
+            self.file_search.close();
+        }
         cx.notify();
     }
 
@@ -597,8 +607,7 @@ impl ArvineView {
         let cwd = cwd::active_pane_cwd(&mgr)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let idx = mgr.workspaces().len() + 1;
-        let (ws_id, _) = mgr.create_workspace(format!("workspace-{idx}"), cwd.clone());
+        let (ws_id, _) = mgr.create_workspace(tab_name(&cwd), cwd.clone());
         if let Ok(git) = inspect_git(&cwd) {
             mgr.set_workspace_git(ws_id, &cwd, git);
         }
@@ -614,55 +623,6 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) {
         self.begin_new_worktree(cx);
-    }
-
-    pub(super) fn split_active(
-        &mut self,
-        axis: SplitAxis,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target = {
-            let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            mgr.active_workspace_id()
-                .and_then(|ws_id| mgr.workspace(ws_id).map(|w| (ws_id, w.active_pane)))
-        };
-        if let Some((ws_id, pane_id)) = target {
-            self.split_pane_by_id(ws_id, pane_id, axis, window, cx);
-        }
-    }
-
-    pub(super) fn split_pane_by_id(
-        &mut self,
-        ws_id: WorkspaceId,
-        pane_id: PaneId,
-        axis: SplitAxis,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.wiring.tab.shown() {
-            return; // the hidden layout stays as it is
-        }
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = mgr.split_pane(ws_id, pane_id, axis);
-        drop(mgr);
-        self.poll_dirty_events();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
-    fn adjust_root_ratio(&mut self, delta: f32, cx: &mut Context<Self>) {
-        if self.wiring.tab.shown() {
-            return; // the hidden layout stays as it is
-        }
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ws_id) = mgr.active_workspace_id() {
-            if let Some(cur) = mgr.workspace(ws_id).and_then(|w| w.layout.ratio()) {
-                let _ = mgr.resize_root(ws_id, (cur + delta).clamp(0.15, 0.85));
-            }
-        }
-        drop(mgr);
-        cx.notify();
     }
 
     fn scroll_active_pty(&mut self, up: bool, lines: usize, cx: &mut Context<Self>) {
@@ -702,43 +662,6 @@ impl ArvineView {
         }
     }
 
-    pub(super) fn close_workspace_by_id(
-        &mut self,
-        ws_id: WorkspaceId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = mgr.close_workspace(ws_id);
-        drop(mgr);
-        self.poll_dirty_events();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
-    pub(super) fn close_pane_or_workspace(
-        &mut self,
-        ws_id: WorkspaceId,
-        pane_id: PaneId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-        let is_last = mgr
-            .workspace(ws_id)
-            .map(|w| w.panes.len() <= 1)
-            .unwrap_or(false);
-        if is_last {
-            let _ = mgr.close_workspace(ws_id);
-        } else {
-            let _ = mgr.close_pane(ws_id, pane_id);
-        }
-        drop(mgr);
-        self.poll_dirty_events();
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
     pub(super) fn jump_next_unread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wiring.tab.leave();
         let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
@@ -757,89 +680,51 @@ impl ArvineView {
         self.overview_hover = false;
     }
 
-    pub(super) fn execute_palette_action(
-        &mut self,
-        action: PaletteAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.show_palette = false;
-        self.palette_query.clear();
-        self.palette_selected = 0;
-        match action {
-            PaletteAction::NewWorkspace => self.spawn_new_workspace(window, cx),
-            PaletteAction::NewWorktree => self.spawn_worktree_workspace(window, cx),
-            PaletteAction::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
-            PaletteAction::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
-            PaletteAction::ClosePane => self.run_shortcut(AppShortcut::ClosePane, window, cx),
-            PaletteAction::CodePeek => self.open_peek(cx),
-            PaletteAction::ToggleBarn => {
-                self.open_overview_section(overview::Section::Barn, cx);
-            }
-            PaletteAction::ToggleDiff => {
-                self.open_overview_page(overview::OverviewPage::Diff, cx);
-            }
-            PaletteAction::ToggleGlass => self.toggle_frosted(window, cx),
-            PaletteAction::ToggleSync => {
-                self.sync_input = !self.sync_input;
-                cx.notify();
-            }
-            PaletteAction::ToggleZoom => self.toggle_zoom(cx),
-            PaletteAction::ToggleZen => {
-                self.toggle_zen_mode();
-                cx.notify();
-            }
-            PaletteAction::NextUnread => self.jump_next_unread(window, cx),
-            PaletteAction::CopyBuffer => self.run_shortcut(AppShortcut::CopyBuffer, window, cx),
-            PaletteAction::ScrollBottom => self.scroll_active_pty(false, usize::MAX, cx),
-            PaletteAction::FocusWorkspace(ws_id) => {
-                self.wiring.tab.leave();
-                let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = mgr.select_workspace(ws_id);
-                drop(mgr);
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
-            }
-            PaletteAction::FocusPane(ws_id, pane_id) => {
-                self.wiring.tab.leave();
-                let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = mgr.focus_pane(ws_id, pane_id);
-                drop(mgr);
-                self.reveal_again();
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
-            }
-        }
-    }
-
-    fn write_active_pty(&self, data: &[u8]) {
+    fn write_active_pty(&mut self, data: &[u8]) {
         self.write_active_pty_each(|_| data.to_vec());
     }
 
-    pub(super) fn write_active_pty_each(&self, make: impl Fn(&PtySession) -> Vec<u8>) {
-        if self.wiring.tab.shown() {
-            return; // keys, pastes and drops never reach a hidden terminal
+    pub(super) fn write_active_pty_each(&mut self, make: impl Fn(&PtySession) -> Vec<u8>) {
+        if let Some((ws, targets)) = self.input_targets() {
+            self.write_panes_each(ws, &targets, make);
         }
-        let targets: Vec<PaneId> = {
-            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ws) = mgr.active_workspace_id() else {
-                return;
-            };
-            let targets: Vec<PaneId> = match mgr.workspace(ws) {
-                Some(w) if self.sync_input => w.panes.keys().copied().collect(),
-                Some(w) => vec![w.active_pane],
-                None => return,
-            };
-            targets.iter().for_each(|&p| mgr.clear_notice(ws, p));
-            targets
-        };
+    }
 
+    /// The panes that input reaches now.
+    pub(super) fn input_targets(&self) -> Option<(WorkspaceId, Vec<PaneId>)> {
+        if self.wiring.tab.shown() {
+            return None; // keys, pastes and drops never reach a hidden terminal
+        }
+        let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+        let ws = mgr.active_workspace_id()?;
+        let w = mgr.workspace(ws)?;
+        let targets = if self.sync_input {
+            w.panes.keys().copied().collect()
+        } else {
+            vec![w.active_pane]
+        };
+        Some((ws, targets))
+    }
+
+    /// Writes to these panes of one workspace; a pane that is gone gets nothing.
+    pub(super) fn write_panes_each(
+        &mut self,
+        ws: WorkspaceId,
+        targets: &[PaneId],
+        make: impl Fn(&PtySession) -> Vec<u8>,
+    ) {
+        {
+            let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+            targets.iter().for_each(|&p| mgr.clear_notice(ws, p));
+        }
         if !targets.is_empty() {
+            let messages = &mut self.wiring.edits.messages;
             let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
-            for pane_id in targets {
+            messages.program_ended(|pane| ptys.get(&pane).is_none_or(|s| s.exit_code().is_some()));
+            for pane_id in targets.iter().copied() {
                 if let Some(session) = ptys.get(&pane_id) {
                     session.scroll_to_bottom();
-                    let _ = session.write_input(&make(session));
+                    messages.write(pane_id, &make(session), |b| session.write_input(b));
                 }
             }
         }
@@ -857,8 +742,10 @@ impl ArvineView {
             "escape" => {
                 self.show_palette = false;
                 self.palette_query.clear();
+                self.file_search.close();
                 cx.notify();
             }
+            "tab" => self.tab_palette_group(ks.modifiers, cx),
             "up" => {
                 self.select_palette(self.palette_row().saturating_sub(1));
                 cx.notify();
@@ -868,7 +755,9 @@ impl ArvineView {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                     mgr.workspaces().into_iter().cloned().collect()
                 };
-                let all = build_palette_entries(&workspaces);
+                let all = self
+                    .file_search
+                    .with_files(build_palette_entries(&workspaces), &self.palette_query);
                 let visible_len = filter_palette(&all, &self.palette_query).len();
                 let max_idx = visible_len.saturating_sub(1);
                 self.select_palette(self.palette_selected.saturating_add(1).min(max_idx));
@@ -877,6 +766,7 @@ impl ArvineView {
             "backspace" => {
                 self.palette_query.pop();
                 self.select_palette(0);
+                self.search_files(cx);
                 cx.notify();
             }
             "enter" => {
@@ -884,7 +774,9 @@ impl ArvineView {
                     let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                     mgr.workspaces().into_iter().cloned().collect()
                 };
-                let all = build_palette_entries(&workspaces);
+                let all = self
+                    .file_search
+                    .with_files(build_palette_entries(&workspaces), &self.palette_query);
                 let matches = filter_palette(&all, &self.palette_query);
                 let idx = self.palette_selected.min(matches.len().saturating_sub(1));
                 if let Some(entry) = matches.get(idx) {
@@ -898,11 +790,13 @@ impl ArvineView {
                         if !ch.is_empty() {
                             self.palette_query.push_str(ch);
                             self.select_palette(0);
+                            self.search_files(cx);
                             cx.notify();
                         }
                     } else if lower == "space" {
                         self.palette_query.push(' ');
                         self.select_palette(0);
+                        self.search_files(cx);
                         cx.notify();
                     }
                 }
@@ -918,6 +812,21 @@ impl ArvineView {
     ) {
         if self.approval_key(event, window, cx) {
             return; // a pending agent launch captures every key
+        }
+        if self.closing_key(event, window, cx) {
+            return; // so does the question before closing
+        }
+        if self.paste_question_key(event, window, cx) {
+            return; // and the question before a paste
+        }
+        if self.file_page_key(event, cx) {
+            return; // the open file page keeps the key from the pane
+        }
+        if self.waiting_key(event, cx) {
+            return;
+        }
+        if self.search_key(event, cx) {
+            return; // the typed text never reaches the pane
         }
         // Behind the settings window a half-typed reason or name waits, and gets no keys.
         if !self.show_view_settings && self.peek_key(event, window, cx) {
@@ -946,6 +855,9 @@ impl ArvineView {
         }
         if self.escape_closes_menu(event, cx) {
             return;
+        }
+        if self.find_bar_key(event, cx) {
+            return; // typing goes to the find field, never to a pane
         }
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             if self.show_menu {
@@ -982,11 +894,13 @@ impl ArvineView {
         if armed {
             self.leader_armed = None;
             if leader {
-                self.mouse.selection = None;
-                self.write_active_pty(&[0x00]);
+                if !self.field_has_keys(cx) {
+                    self.mouse.selection = None;
+                    self.write_active_pty(&[0x00]);
+                }
             } else if let (false, Some(a)) = (m.control || m.alt || m.shift, leader_action(&ks.key))
             {
-                self.run_shortcut(a, window, cx);
+                self.leader_shortcut(a, window, cx);
             }
             cx.notify();
             return;
@@ -1025,6 +939,7 @@ impl ArvineView {
         }
         match shortcut {
             AppShortcut::NewWorkspace => self.spawn_new_workspace(window, cx),
+            AppShortcut::ReopenTab => self.reopen_closed_tab(window, cx),
             AppShortcut::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
             AppShortcut::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
             AppShortcut::ClosePane => {
@@ -1034,7 +949,7 @@ impl ArvineView {
                         .and_then(|ws| mgr.workspace(ws).map(|w| (ws, w.active_pane)))
                 };
                 if let Some((ws_id, pane_id)) = target {
-                    self.close_pane_or_workspace(ws_id, pane_id, window, cx);
+                    self.ask_or_close_pane(ws_id, pane_id, window, cx);
                 }
             }
             AppShortcut::ToggleDiff => {
@@ -1061,20 +976,84 @@ impl ArvineView {
             AppShortcut::ScrollDown => self.scroll_active_pty(false, 10, cx),
             AppShortcut::NextUnread => self.jump_next_unread(window, cx),
             AppShortcut::CopyBuffer => self.copy_selection_or_buffer(cx),
+            AppShortcut::PasteClipboard if self.paste_field(cx) => {}
             AppShortcut::PasteClipboard => self.paste_clipboard(cx),
+            AppShortcut::Find => self.open_find(cx),
+            AppShortcut::PreviousPrompt | AppShortcut::NextPrompt => {
+                // The find bar closes when focus leaves its pane.
+                let elsewhere = self.field_has_keys(cx)
+                    || self.wiring.tab.shown()
+                    || self.show_menu
+                    || self.show_view_settings
+                    || self.find_bar.is_some()
+                    || self.context_menu_open();
+                let pane = {
+                    let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+                    let ws = mgr.active_workspace_id().and_then(|id| mgr.workspace(id));
+                    ws.map(|w| w.active_pane)
+                };
+                let key = {
+                    let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(session) = pane.and_then(|p| ptys.get(&p)) else {
+                        return;
+                    };
+                    let key = prompt_key(shortcut, session.in_alternate_screen(), elsewhere);
+                    let before = session.scrollback_offset();
+                    match key {
+                        PromptKey::Older => _ = session.previous_prompt(),
+                        PromptKey::Newer => _ = session.next_prompt(),
+                        PromptKey::Send(_) | PromptKey::Nothing => {}
+                    }
+                    if session.scrollback_offset() != before {
+                        self.mouse.selection = None;
+                        cx.notify();
+                    }
+                    key
+                };
+                if let PromptKey::Send(bytes) = key {
+                    self.mouse.selection = None;
+                    self.write_active_pty(bytes);
+                    cx.notify();
+                }
+            }
+            AppShortcut::NextTab | AppShortcut::PreviousTab => {
+                let shown = self.wiring.tab.shown();
+                let edits = &self.wiring.edits;
+                let asked = edits.view == edits::PeekView::Edits
+                    && (edits.review.ask.is_some() || edits.review.compare.is_some());
+                // Stay rather than drop a typed tab name or deny reason.
+                let reason = self.wiring.code_peek.reason.as_ref();
+                let typed = reason.is_some_and(|(_, text)| !text.is_empty());
+                if self.rename_edit.is_some() || shown && (asked || typed) {
+                    return;
+                }
+                let listed = self.wiring.tab.listed;
+                let forward = shortcut == AppShortcut::NextTab;
+                let to = {
+                    let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+                    let ids: Vec<WorkspaceId> = mgr.workspaces().iter().map(|w| w.id).collect();
+                    let active = mgr.active_workspace_id();
+                    let to = tab_step(&ids, active, listed, shown, forward);
+                    if let Some(Some(id)) = to {
+                        let _ = mgr.select_workspace(id);
+                    }
+                    to
+                };
+                match to {
+                    Some(Some(_)) => {
+                        self.wiring.tab.leave();
+                        cx.notify();
+                    }
+                    Some(None) => self.open_peek(cx),
+                    None => {}
+                }
+            }
         }
     }
 
     fn sync_pty_sizes(&mut self, window: &Window, layout: &SplitNode) {
         let vp = window.viewport_size();
-        let mut canvas_w = f32::from(vp.width);
-        if !self.zen_mode {
-            canvas_w -= if self.show_sidebar || self.sidebar_hover {
-                SIDEBAR_W_PX
-            } else {
-                SIDEBAR_COMPACT_W_PX
-            };
-        }
+        let canvas_w = f32::from(vp.width);
         let canvas_h = f32::from(vp.height) - MENUBAR_PX - STATUS_BAR_PX;
         // One font for all panes, so any painted grid gives the cell size.
         let cell = self
@@ -1184,19 +1163,22 @@ impl ArvineView {
                             cx.notify();
                         }),
                     )
-                    .child(self.render_pane_header(
-                        ws_id,
-                        pid,
-                        pane_header::HeaderInfo {
-                            title,
-                            agent_label,
-                            dot_color,
-                            scrollback,
-                            is_zoomed,
-                            diff: self.pane_diff(ws_id, pid),
-                        },
-                        cx,
-                    ))
+                    .child(
+                        self.drag_handle(ws_id, pid, cx)
+                            .child(self.render_pane_header(
+                                ws_id,
+                                pid,
+                                pane_header::HeaderInfo {
+                                    title,
+                                    agent_label,
+                                    dot_color,
+                                    scrollback,
+                                    is_zoomed,
+                                    diff: self.pane_diff(ws_id, pid),
+                                },
+                                cx,
+                            )),
+                    )
                     .child(
                         wire_pane_mouse(div().id(("pane-scroll", pid)), pid, cx)
                             .flex_1()
@@ -1205,11 +1187,16 @@ impl ArvineView {
                             .p(Space::sm())
                             .flex()
                             .flex_col()
-                            .font_family("Consolas")
-                            .text_xs()
+                            .map(|body| self.terminal_settings.dress(body))
                             .text_color(t.text_primary())
-                            .child(terminal),
+                            .when(pane_dimmed(is_focused, self.sync_input, has_notif), |el| {
+                                el.opacity(t.idle_opacity())
+                            })
+                            .child(terminal)
+                            .children(self.start_notice(pid, snap.is_some())),
                     )
+                    .children(self.render_find_bar(pid, cx))
+                    .map(|pane| self.drag_probe(pid, pane))
                     .map(|pane| self.measured(pid, is_focused, pane))
             }
             SplitNode::Split {
@@ -1262,20 +1249,22 @@ impl Render for ArvineView {
             self.zoomed_pane = None;
             self.cached_snapshots.clear();
         }
+        let open: Vec<WorkspaceId> = workspaces.iter().map(|w| w.id).collect();
+        cx.default_global::<diff_view::reviewed::Reviewed>()
+            .keep_tabs(&open);
 
         self.sync_pages();
+        self.message_has_keys(cx);
         self.reveal_focus(active_ws.as_ref(), window);
         self.sync_pr_diffs(active_ws.as_ref(), cx);
+        self.sync_find_bar(cx);
+        self.sync_commits(active_ws.as_ref(), cx);
+        self.sync_branches(active_ws.as_ref(), cx);
+        self.sync_image_diff(active_ws.as_ref(), window, cx);
         let peek = self.wiring.tab.shown();
         let lit = active_ws_id.filter(|_| !peek);
         self.eye_settle(cx);
-        let menubar = self.render_menubar(active_ws.as_ref(), window, cx);
-        let sidebar = if self.show_sidebar || self.sidebar_hover {
-            self.render_sidebar(&workspaces, lit, cx)
-        } else {
-            self.render_compact_sidebar(&workspaces, lit, cx)
-        };
-
+        let menubar = self.render_menubar(&workspaces, lit, window, cx);
         let canvas = match &active_ws {
             _ if peek => self.render_code_peek(cx),
             Some(ws) => {
@@ -1291,7 +1280,7 @@ impl Render for ArvineView {
                 .justify_center()
                 .gap(Space::md())
                 .text_color(t.text_muted())
-                .child("No active workspace.")
+                .child("No open tab.")
                 .child(
                     div()
                         .px(Space::md())
@@ -1308,7 +1297,7 @@ impl Render for ArvineView {
                         .items_center()
                         .gap(Space::xs())
                         .child(icons::icon(icons::PLUS, 14., t.icon()))
-                        .child("New workspace"),
+                        .child("New tab"),
                 )
                 .child(format!(
                     "or press {}",
@@ -1334,32 +1323,34 @@ impl Render for ArvineView {
         }
         let status_left = status_parts.join(" · ");
 
-        let mut body = div().flex_1().min_h(px(0.)).w_full().flex().flex_row();
-        if !self.zen_mode {
-            body = body.child(sidebar);
-        }
-        body = body.child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-                .flex()
-                .flex_col()
-                .relative()
-                .child(
-                    div()
-                        .id("canvas-scroll")
-                        .track_scroll(&self.canvas_scroll.handle)
-                        .flex_1()
-                        .min_h(px(0.))
-                        .scrollbar_width(px(0.))
-                        .overflow_x_scroll()
-                        .overflow_y_hidden()
-                        .flex()
-                        .child(canvas),
-                )
-                .children(self.render_pagination(cx)),
-        );
+        let body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .relative()
+                    .child(
+                        div()
+                            .id("canvas-scroll")
+                            .track_scroll(&self.canvas_scroll.handle)
+                            .flex_1()
+                            .min_h(px(0.))
+                            .scrollbar_width(px(0.))
+                            .overflow_x_scroll()
+                            .overflow_y_hidden()
+                            .flex()
+                            .child(canvas),
+                    )
+                    .children(self.render_pagination(cx)),
+            );
 
         let status_bar = self.render_status_bar(status_left, cx);
 
@@ -1371,28 +1362,21 @@ impl Render for ArvineView {
                 let overlay_open = this.show_view_settings
                     || this.show_menu
                     || this.show_palette
-                    || this.dragging_opacity;
+                    || this.waiting_list.borrow().is_some()
+                    || this.dragging_opacity
+                    || this.pane_drag.is_moving()
+                    || this.file_page.is_open();
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);
                 let vp = window.viewport_size();
                 let bottom_edge = f32::from(vp.height) - STATUS_BAR_PX;
                 let in_band = y >= MENUBAR_PX && y <= bottom_edge;
-                if !this.zen_mode && !this.show_sidebar && !overlay_open {
-                    let next_hover = if this.sidebar_hover {
-                        in_band && (0.0..=SIDEBAR_W_PX).contains(&x)
-                    } else {
-                        in_band && (0.0..=SIDEBAR_COMPACT_W_PX).contains(&x)
-                    };
-                    if next_hover != this.sidebar_hover {
-                        this.sidebar_hover = next_hover;
-                        cx.notify();
-                    }
-                } else if this.sidebar_hover {
-                    this.sidebar_hover = false;
-                    cx.notify();
-                }
-                if this.wiring.code_peek.reason.is_some() {
-                    // Typing a deny reason: the panel stays.
+                if this.message_has_keys(cx)
+                    || this
+                        .commits
+                        .keeps_panel(this.wiring.code_peek.reason.is_some())
+                {
+                    // Typing a deny reason, a commit message or a search: the panel stays.
                 } else if this.overview_mode == overview::OverviewMode::Hidden && !overlay_open {
                     let vp_w = f32::from(vp.width);
                     let mut panel_w = overview::overview_panel_width(this.overview_page) + 20.0;
@@ -1402,7 +1386,11 @@ impl Render for ArvineView {
                     let next_ov_hover = overview::hover_after_move(
                         this.overview_hover,
                         &mut this.overview_pinned,
-                        in_band.then_some(vp_w - x),
+                        overview::opening_distance(
+                            this.overview_hover,
+                            ev.pressed_button.is_some(),
+                            in_band.then_some(vp_w - x),
+                        ),
                         panel_w,
                     );
                     if next_ov_hover != this.overview_hover {
@@ -1438,6 +1426,8 @@ impl Render for ArvineView {
             .child(body)
             .child(status_bar);
 
+        root = root.children(self.render_pane_drag(window, cx));
+
         if overview::overview_visible(self.overview_mode, self.overview_hover) {
             root = root.child(self.render_floating_overview(active_ws.as_ref(), cx));
             let width = f32::from(window.viewport_size().width);
@@ -1450,6 +1440,7 @@ impl Render for ArvineView {
             root = root.child(self.render_view_settings_popover(cx));
         }
 
+        root = root.children(self.render_file_page(window, cx));
         if self.show_palette {
             root = root.child(self.render_palette_overlay(&workspaces, cx));
         }
@@ -1459,6 +1450,8 @@ impl Render for ArvineView {
         if let Some(menu) = self.render_context_menu(cx) {
             root = root.child(menu);
         }
+        root = root.children(self.render_paste_question(cx));
+        root = root.children(self.render_closing_overlay(cx));
         if let Some(overlay) = self.render_approval_overlay() {
             root = root.child(overlay);
         }
@@ -1483,6 +1476,7 @@ pub fn launch_gui(home: PathBuf) -> Result<(), String> {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             window_background: initial_bg,
                             titlebar: Some(TitlebarOptions {
+                                title: Some("Arvine".into()),
                                 appears_transparent: true,
                                 ..Default::default()
                             }),

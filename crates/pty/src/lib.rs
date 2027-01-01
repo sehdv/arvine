@@ -9,8 +9,11 @@ use arvine_mux::osc::{OscEvent, OscParser};
 use arvine_mux::wake::Wake;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
+pub mod busy;
 mod emulator;
 use emulator::Emulator;
+mod find;
+pub use find::find_in_snapshot;
 
 pub const DEFAULT_SCROLLBACK_LINES: usize = 4000;
 
@@ -32,6 +35,35 @@ pub struct StyledSpan {
     pub underline: bool,
     pub dim: bool,
     pub inverse: bool,
+}
+
+/// Cells of one row that a match covers, from column `start` to before column `end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    pub row: usize,
+    pub start: u16,
+    pub end: u16,
+}
+
+/// One match, top row first; it has more than one piece when it runs over a wrapped row end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    pub pieces: Vec<Piece>,
+}
+
+/// Matches oldest first: the newest 10,000, with `more` set when older ones were left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    pub matches: Vec<Match>,
+    pub more: bool,
+    /// Lines that moved into the history while the view was held (`hold_view`), read with the rows.
+    /// Between two results of one stretch in which the hold stayed on, a row moved up by the
+    /// difference. When the hold goes on or off, or lines cannot be tracked (a reset, a cleared
+    /// history, a resize, a switch of screens), it jumps by 2^32, past every row: the caller then
+    /// does what it does without a hold.
+    pub pushed: u64,
+    /// Lines the view was scrolled back, read with the rows.
+    pub scrollback_offset: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +94,26 @@ impl Default for PtyConfig {
     }
 }
 
+/// The shape the program asked the cursor to have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Bar,
+    Underline,
+}
+
+// The emulator converts with `into`, so that tests can compile its source without naming this enum.
+impl From<alacritty_terminal::vte::ansi::CursorShape> for CursorShape {
+    fn from(shape: alacritty_terminal::vte::ansi::CursorShape) -> Self {
+        use alacritty_terminal::vte::ansi::CursorShape as Asked;
+        match shape {
+            Asked::Beam => Self::Bar,
+            Asked::Underline => Self::Underline,
+            Asked::Block | Asked::HollowBlock | Asked::Hidden => Self::Block,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenSnapshot {
     pub cols: u16,
@@ -74,6 +126,8 @@ pub struct ScreenSnapshot {
     pub cursor_col: u16,
     /// False while the program has the cursor hidden.
     pub cursor_visible: bool,
+    /// Block unless the program asked otherwise. No blinking: an idle window stays idle.
+    pub cursor_shape: CursorShape,
     pub scrollback_offset: usize,
     pub alive: bool,
 }
@@ -85,10 +139,14 @@ pub struct PtySession {
     writer: SharedWriter,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     emulator: Arc<Mutex<Emulator>>,
+    /// Tells the emulator that input was sent, without its lock.
+    input: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<OscEvent>>>,
     alive: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     exit: Mutex<Option<i32>>,
+    /// The started program is a shell without arguments.
+    shell: bool,
 }
 
 impl PtySession {
@@ -104,6 +162,7 @@ impl PtySession {
             })
             .map_err(|e| format!("open pty: {e}"))?;
 
+        let asked = config.program.is_some();
         let program = match config.program {
             Some(p) => {
                 let env_path = config
@@ -117,6 +176,7 @@ impl PtySession {
             }
             None => default_shell(),
         };
+        let shell = busy::is_shell(asked.then_some(program.as_str()), &config.args);
         let mut cmd = CommandBuilder::new(&program);
         for arg in &config.args {
             cmd.arg(arg);
@@ -125,7 +185,16 @@ impl PtySession {
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
+        if cfg!(windows) {
+            let prompt = cmd_prompt(&program, &config.args, cmd.iter_full_env_as_str());
+            if let Some(prompt) = prompt {
+                // Mark A in front, so that the pane knows where its prompts begin.
+                cmd.env("PROMPT", format!(r"$E]133;A$E\{prompt}"));
+            }
+        }
 
+        #[cfg(windows)]
+        restore_ctrl_c();
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -142,11 +211,9 @@ impl PtySession {
                 .map_err(|e| format!("take pty writer: {e}"))?,
         ));
 
-        let emulator = Arc::new(Mutex::new(Emulator::new(
-            config.cols,
-            config.rows,
-            config.scrollback_lines,
-        )));
+        let emulator = Emulator::new(config.cols, config.rows, config.scrollback_lines);
+        let input = emulator.input();
+        let emulator = Arc::new(Mutex::new(emulator));
         let events = Arc::new(Mutex::new(Vec::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let generation = Arc::new(AtomicU64::new(1));
@@ -173,10 +240,12 @@ impl PtySession {
             writer,
             child: Mutex::new(child),
             emulator,
+            input,
             events,
             alive,
             generation,
             exit: Mutex::new(None),
+            shell,
         })
     }
 
@@ -187,6 +256,9 @@ impl PtySession {
     }
 
     pub fn write_input(&self, bytes: &[u8]) -> Result<(), String> {
+        // Typed, pasted or sent by a command: the terminal's own replies and resizes do not
+        // come this way.
+        self.input.store(true, Ordering::SeqCst);
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         w.write_all(bytes).map_err(|e| format!("write pty: {e}"))?;
         w.flush().map_err(|e| format!("flush pty: {e}"))?;
@@ -224,12 +296,87 @@ impl PtySession {
         emu.scrollback_offset()
     }
 
+    /// Plain text search through history and screen (only the screen on the alternate screen).
+    /// Upper and lower case are the same unless `text` has an upper case letter. A match may run
+    /// over a wrapped row end, never over a line break. There is no Unicode normalisation.
+    ///
+    /// A piece's `row` counts up from the last screen row (0) and holds until the next output,
+    /// resize or clear.
+    pub fn find(&self, text: &str) -> Found {
+        // The lock is released before the matching.
+        let (rows, pushed, scrollback_offset) = {
+            let emulator = self.emulator();
+            (
+                find::rows(&emulator),
+                emulator.pushed(),
+                emulator.scrollback_offset(),
+            )
+        };
+        Found {
+            pushed,
+            scrollback_offset,
+            ..find::search(&rows, text)
+        }
+    }
+
+    /// Scrolls so that `row`, as `find` counts it, is visible; false when it is not there.
+    pub fn show_row(&self, row: usize) -> bool {
+        self.show(|emu| find::show_row(emu, row))
+    }
+
+    /// Shows a match of an earlier `find` made while the view was held: `row` is its piece's row
+    /// and `pushed` that result's `Found::pushed`. Lines that arrived since are counted in, under
+    /// one lock with the scroll, and the hold stays on. False, with nothing changed, when the row
+    /// can no longer be placed (`pushed` jumped or the hold is off) or has left the history.
+    pub fn show_found(&self, row: usize, pushed: u64) -> bool {
+        self.show(|emu| find::show_found(emu, row, pushed))
+    }
+
+    fn show(&self, scroll: impl FnOnce(&mut Emulator) -> bool) -> bool {
+        let mut emu = self.emulator();
+        let before = emu.scrollback_offset();
+        let there = scroll(&mut emu);
+        if emu.scrollback_offset() != before {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        there
+    }
+
     pub fn scroll_to_bottom(&self) {
         let mut emu = self.emulator();
         if emu.scrollback_offset() != 0 {
-            emu.scroll_to_bottom();
             self.generation.fetch_add(1, Ordering::Release);
         }
+        // Also at the bottom: it ends a hold.
+        emu.scroll_to_bottom();
+    }
+
+    /// While on, output keeps the same lines in view, also from the bottom, until the user
+    /// scrolls, the size or screen changes or the history is cleared.
+    pub fn hold_view(&self, on: bool) {
+        self.emulator().hold_view(on);
+    }
+
+    /// Scrolls to the nearest prompt above the top of the view, prompt in the first row; false
+    /// when there is none. Shells tell where their prompts begin with OSC 133;A.
+    pub fn previous_prompt(&self) -> bool {
+        self.jump(Emulator::previous_prompt)
+    }
+
+    /// Scrolls to the nearest prompt below the top of the view; one on the last screen can only
+    /// be reached at the bottom. Without one, goes to the bottom and returns false.
+    pub fn next_prompt(&self) -> bool {
+        self.jump(Emulator::next_prompt)
+    }
+
+    fn jump(&self, to: fn(&mut Emulator) -> bool) -> bool {
+        let mut emu = self.emulator();
+        let before = emu.scrollback_offset();
+        let there = to(&mut emu);
+        if emu.scrollback_offset() != before {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        there
     }
 
     /// True while a full-screen app (alternate screen) is running.
@@ -277,6 +424,21 @@ impl PtySession {
         *cached
     }
 
+    /// True while closing the pane would stop work: a living program, or a shell that runs a
+    /// command. Unknown counts as true. Never blocks on the child.
+    pub fn runs_command(&self, running: &busy::Running) -> bool {
+        let ended = self.exit_code().is_some();
+        let pid = self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_id();
+        let active = pid
+            .filter(|_| self.shell && !ended)
+            .and_then(|pid| running.active(pid, &self.master));
+        busy::busy(self.shell, ended, active)
+    }
+
     /// Last `max_lines` lines of history plus screen, oldest first, trailing blanks
     /// dropped. Keeps the scroll offset and does not bump `generation`.
     pub fn tail(&self, max_lines: usize) -> Vec<String> {
@@ -290,6 +452,19 @@ impl Drop for PtySession {
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let _ = child.kill();
     }
+}
+
+/// Lets Ctrl+C reach the programs in a pane. A process started with it disabled (a new process
+/// group, or a parent that ignores it) hands that on to every child. Once, before the first one.
+/// https://learn.microsoft.com/en-us/windows/console/setconsolectrlhandler
+#[cfg(windows)]
+fn restore_ctrl_c() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: no handler pointer is passed; only this process's ignore flag changes. A
+        // failure leaves Ctrl+C as it was, so the result is ignored.
+        unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) };
+    });
 }
 
 fn check_size(cols: u16, rows: u16) -> Result<(), String> {
@@ -449,6 +624,23 @@ fn default_shell() -> String {
     {
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
     }
+}
+
+/// The PROMPT that makes an interactive cmd report its folder (OSC 9;9) before showing the usual
+/// `$P$G`. None for other programs, for cmd with arguments and when the user chose a prompt. cmd
+/// hands its own default `$P$G` down to child processes, so that value counts as unset.
+pub fn cmd_prompt<'a>(
+    program: &str,
+    args: &[String],
+    env: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<&'static str> {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let interactive_cmd = args.is_empty()
+        && (name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe"));
+    let chosen = env
+        .into_iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("PROMPT") && !v.eq_ignore_ascii_case("$P$G"));
+    (interactive_cmd && !chosen).then_some(r"$E]9;9;$P$E\$P$G")
 }
 
 /// Reject args cmd.exe would run as syntax when the program is a .bat/.cmd file.
