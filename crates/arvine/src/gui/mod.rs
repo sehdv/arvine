@@ -892,13 +892,13 @@ impl ArvineView {
         if armed {
             self.leader_armed = None;
             if leader {
-                if !self.message_has_keys(cx) {
+                if !self.field_has_keys(cx) {
                     self.mouse.selection = None;
                     self.write_active_pty(&[0x00]);
                 }
             } else if let (false, Some(a)) = (m.control || m.alt || m.shift, leader_action(&ks.key))
             {
-                self.run_shortcut(a, window, cx);
+                self.leader_shortcut(a, window, cx);
             }
             cx.notify();
             return;
@@ -974,12 +974,13 @@ impl ArvineView {
             AppShortcut::ScrollDown => self.scroll_active_pty(false, 10, cx),
             AppShortcut::NextUnread => self.jump_next_unread(window, cx),
             AppShortcut::CopyBuffer => self.copy_selection_or_buffer(cx),
-            AppShortcut::PasteClipboard if self.paste_message(cx) => {}
+            AppShortcut::PasteClipboard if self.paste_field(cx) => {}
             AppShortcut::PasteClipboard => self.paste_clipboard(cx),
             AppShortcut::Find => self.open_find(cx),
             AppShortcut::PreviousPrompt | AppShortcut::NextPrompt => {
                 // The find bar closes when focus leaves its pane.
-                let elsewhere = self.wiring.tab.shown()
+                let elsewhere = self.field_has_keys(cx)
+                    || self.wiring.tab.shown()
                     || self.show_menu
                     || self.show_view_settings
                     || self.find_bar.is_some()

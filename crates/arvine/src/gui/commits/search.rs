@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use arvine_mux::history::{find_commits, Commit};
-use gpui::{div, prelude::*, px, AnyElement, Context, KeyDownEvent, MouseButton};
+use gpui::{div, prelude::*, px, AnyElement, Context, KeyDownEvent, MouseButton, Window};
 
 use super::{Commits, Signal, LIMIT};
 use crate::gui::edits_rail::small;
@@ -141,6 +141,24 @@ pub fn key_use(
     }
 }
 
+/// A text field of the Overview that takes the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    /// The commit message.
+    Message,
+    Search,
+}
+
+/// Which field has the keys; `None`: they are the terminal's. A search field that is not
+/// on screen has none.
+pub fn field_with_keys(message: bool, search_focused: bool, on_screen: bool) -> Option<Field> {
+    if message {
+        Some(Field::Message)
+    } else {
+        (search_focused && on_screen).then_some(Field::Search)
+    }
+}
+
 impl Commits {
     /// Whether the rows are those of a search.
     pub fn shows_hits(&self) -> bool {
@@ -263,6 +281,54 @@ impl Commits {
 }
 
 impl ArvineView {
+    /// The field of the Overview that has the keys.
+    fn field(&mut self, cx: &mut Context<Self>) -> Option<Field> {
+        let message = self.message_has_keys(cx);
+        let search = self.commits.search.focused();
+        field_with_keys(message, search, self.commits_on_screen())
+    }
+
+    /// Whether no key may reach a pane because a field of the Overview has them.
+    pub(in crate::gui) fn field_has_keys(&mut self, cx: &mut Context<Self>) -> bool {
+        self.field(cx).is_some()
+    }
+
+    /// Pastes into the field that has the keys; false: the paste is the pane's.
+    pub(in crate::gui) fn paste_field(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.field(cx) {
+            Some(Field::Message) => self.paste_message(cx),
+            Some(Field::Search) => {
+                self.paste_into_search(cx);
+                cx.notify();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The letter after the leader. The Code tab drops a paste, which is for its hidden pane;
+    /// the search field over it still takes one.
+    pub(in crate::gui) fn leader_shortcut(
+        &mut self,
+        shortcut: AppShortcut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if shortcut == AppShortcut::PasteClipboard && self.field(cx) == Some(Field::Search) {
+            self.paste_into_search(cx);
+        } else {
+            self.run_shortcut(shortcut, window, cx);
+        }
+    }
+
+    /// An image has no text: it goes nowhere.
+    fn paste_into_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let pause = self.commits.paste_search(&text);
+            self.wait_for_pause(pause, cx);
+        }
+    }
+
     /// True if the key was for the search field.
     pub(in crate::gui) fn search_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         // An overlay, another input or an armed leader has the keyboard.
@@ -281,12 +347,7 @@ impl ArvineView {
         match key_use(key, key_char, m.control, m.shift, m.alt, m.platform) {
             KeyUse::Pass => return false,
             KeyUse::Swallow => {}
-            KeyUse::Paste => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let pause = self.commits.paste_search(&text);
-                    self.wait_for_pause(pause, cx);
-                }
-            }
+            KeyUse::Paste => self.paste_into_search(cx),
             KeyUse::Type => {
                 let pause = self.commits.type_search(key, key_char, ev.is_held);
                 // Held, the key that closed the field must not reach the pane behind.
