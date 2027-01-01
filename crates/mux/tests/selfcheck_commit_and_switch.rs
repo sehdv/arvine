@@ -369,6 +369,9 @@ fn a_commit_in_a_linked_worktree_leaves_the_main_one_and_a_nested_one_free() {
     // A repository of its own inside the worktree.
     let nested = repo.top.join("nested");
     git(&repo.top, &["init", "-q", "nested"]);
+    for [key, value] in [["user.name", "t"], ["user.email", "t@t"]] {
+        git(&nested, &["config", key, value]);
+    }
 
     repo.holding_hook("pre-commit", "[ -e .hold ] || exit 0");
     fs::write(linked.join(".hold"), "").unwrap();
