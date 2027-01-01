@@ -65,13 +65,16 @@ fn check(input: &str, want: &str) {
     assert_eq!(redact(want), want, "a second pass changes {input:?}");
 }
 
-/// The tokens joined by `l`, and what must be left of them.
-fn joined(list: &[&(String, bool)], l: &str, end: &str) -> (String, String) {
+/// The tokens joined by `l`, and what must be left of them. `after_letter`: a non-ASCII letter
+/// stands before the first one. Right after such a letter the glued rule matches a glpat token (the
+/// only one here that it knows), and its match hides the rest of the run.
+fn joined(list: &[&(String, bool)], l: &str, end: &str, after_letter: bool) -> (String, String) {
     let text: Vec<&str> = list.iter().map(|t| t.0.as_str()).collect();
     let mut want = String::new();
     for (n, (_, runs_on)) in list.iter().enumerate() {
         want += MARK;
-        if *runs_on {
+        let glued = (n > 0 || after_letter) && list[n].0.starts_with(&["glp", "at-"].concat());
+        if *runs_on || glued {
             return (text.join(l) + end, want);
         }
         want += if n + 1 < list.len() { l } else { end };
@@ -88,7 +91,7 @@ fn tokens_beside_non_ascii_letters_are_hidden() {
                 let lists: [&[&(String, bool)]; 3] = [&[a], &[a, a], &[a, a, a]];
                 for list in lists {
                     for head in ["", *l] {
-                        let (text, want) = joined(list, l, end);
+                        let (text, want) = joined(list, l, end, !head.is_empty());
                         check(
                             &format!("see {head}{text} done"),
                             &format!("see {head}{want} done"),
@@ -106,7 +109,7 @@ fn every_pair_of_joined_tokens_is_hidden() {
     for a in &all {
         for b in &all {
             for l in ["é", "中", "٣"] {
-                let (text, want) = joined(&[a, b], l, "");
+                let (text, want) = joined(&[a, b], l, "", false);
                 check(&text, &want);
             }
         }
@@ -210,9 +213,20 @@ fn hidden_before(run: &str) -> Option<usize> {
                 parts.len() >= 3 && parts[..3].iter().all(|p| !p.is_empty())
             })
     };
-    run.char_indices()
-        .map(|(p, _)| p)
-        .find(|&p| !run[..p].ends_with(|c: char| c.is_ascii_alphanumeric()) && shaped(&run[p..]))
+    run.char_indices().map(|(p, _)| p).find(|&p| {
+        let (head, w) = run.split_at(p);
+        // Directly after a non-ASCII letter a `gh?_` prefix needs 12 letters and digits.
+        let short_gh = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"].iter().any(|g| {
+            w.strip_prefix(g).is_some_and(|b| {
+                !b.as_bytes()
+                    .get(..12)
+                    .is_some_and(|t| t.iter().all(u8::is_ascii_alphanumeric))
+            })
+        });
+        !head.ends_with(|c: char| c.is_ascii_alphanumeric())
+            && !(head.ends_with(char::is_alphanumeric) && short_gh)
+            && shaped(w)
+    })
 }
 
 #[test]
@@ -269,10 +283,10 @@ fn every_non_ascii_letter_and_digit_joins_and_surrounds_tokens() {
     let mut seen = 0;
     for l in ('\u{80}'..=char::MAX).filter(|c| c.is_alphanumeric()) {
         let (a, b) = (&all[seen % all.len()], &all[(seen + 7) % all.len()]);
-        check(
-            &format!("{l}{a}{l}{b}{l}"),
-            &format!("{l}{MARK}{l}{MARK}{l}"),
-        );
+        let list = [&(a.clone(), false), &(b.clone(), false)];
+        let l = l.to_string();
+        let (text, want) = joined(&list, &l, &l, true);
+        check(&format!("{l}{text}"), &format!("{l}{want}"));
         seen += 1;
     }
     assert!(seen > 10_000, "{seen}");
@@ -319,7 +333,7 @@ fn mixed_triples_hide_every_token() {
     for (i, a) in all.iter().enumerate() {
         for (j, b) in all.iter().enumerate() {
             let list = [a, b, &all[(i * 7 + j * 3 + 1) % n]];
-            let (text, want) = joined(&list, "中", "");
+            let (text, want) = joined(&list, "中", "", false);
             check(&text, &want);
             cases += 1;
         }

@@ -792,10 +792,8 @@ impl ArvineView {
                                         }),
                                     )
                                     .child(
-                                        icons::icon(icons::FOLDER_OPEN, 12., t.icon())
-                                            .group_hover("wt-reveal", |s| {
-                                                s.text_color(t.text_primary())
-                                            }),
+                                        icons::icon(icons::FOLDER_OPEN, 12., t.text_muted())
+                                            .group_hover("wt-reveal", |s| s.text_color(t.icon())),
                                     ),
                             )
                             .when(!is_main, |el| {

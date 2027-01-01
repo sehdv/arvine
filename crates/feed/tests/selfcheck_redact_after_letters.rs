@@ -78,6 +78,11 @@ fn a_token_after_an_ascii_letter_or_digit_is_part_of_a_word() {
     for tok in tokens() {
         for pre in ["a", "Z", "7", "éa", "中7"] {
             let text = format!("see {pre}{tok} done");
+            // A glpat token with this body is a shape no word has, so it is hidden even here.
+            if tok.starts_with(&["glp", "at-"].concat()) {
+                check(&text, &format!("see {pre}[redacted] done"));
+                continue;
+            }
             check(&text, &text);
         }
     }
@@ -138,6 +143,11 @@ fn no_character_before_a_token_shows_it_unless_it_is_an_ascii_letter_or_digit() 
         for pre in (0..128).map(char::from).chain(others) {
             let text = format!("see é{pre}{tok}");
             if pre.is_ascii_alphanumeric() {
+                // A glued glpat token is hidden, any other one is part of the word.
+                if tok.starts_with(&["glp", "at-"].concat()) {
+                    check(&text, &format!("see é{pre}[redacted]"));
+                    continue;
+                }
                 check(&text, &text);
                 continue;
             }
@@ -177,5 +187,113 @@ fn a_hook_event_never_carries_a_token_written_after_a_non_ascii_letter() {
             let out = arvine_feed::to_value(&event);
             assert!(!out.contains(&tok), "{out}");
         }
+    }
+}
+
+/// One token per shape that is hidden even right after an ASCII letter.
+fn glued_tokens() -> Vec<String> {
+    vec![
+        ["gh", "p_", BODY, "wV93"].concat(),
+        ["np", "m_", BODY, "wV93"].concat(),
+        [
+            "github",
+            "_pat_",
+            "Zq81xY07wV93uT55rQ29pN_",
+            &"a1".repeat(30)[..59],
+        ]
+        .concat(),
+        ["glp", "at-", BODY].concat(),
+        // The only digit is past the first 20 characters of the body.
+        ["glp", "at-", "abcdefghijklmnopqrstuvwx7"].concat(),
+        ["s", "k-ant-", "api03-", BODY].concat(),
+    ]
+}
+
+#[test]
+fn a_glued_token_is_hidden_in_a_word_with_a_non_ascii_letter() {
+    for tok in glued_tokens() {
+        for (head, tail) in [
+            ("é", ""),
+            ("é", "é"),
+            ("é.task-é", "٣"),
+            ("中", "-more"),
+            ("see é", "ß done"),
+        ] {
+            let text = format!("{head}{tok}{tail}");
+            for out in [redact(&text), redact_output(&text)] {
+                assert!(!out.contains(&tok), "{text:?} -> {out:?}");
+                assert!(out.starts_with(&format!("{head}[redacted]")), "{out:?}");
+                assert_eq!(redact(&out), out, "a second pass changes {text:?}");
+            }
+        }
+    }
+    for text in [
+        "task-list-2024é",
+        "étask-management and xtask-list-2024中",
+        "xsk_é-disk-usage-summary",
+    ] {
+        check(text, text);
+    }
+}
+
+#[test]
+fn right_after_an_ascii_letter_the_glued_rule_alone_decides() {
+    let [gh, npm, pat, glpat, late, ant] = <[String; 6]>::try_from(glued_tokens()).unwrap();
+    for tail in ["é", "中-more"] {
+        // An exact length shape with a letter stuck to it, and a digit found too late.
+        for tok in [&gh, &npm, &late] {
+            let text = format!("x{tok}{tail}");
+            check(&text, &text);
+        }
+        // The others hide the rest of the run.
+        for tok in [&pat, &glpat, &ant] {
+            check(&format!("x{tok}{tail}"), "x[redacted]");
+        }
+    }
+}
+
+#[test]
+fn a_gh_prefix_after_a_non_ascii_letter_needs_a_body() {
+    for kind in ["p", "o", "u", "s", "r"] {
+        let prefix = format!("gh{kind}_");
+        for name in [
+            "count_2024",
+            "abcdefghij1",
+            "abcdefghij1_klm",
+            "report_for_2024",
+        ] {
+            let text = format!("é{prefix}{name}");
+            check(&text, &text);
+            // At a word start the prefix and length are enough.
+            if name.len() >= 8 {
+                check(&format!("é {prefix}{name}"), "é [redacted]");
+            }
+        }
+        check(&format!("é{prefix}abcdefghij12"), "é[redacted]");
+    }
+}
+
+#[test]
+fn a_hidden_token_in_a_type_hides_the_value_on_the_first_pass() {
+    let glpat = ["glp", "at-", BODY].concat();
+    let sk = ["s", "k-", BODY].concat();
+    let long = ["np", "m_", &BODY.repeat(8)].concat();
+    let many = format!("{glpat} ").repeat(12);
+    for head in [
+        format!("is {glpat}"),
+        format!("is {sk}é"),
+        format!("is é{long}"),
+        format!("is x{glpat}é"),
+        many,
+    ] {
+        let text = format!("password: {head} = plain\nlast line");
+        for out in [redact(&text), redact_output(&text)] {
+            assert!(!out.contains("plain"), "{text:?} -> {out:?}");
+            assert!(out.ends_with("\nlast line"), "{out:?}");
+            assert_eq!(redact(&out), out, "a second pass changes {text:?}");
+        }
+        // Without a secret name the value is not secret.
+        let shown = format!("note: {head} = plain");
+        assert!(redact(&shown).ends_with(" = plain"), "{shown:?}");
     }
 }

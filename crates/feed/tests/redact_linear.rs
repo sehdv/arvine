@@ -76,8 +76,8 @@ fn results_match_the_previous_implementation() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    // Recorded again when a token written before a non-ascii letter started to be hidden.
-    assert_eq!(hash, 7_373_678_660_536_057_281);
+    // Recorded again when the rules for tokens beside letters were joined.
+    assert_eq!(hash, 5_718_512_483_810_454_023);
 }
 
 #[test]

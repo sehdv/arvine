@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use arvine_mux::git::inspect_git;
-use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse};
+use arvine_mux::ipc::{IpcClient, IpcCommand, IpcResponse, Place};
 use arvine_mux::workspace::{NoticeKind, PaneId, SplitAxis, WorkspaceId};
 
-const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] [--kind needs-input|finished] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine diff [path] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] [--allow <program>]... | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
+use crate::repo_files::split_line;
+
+const USAGE: &str = "usage: arvine | arvine new [name] [--worktree <slug>] [--cwd <dir>] | arvine split [--right|--down] | arvine ls [--json] | arvine focus <ws> <pane> | arvine close <ws> <pane> | arvine move <ws> <pane> --to <ws> | arvine move <ws> <pane> --left-of|--right-of|--above|--below|--swap-with <pane> | arvine detach <ws> <pane> [--name <n>] | arvine rename <ws> <name> | arvine notify [--workspace <ws>] [--pane <pane>] [--title <t>] [--kind needs-input|finished] <body> | arvine pane run [--workspace <ws>] [--pane <pane>] [--right|--down] [--keep-open] [--env K=V]... -- <program> [args...] | arvine pane send [--workspace <ws>] [--enter] <pane> <text>... | arvine pane tail [--workspace <ws>] [--lines <n>] [--json] <pane> | arvine pane wait [--workspace <ws>] (--ended | --text <text> | --quiet <seconds>) [--timeout <seconds>] <pane> | arvine pane key [--workspace <ws>] <pane> <key>... | arvine events [--pane <pane>] | arvine diff [path] | arvine open [--] <file>[:<line>] | arvine hook [--json] | arvine hook --gate --check <command> [--wait <t>] [--json] | arvine mcp [--tools base|read|layout|launch|all] [--max-panes N] [--max-depth N] [--allow <program>]... | arvine skill | arvine shell-init <bash|zsh|fish|powershell>";
 
 pub const AGENT_SKILL_MARKDOWN: &str = r#"---
 name: arvine-tools
@@ -51,6 +53,12 @@ pub enum Command {
         pane: PaneId,
         to: WorkspaceId,
     },
+    Place {
+        workspace: WorkspaceId,
+        pane: PaneId,
+        target: PaneId,
+        place: Place,
+    },
     Detach {
         workspace: WorkspaceId,
         pane: PaneId,
@@ -82,14 +90,23 @@ pub enum Command {
         enter: bool,
         text: String,
     },
+    PaneWait(crate::pane_wait::PaneWait),
+    PaneKey(crate::pane_key::PaneKey),
     PaneTail {
         workspace_id: Option<WorkspaceId>,
         pane_id: PaneId,
         lines: usize,
         json: bool,
     },
+    Events {
+        pane: Option<PaneId>,
+    },
     Diff {
         path: Option<PathBuf>,
+    },
+    /// `file` as typed; it may end in ":line".
+    Open {
+        file: String,
     },
     Hook {
         json: bool,
@@ -173,6 +190,19 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             pane: pane.parse().map_err(|_| USAGE.to_string())?,
             to: to.parse().map_err(|_| USAGE.to_string())?,
         }),
+        ["move", ws, pane, flag, target] => Ok(Command::Place {
+            workspace: ws.parse().map_err(|_| USAGE.to_string())?,
+            pane: pane.parse().map_err(|_| USAGE.to_string())?,
+            target: target.parse().map_err(|_| USAGE.to_string())?,
+            place: match *flag {
+                "--left-of" => Place::LeftOf,
+                "--right-of" => Place::RightOf,
+                "--above" => Place::Above,
+                "--below" => Place::Below,
+                "--swap-with" => Place::SwapWith,
+                _ => return Err(USAGE.to_string()),
+            },
+        }),
         ["detach", ws, pane] => Ok(Command::Detach {
             workspace: ws.parse().map_err(|_| USAGE.to_string())?,
             pane: pane.parse().map_err(|_| USAGE.to_string())?,
@@ -191,9 +221,25 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         ["pane", "run", rest @ ..] => parse_pane_run(rest),
         ["pane", "send", rest @ ..] => parse_pane_send(rest),
         ["pane", "tail", rest @ ..] => parse_pane_tail(rest),
+        ["pane", "wait", rest @ ..] => crate::pane_wait::parse(rest)
+            .map(Command::PaneWait)
+            .ok_or_else(|| USAGE.to_string()),
+        ["pane", "key", rest @ ..] => crate::pane_key::parse(rest)
+            .map(Command::PaneKey)
+            .map_err(|why| format!("{why}\n{USAGE}")),
+        ["events"] => Ok(Command::Events { pane: None }),
+        ["events", "--pane", pane] => Ok(Command::Events {
+            pane: Some(pane.parse().map_err(|_| USAGE.to_string())?),
+        }),
         ["diff"] => Ok(Command::Diff { path: None }),
         ["diff", p] if !p.starts_with("--") => Ok(Command::Diff {
             path: Some(PathBuf::from(p)),
+        }),
+        ["open", "--", file] if !file.is_empty() => Ok(Command::Open {
+            file: (*file).to_string(),
+        }),
+        ["open", file] if !file.is_empty() && !file.starts_with('-') => Ok(Command::Open {
+            file: (*file).to_string(),
         }),
         ["hook", rest @ ..] if rest.contains(&"--gate") => parse_hook_gate(rest),
         // Lenient on purpose: a hook must never fail an agent over extra arguments.
@@ -608,6 +654,29 @@ pub async fn run_ipc_command(home: &Path, cmd: &Command) -> Result<String, Strin
                 .await?;
             Ok(format!("moved pane {pane} to workspace {to}"))
         }
+        Command::Place {
+            workspace,
+            pane,
+            target,
+            place,
+        } => {
+            client
+                .send(&IpcCommand::PlacePane {
+                    workspace_id: *workspace,
+                    pane_id: *pane,
+                    target: *target,
+                    place: *place,
+                })
+                .await?;
+            let relation = match place {
+                Place::LeftOf => "left of",
+                Place::RightOf => "right of",
+                Place::Above => "above",
+                Place::Below => "below",
+                Place::SwapWith => return Ok(format!("swapped pane {pane} and pane {target}")),
+            };
+            Ok(format!("pane {pane} is {relation} pane {target}"))
+        }
         Command::Detach {
             workspace,
             pane,
@@ -725,6 +794,32 @@ pub async fn run_ipc_command(home: &Path, cmd: &Command) -> Result<String, Strin
             }
             other => Err(format!("unexpected response: {other:?}")),
         },
+        Command::PaneWait(wait) => crate::pane_wait::run(&client, wait).await,
+        Command::Events { pane } => crate::events::run(&client, *pane).await,
+        Command::PaneKey(key) => crate::pane_key::run(&client, key).await,
+        Command::Open { file } => {
+            // A file whose own name ends in ":12" is that file, not line 12 of another.
+            // Windows allows no ":" in a name: there it would read a stream, or "C:12" as a drive.
+            let (name, line) = if !cfg!(windows) && Path::new(file).is_file() {
+                (file.as_str(), None)
+            } else {
+                split_line(file)
+            };
+            let pane_id = std::env::var("ARVINE_PANE")
+                .ok()
+                .and_then(|s| s.parse().ok());
+            match client
+                .send(&IpcCommand::ShowFile {
+                    path: abs_path(Path::new(name))?,
+                    line,
+                    pane_id,
+                })
+                .await?
+            {
+                IpcResponse::Ok => Ok(format!("opened {name}")),
+                other => Err(format!("unexpected response: {other:?}")),
+            }
+        }
         _ => Err("not an IPC command".to_string()),
     }
 }

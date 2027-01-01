@@ -2,7 +2,7 @@
 use arvine_mux::workspace::{SplitAxis, SplitNode};
 
 pub const GAP_PX: f32 = 3.0;
-const MIN_W_PX: f32 = 380.0;
+pub const MIN_W_PX: f32 = 380.0;
 // Height floor: the canvas never scrolls vertically, so panes shrink to this, then clip.
 pub const MIN_H_PX: f32 = 100.0;
 

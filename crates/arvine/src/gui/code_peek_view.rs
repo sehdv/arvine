@@ -16,9 +16,7 @@ use super::code_peek::{Action, CodePeekState};
 use super::code_peek_diff::{command_dir, visible, Cell, Change, Loaded, Row};
 use super::diff_view::unquote;
 use super::edits::PeekView;
-use super::panels::{sidebar_card, sidebar_tile};
 use super::sheen::sheen;
-use super::tooltips::tip;
 use super::ArvineView;
 use super::{comment_messages, edits_diff, edits_rail, icons, pr_list, whole_file};
 use crate::edit_review::root_names;
@@ -842,86 +840,6 @@ impl ArvineView {
                     .child(compare(state, t, cx))
             });
         page(rail, right.into_any_element())
-    }
-
-    /// The workspace's sidebar button. It never carries a status ring or dot.
-    pub(super) fn render_peek_entry(
-        &self,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let t = self.theme;
-        let tab = &self.wiring.tab;
-        if !tab.listed {
-            return None;
-        }
-        let shown = tab.shown();
-        let open = cx.listener(|this, _, _, cx| this.open_peek(cx));
-        let pending = Some(self.pending_number()).filter(|n| *n > 0);
-        let entry = if compact {
-            div()
-                .id("peek-tab")
-                .relative()
-                .size(px(32.))
-                .flex_shrink_0()
-                .rounded(Radius::sm())
-                .bg(if shown {
-                    t.bg_card_active()
-                } else {
-                    t.bg_card()
-                })
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .tooltip(tip(t, "Code Peek".to_string()))
-                .on_mouse_down(MouseButton::Left, open)
-                .child(icons::code_peek(20.))
-                .children(pending.map(|n| {
-                    div()
-                        .absolute()
-                        .bottom(px(0.))
-                        .right(px(2.))
-                        .text_size(px(9.))
-                        .text_color(t.text_primary())
-                        .child(n.to_string())
-                }))
-        } else {
-            sidebar_card(t, shown)
-                .id("peek-tab")
-                .on_mouse_down(MouseButton::Left, open)
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(sidebar_tile(t).child(icons::code_peek(16.)))
-                        .child("Code Peek"),
-                )
-                .children(pending.map(|n| {
-                    div()
-                        .text_color(t.text_muted())
-                        .child(format!("{n} pending"))
-                }))
-                .child(
-                    div()
-                        .id("peek-tab-close")
-                        .px(px(3.))
-                        .text_color(t.text_muted())
-                        .cursor_pointer()
-                        .tooltip(tip(t, "Close Code Peek".to_string()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_peek_tab(cx);
-                            }),
-                        )
-                        .child(icons::icon(icons::CLOSE, 12., t.icon())),
-                )
-        };
-        Some(entry.into_any_element())
     }
 }
 

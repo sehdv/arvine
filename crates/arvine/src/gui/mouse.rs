@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use arvine_mux::workspace::{PaneId, SplitAxis, WorkspaceId};
 use arvine_pty::ScreenSnapshot;
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful, Window,
+    anchored, div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Stateful,
+    Window,
 };
 
 use super::terminal_element::{highlight_segments, Grids, Segment};
@@ -17,7 +18,7 @@ use crate::context_menu::{menu_entries, MenuAction};
 use crate::links::link_at;
 use crate::selection::{char_at_col, select_all, word_range, Pos, Selection};
 use crate::theme::{Radius, Space, Theme};
-use crate::wheel::{wheel_to_lines, WheelDelta};
+use crate::wheel::{vertical_step, wheel_to_lines, WheelDelta};
 
 #[derive(Default)]
 pub(super) struct MouseState {
@@ -160,15 +161,24 @@ pub(super) fn wire_pane_mouse(
 }
 
 impl ArvineView {
-    /// Wheel over a pane scrolls that pane's history (ignored while modal overlays are open).
+    /// A vertical wheel step over a pane scrolls that pane's history (not while modal overlays
+    /// are open) and never reaches the row of panes. A sideways step is the row's.
     pub(super) fn wheel_pane(&mut self, pid: PaneId, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let (x, y, delta) = match ev.delta {
+            ScrollDelta::Lines(p) => (p.x, p.y, WheelDelta::Lines(p.y)),
+            ScrollDelta::Pixels(p) => (
+                f32::from(p.x),
+                f32::from(p.y),
+                WheelDelta::Pixels(f32::from(p.y)),
+            ),
+        };
+        if !vertical_step(x, y) {
+            return;
+        }
+        cx.stop_propagation();
         if self.show_palette || self.show_menu || self.show_view_settings {
             return;
         }
-        let delta = match ev.delta {
-            ScrollDelta::Lines(p) => WheelDelta::Lines(p.y),
-            ScrollDelta::Pixels(p) => WheelDelta::Pixels(f32::from(p.y)),
-        };
         let ptys = self.ptys.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = ptys.get(&pid) else {
             return;
@@ -263,9 +273,12 @@ impl ArvineView {
                 .and_then(|id| mgr.workspace(id))
                 .map(|w| w.active_pane)
         };
+        // An open find bar keeps the focus on its pane until a click or a command moves it.
         if active.is_some_and(|a| {
-            crate::hover::should_hover_focus(a, pid, self.is_dragging(), selecting)
+            self.find_bar.is_none()
+                && crate::hover::should_hover_focus(a, pid, self.is_dragging(), selecting)
         }) {
+            self.canvas_scroll.hovered = Some(pid);
             self.focus_pane_by_id(pid);
             cx.notify();
         }
@@ -310,7 +323,11 @@ impl ArvineView {
         let item = cx.read_from_clipboard();
         if let Some(text) = item.as_ref().and_then(|i| i.text()) {
             self.mouse.selection = None;
-            self.write_active_pty_each(|s| crate::paste::paste_bytes(&text, s.bracketed_paste()));
+            if !self.ask_before_paste(&text, cx) {
+                self.write_active_pty_each(|s| {
+                    crate::paste::paste_bytes(&text, s.bracketed_paste())
+                });
+            }
         } else if let Some(image) = item.and_then(|i| {
             i.into_entries().find_map(|e| match e {
                 gpui::ClipboardEntry::Image(image) => Some(image),
@@ -349,14 +366,22 @@ impl ArvineView {
         }
     }
 
+    pub(super) fn context_menu_open(&self) -> bool {
+        self.mouse.context_menu.is_some()
+    }
+
     /// Esc closes the context menu first; true when it did.
     pub(super) fn escape_closes_menu(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         if self.mouse.context_menu.is_none() || !ev.keystroke.key.eq_ignore_ascii_case("escape") {
             return false;
         }
-        self.mouse.context_menu = None;
+        self.close_context_menu();
         cx.notify();
         true
+    }
+
+    pub(super) fn close_context_menu(&mut self) {
+        self.mouse.context_menu = None;
     }
 
     fn run_menu_action(
@@ -384,7 +409,7 @@ impl ArvineView {
             MenuAction::SplitDown => {
                 self.split_pane_by_id(ws, pid, SplitAxis::Vertical, window, cx)
             }
-            MenuAction::ClosePane => self.close_pane_or_workspace(ws, pid, window, cx),
+            MenuAction::ClosePane => self.ask_or_close_pane(ws, pid, window, cx),
             MenuAction::DetachPane => {
                 let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                 let target = arvine_mux::workspace::MoveTarget::New { name: None };
@@ -414,16 +439,13 @@ impl ArvineView {
         let t = self.theme;
         let has_sel = self.mouse.selection.is_some_and(|(_, s)| !s.caret);
         let mut panel = div()
-            .absolute()
-            .left(at.x)
-            .top(at.y)
-            .w(px(180.))
-            .py(Space::xs())
+            .min_w(px(180.))
+            .p(Space::xs())
             .rounded(Radius::md())
             .bg(t.bg_dropdown())
             .shadow_lg()
             .border_1()
-            .border_color(t.border_focus())
+            .border_color(t.border())
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -433,9 +455,11 @@ impl ArvineView {
                 panel = panel.child(div().my(Space::xs()).h(px(1.)).bg(t.border()));
             }
             let mut row = div()
-                .px(Space::md())
-                .py(px(4.))
-                .text_xs()
+                .id(e.label)
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(Radius::sm())
+                .text_size(px(13.))
                 .text_color(if e.enabled {
                     t.text_primary()
                 } else {
@@ -464,6 +488,8 @@ impl ArvineView {
             div()
                 .absolute()
                 .size_full()
+                // Nothing below gets the press, the pointer or the wheel.
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| close(this, cx)),
@@ -472,7 +498,12 @@ impl ArvineView {
                     MouseButton::Right,
                     cx.listener(move |this, _, _, cx| close(this, cx)),
                 )
-                .child(panel)
+                .child(
+                    anchored()
+                        .position(at)
+                        .snap_to_window_with_margin(Space::xs())
+                        .child(panel),
+                )
                 .into_any_element(),
         )
     }
@@ -493,6 +524,7 @@ mod tests {
             cursor_row: 0,
             cursor_col: 0,
             cursor_visible: true,
+            cursor_shape: arvine_pty::CursorShape::Block,
             scrollback_offset: 0,
             alive: true,
         };

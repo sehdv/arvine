@@ -43,7 +43,21 @@ impl FeedEvent {
         raw_id: Option<&str>,
     ) -> Self {
         let clean = |raw: &str, max: usize| {
-            let text = one_line(&redact(cut(raw, MAX_RAW_BYTES)));
+            let head = cut(raw, MAX_RAW_BYTES);
+            let mut text = redact(head);
+            // Half a word can be half a secret that no shape check knows, so a cut word goes.
+            let inside = !head.ends_with(char::is_whitespace)
+                && raw[head.len()..].starts_with(|c: char| !c.is_whitespace());
+            if inside {
+                match text.rfind(char::is_whitespace) {
+                    Some(end) => text.truncate(end),
+                    // Redaction can make the text short enough to show the cut end.
+                    None if text != head || text.contains(REDACTED) => text = REDACTED.to_string(),
+                    // Untouched, it is longer than any field, so the cut end is never shown.
+                    None => {}
+                }
+            }
+            let text = one_line(&text);
             cut(&text, max).to_string()
         };
         // An id that needed redaction is dropped: a masked id could merge two calls.
@@ -228,6 +242,8 @@ struct Ends<'a> {
     cookie: Vec<usize>,
     colon: Vec<usize>,
     blocks: Blocks<'a>,
+    /// Token shapes that will be hidden, in text order, overlaps joined.
+    tokens: Vec<(usize, usize)>,
 }
 
 /// For every index, the first position at or after it where the scan stops, else `len`.
@@ -291,6 +307,7 @@ impl<'a> Ends<'a> {
             cookie,
             colon,
             blocks: Blocks::new(c),
+            tokens: Vec::new(),
         }
     }
 
@@ -515,9 +532,18 @@ fn expr_end(c: &[char], v: usize) -> Option<usize> {
 fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
     let c = ends.c;
     // Bounded so repeated `key:` stays linear.
-    let limit = c.len().min(t + 200);
+    let mut limit = t + 200;
     let mut depth = 0_usize;
-    while t < limit {
+    while t < limit.min(c.len()) {
+        // A token that will be hidden counts as its marker, so a second pass reads the same.
+        let next = ends.tokens.partition_point(|&(_, e)| e <= t);
+        if let Some(&(s, e)) = ends.tokens.get(next) {
+            if s <= t {
+                limit += (e - t).saturating_sub(REDACTED.len());
+                t = e;
+                continue;
+            }
+        }
         if matches!(c[t], ',' | ')') && depth == 0 {
             return;
         }
@@ -534,7 +560,7 @@ fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
             _ => return,
         }
     }
-    if t >= limit {
+    if t >= limit.min(c.len()) {
         return;
     }
     let v = skip_ws_escapes(c, t + 1);
@@ -717,7 +743,7 @@ fn long_after_auth_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
 }
 
 /// Known credential shapes and the word after `Bearer`.
-fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>, pieces: &mut Vec<(usize, usize)>) {
+fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>, tokens: &mut Vec<(usize, usize)>) {
     let c = ends.c;
     let mut i = 0;
     while i < c.len() {
@@ -737,7 +763,7 @@ fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>, pieces: &mut Vec<(us
                 out.push((s, e));
             }
         }
-        run_ranges(&run, start, i, out, pieces);
+        run_ranges(&run, start, i, tokens);
     }
 }
 
@@ -752,18 +778,28 @@ fn token_starts(w: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// The credential shapes in one run of name characters, which covers `start..end` of the text.
-/// Tokens that end at a non-ASCII letter or digit go to `pieces`.
-fn run_ranges(
-    run: &str,
-    start: usize,
-    end: usize,
-    out: &mut Vec<(usize, usize)>,
-    pieces: &mut Vec<(usize, usize)>,
-) {
-    // Some shapes count any letter, so their match hides the rest of the run.
+/// Byte position of the first match that hides the rest of the run.
+fn first_match(run: &str) -> Option<usize> {
     let tail = Tail::new(run);
-    if let Some(p) = token_starts(run).find(|&p| tail.shaped(&run[p..])) {
+    let mut before = None;
+    for (p, x) in run.char_indices() {
+        let w = &run[p..];
+        let found = match before.replace(x) {
+            Some(b) if b.is_ascii_alphanumeric() => tail.glued(w),
+            Some(b) if b.is_alphanumeric() => tail.glued(w) || (tail.shaped(w) && !short_gh(w)),
+            _ => tail.shaped(w),
+        };
+        if found {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// The credential shapes in one run of name characters, which covers `start..end` of the text.
+fn run_ranges(run: &str, start: usize, end: usize, out: &mut Vec<(usize, usize)>) {
+    let first = out.len();
+    if let Some(p) = first_match(run) {
         out.push((start + run[..p].chars().count(), end));
     }
     // A body has ASCII only, so such a token also ends at the first other letter or digit.
@@ -773,10 +809,36 @@ fn run_ranges(
         let piece = part.trim_end_matches(|x: char| !x.is_ascii());
         let tail = Tail::new(piece);
         if let Some(p) = token_starts(piece).find(|&p| tail.body_shaped(&piece[p..])) {
-            pieces.push((at + p, at + piece.len()));
+            out.push((at + p, at + piece.len()));
         }
         at += part.chars().count();
     }
+    // A second pass reads what stays before the first marker as a run of its own, where a later
+    // letter no longer stops a shape. Read it that way now; its match joins the same marker.
+    let Some(cut) = out[first..].iter().map(|r| r.0).min() else {
+        return;
+    };
+    let head: String = run.chars().take(cut - start).collect();
+    if let Some(p) = first_match(&head) {
+        let from = start + head[..p].chars().count();
+        for range in out[first..].iter_mut().filter(|r| r.0 == cut) {
+            range.0 = from;
+        }
+    }
+}
+
+const GH_PREFIXES: [&str; 5] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+
+/// Directly after a letter outside ASCII, a `gh?_` prefix counts only with a body that looks like
+/// one, 12 letters and digits in a row, so that names such as "ghr_count_2024" stay.
+fn short_gh(w: &str) -> bool {
+    GH_PREFIXES.iter().any(|p| {
+        w.strip_prefix(p).is_some_and(|b| {
+            !b.as_bytes()
+                .get(..12)
+                .is_some_and(|t| t.iter().all(u8::is_ascii_alphanumeric))
+        })
+    })
 }
 
 /// Facts about a run, shared by all its suffixes so each shape check stays cheap.
@@ -829,6 +891,57 @@ impl Tail {
         }
     }
 
+    /// The stricter check for a suffix `w` right after a letter or digit, where the short prefixes
+    /// are part of ordinary words ("task-list-2024"): only shapes no word or identifier has.
+    fn glued(&self, w: &str) -> bool {
+        let alnum = |b: &[u8]| b.iter().all(u8::is_ascii_alphanumeric);
+        let digit = |b: &[u8]| b.iter().any(u8::is_ascii_digit);
+        let body = |b: &[u8]| {
+            b.get(..20).is_some_and(|t| {
+                t.iter()
+                    .all(|&x| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'-' | b'.'))
+            })
+        };
+        // shortcut: a gh?_ or npm_ token with ASCII letters or digits stuck to its end stays
+        // unmasked; loosen the exact length only if such text turns up.
+        let exact = |p: &str, n: usize| {
+            w.strip_prefix(p).is_some_and(|b| {
+                b.as_bytes().get(..n).is_some_and(|t| {
+                    alnum(t) && digit(t) && !b[n..].starts_with(char::is_alphanumeric)
+                })
+            })
+        };
+        ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "npm_"]
+            .iter()
+            .any(|p| exact(p, 36))
+            // A refresh token has 76.
+            || exact("ghr_", 76)
+            || w.strip_prefix("github_pat_")
+                .and_then(|b| b.as_bytes().get(..82))
+                .is_some_and(|t| {
+                    alnum(&t[..22]) && t[22] == b'_' && alnum(&t[23..]) && digit(t)
+                })
+            // shortcut: right after an ASCII letter or digit and with a letter outside ASCII later
+            // in the run, the digit must be among the first 20; track where each stretch ends if a
+            // longer token needs more.
+            || self.body_secret(w, "glpat-", 20)
+            || w.strip_prefix("glpat-")
+                .and_then(|b| b.as_bytes().get(..20))
+                .is_some_and(|t| body(t) && digit(t))
+            // The kind ("api03-"): a known name and 2 digits.
+            // shortcut: a key of a new kind stays unmasked when glued; add the kind when
+            // Anthropic issues one.
+            || w.strip_prefix("sk-ant-").is_some_and(|b| {
+                ["api", "admin", "oat", "ort", "sid"]
+                    .iter()
+                    .filter_map(|k| b.strip_prefix(k))
+                    .any(|b| {
+                        matches!(b.as_bytes(), [x, y, b'-', rest @ ..]
+                            if x.is_ascii_digit() && y.is_ascii_digit() && body(rest))
+                    })
+            })
+    }
+
     /// Whether `w`, a suffix of the run, has a shape whose body must be all secret characters.
     fn body_shaped(&self, w: &str) -> bool {
         [
@@ -856,10 +969,7 @@ impl Tail {
     fn shaped(&self, w: &str) -> bool {
         self.body_shaped(w)
             || (w.starts_with("sk-") && at_least(w, 10))
-            || (["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
-                .iter()
-                .any(|p| w.starts_with(p))
-                && at_least(w, 12))
+            || (GH_PREFIXES.iter().any(|p| w.starts_with(p)) && at_least(w, 12))
             || (w.starts_with("AIza") && at_least(w, 20))
             || (["AKIA", "ASIA"].iter().any(|p| w.starts_with(p))
                 && at_least(w, 20)
@@ -903,39 +1013,27 @@ pub fn redact(input: &str) -> String {
 /// [`redact`] for command output: a credentials file name alone does not blank the text.
 pub fn redact_output(input: &str) -> String {
     let c: Vec<char> = input.chars().collect();
-    let ends = Ends::new(&c);
+    let mut ends = Ends::new(&c);
     let mut ranges = Vec::new();
+    let mut tokens = Vec::new();
+    token_ranges(&ends, &mut ranges, &mut tokens);
+    tokens.sort_unstable();
+    tokens.dedup_by(|next, kept| {
+        let overlaps = next.0 < kept.1;
+        if overlaps {
+            kept.1 = kept.1.max(next.1);
+        }
+        overlaps
+    });
+    ranges.extend_from_slice(&tokens);
+    ends.tokens = tokens;
     pem_ranges(&c, &mut ranges);
     assignment_ranges(&ends, &mut ranges);
     go_ranges(&ends, &mut ranges);
     flag_ranges(&ends, &mut ranges);
     userinfo_ranges(&c, &mut ranges);
     short_flag_ranges(&ends, &mut ranges);
-    let mut pieces = Vec::new();
-    token_ranges(&ends, &mut ranges, &mut pieces);
     long_after_auth_ranges(&c, &mut ranges);
-    ranges.sort_unstable();
-    // A token before another letter adds no second marker: not where the other rules hide all of
-    // it, and a range that starts inside it and reaches its end starts at the token instead.
-    // `pieces` come in text order.
-    let (mut k, mut reach) = (0, 0);
-    pieces.retain(|&(s, e)| {
-        while k < ranges.len() && ranges[k].0 <= s {
-            reach = reach.max(ranges[k].1);
-            k += 1;
-        }
-        if e <= reach {
-            return false;
-        }
-        match ranges.get_mut(k) {
-            Some(next) if next.0 < e && next.1 >= e => {
-                next.0 = s;
-                false
-            }
-            _ => true,
-        }
-    });
-    ranges.append(&mut pieces);
     ranges.sort_unstable();
     let mut out = String::with_capacity(input.len());
     let mut pos = 0;
@@ -943,9 +1041,11 @@ pub fn redact_output(input: &str) -> String {
         if e <= pos {
             continue;
         }
-        let s = s.max(pos);
-        out.extend(&c[pos..s]);
-        out.push_str(REDACTED);
+        // A range that overlaps the one before goes under the same marker.
+        if s >= pos {
+            out.extend(&c[pos..s]);
+            out.push_str(REDACTED);
+        }
         pos = e;
     }
     out.extend(&c[pos..]);

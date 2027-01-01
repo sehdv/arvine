@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use arvine_mux::workspace::{AgentKind, Workspace};
 use gpui::{div, prelude::*, px, rgba, Context, MouseButton};
 
+use super::branches;
+use super::commits;
 use super::diff_view::load_error;
 use super::feed_view::{self, parse_feed_entries};
 use super::icons;
@@ -37,6 +39,8 @@ pub enum Section {
     Worktrees,
     Prs,
     Barn,
+    Commits,
+    Branches,
 }
 
 impl Section {
@@ -46,6 +50,8 @@ impl Section {
             Self::Worktrees => 0,
             Self::Prs => 2,
             Self::Barn => 4,
+            Self::Commits => 6,
+            Self::Branches => 8,
         }
     }
 }
@@ -115,6 +121,11 @@ pub fn mode_on_zen_change(entering_zen: bool) -> OverviewMode {
     } else {
         OverviewMode::Hidden
     }
+}
+
+/// The thin line between two parts of the Overview.
+fn section_divider(t: Theme) -> gpui::Div {
+    div().h(px(1.)).w_full().flex_shrink_0().bg(t.border())
 }
 
 fn count_label(t: Theme, count: usize, highlight: bool) -> gpui::AnyElement {
@@ -206,6 +217,12 @@ fn see_all_link(
         )
         .child(if expanded { "Show less" } else { "Show all" })
         .into_any_element()
+}
+
+/// The distance from the right edge handed to `hover_after_move`. A held button belongs to a
+/// selection or a drag, so it must not open a closed panel.
+pub(super) fn opening_distance(hovered: bool, held: bool, from_right: Option<f32>) -> Option<f32> {
+    from_right.filter(|_| hovered || !held)
 }
 
 /// Whether the panel is shown after a mouse move. `from_right` is the pointer's distance from
@@ -322,6 +339,10 @@ impl ArvineView {
         let wt_open = open.contains(&Section::Worktrees);
         let prs_open = open.contains(&Section::Prs);
         let barn_open = open.contains(&Section::Barn);
+        let commits_open = open.contains(&Section::Commits);
+        let commit_count = self.commits.count();
+        let branches_open = open.contains(&Section::Branches);
+        let branch_count = self.branches.count();
 
         let panes_list: Vec<_> = active_ws
             .map(|w| {
@@ -404,7 +425,7 @@ impl ArvineView {
                         ))
                     }),
             )
-            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(section_divider(t))
             .child(
                 div()
                     .p(Space::md())
@@ -437,7 +458,7 @@ impl ArvineView {
                         el.child(see_all_link(t, "ov-see-prs", Section::Prs, prs_open, cx))
                     }),
             )
-            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(section_divider(t))
             .child(
                 div()
                     .p(Space::md())
@@ -518,7 +539,72 @@ impl ArvineView {
                         el.child(see_all_link(t, "ov-see-barn", Section::Barn, barn_open, cx))
                     }),
             )
-            .child(div().h(px(1.)).w_full().bg(t.border()))
+            .child(section_divider(t))
+            .child(
+                div()
+                    .p(Space::md())
+                    .flex()
+                    .flex_col()
+                    .gap(Space::xs())
+                    .child(clickable_section_header(
+                        t,
+                        SectionHeaderSpec {
+                            id: "ov-open-commits",
+                            title: "Commits",
+                            icon: icons::DIFF,
+                            count: commit_count,
+                            highlight: false,
+                            shortcut: None,
+                            section: Section::Commits,
+                        },
+                        cx,
+                    ))
+                    .children(self.render_commit_rows(cx))
+                    .when(
+                        !self.commits.shows_hits() && has_more(commit_count, commits::PREVIEW),
+                        |el| {
+                            el.child(see_all_link(
+                                t,
+                                "ov-see-commits",
+                                Section::Commits,
+                                commits_open,
+                                cx,
+                            ))
+                        },
+                    ),
+            )
+            .child(section_divider(t))
+            .child(
+                div()
+                    .p(Space::md())
+                    .flex()
+                    .flex_col()
+                    .gap(Space::xs())
+                    .child(clickable_section_header(
+                        t,
+                        SectionHeaderSpec {
+                            id: "ov-open-branches",
+                            title: "Branches",
+                            icon: icons::BRANCH,
+                            count: branch_count,
+                            highlight: false,
+                            shortcut: None,
+                            section: Section::Branches,
+                        },
+                        cx,
+                    ))
+                    .children(self.render_branch_rows(cx))
+                    .when(has_more(branch_count, branches::PREVIEW), |el| {
+                        el.child(see_all_link(
+                            t,
+                            "ov-see-branches",
+                            Section::Branches,
+                            branches_open,
+                            cx,
+                        ))
+                    }),
+            )
+            .child(section_divider(t))
             .child(
                 div()
                     .p(Space::md())
@@ -633,9 +719,12 @@ impl ArvineView {
         let is_home = page == OverviewPage::Home;
         let _ = feed_view::FEED_PREFIX;
 
-        let body = match page {
-            OverviewPage::Home => self.render_overview_home(active_ws, cx),
-            OverviewPage::Diff => self.render_diff_drawer(active_ws, cx),
+        let (body, pictures) = match page {
+            OverviewPage::Home => (self.render_overview_home(active_ws, cx), None),
+            OverviewPage::Diff => (
+                self.with_stage_switch(active_ws, cx, |cx| self.render_diff_drawer(active_ws, cx)),
+                self.image_diffs.strip(t),
+            ),
         };
 
         div()
@@ -730,9 +819,14 @@ impl ArvineView {
                     ),
             )
             .child(body)
+            .children(pictures)
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_overview_held_button.rs"]
+mod held_button;
 
 #[cfg(test)]
 mod tests {
@@ -812,8 +906,14 @@ mod tests {
 
     #[test]
     fn sections_map_to_every_other_home_child_in_order() {
-        let sections = [Section::Worktrees, Section::Prs, Section::Barn];
-        assert_eq!(sections.map(Section::home_child), [0, 2, 4]);
+        let sections = [
+            Section::Worktrees,
+            Section::Prs,
+            Section::Barn,
+            Section::Commits,
+            Section::Branches,
+        ];
+        assert_eq!(sections.map(Section::home_child), [0, 2, 4, 6, 8]);
     }
 
     #[test]
@@ -823,3 +923,7 @@ mod tests {
         assert_eq!((0..9).take(rows_shown(3, true)).count(), 9);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_overview_lines.rs"]
+mod selfcheck_lines;

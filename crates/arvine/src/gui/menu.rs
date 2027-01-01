@@ -1,7 +1,8 @@
 use arvine_mux::review::ReviewMode;
-use arvine_mux::workspace::{AgentKind, SplitAxis, Workspace};
+use arvine_mux::workspace::{SplitAxis, Workspace, WorkspaceId};
 use gpui::{div, prelude::*, px, Context, MouseButton, Window, WindowControlArea};
 
+use super::closing::Close;
 use super::sheen::{scroll_sheen, sheen};
 use crate::gui::eye_mark::{a_mark, watching_mark};
 use crate::gui::icons;
@@ -9,7 +10,7 @@ use crate::gui::overview::{toggle_overview_mode, OverviewMode, OverviewPage, Sec
 use crate::gui::tooltips::{tip as tip_for, tip_shortcut};
 use crate::gui::ArvineView;
 use crate::logo::REST;
-use crate::menu_state::{crumb_parts, menu_after, MenuEvent};
+use crate::menu_state::{menu_after, MenuEvent};
 use crate::shortcuts::{label as chord_label, long_label};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{GlassStyle, Radius, Space};
@@ -38,12 +39,12 @@ type Row = (MenuItem, &'static str, &'static str, Option<AppShortcut>);
 
 const SECTIONS: [(&str, &[Row]); 4] = [
     (
-        "WORKSPACE",
+        "Tab",
         &[
             (
                 MenuItem::NewWorkspace,
                 icons::PLUS,
-                "New Workspace",
+                "New Tab",
                 Some(AppShortcut::NewWorkspace),
             ),
             (
@@ -55,7 +56,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
         ],
     ),
     (
-        "PANES",
+        "Panes",
         &[
             (
                 MenuItem::SplitRight,
@@ -84,7 +85,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
         ],
     ),
     (
-        "VIEW",
+        "View",
         &[
             (MenuItem::Overview, icons::OVERVIEW, "Overview", None),
             (
@@ -115,7 +116,7 @@ const SECTIONS: [(&str, &[Row]); 4] = [
             (
                 MenuItem::Barn,
                 icons::BARN,
-                "Workspace Barn",
+                "Barn",
                 Some(AppShortcut::ToggleBarn),
             ),
             (
@@ -127,16 +128,25 @@ const SECTIONS: [(&str, &[Row]); 4] = [
         ],
     ),
     (
-        "APP",
+        "App",
         &[(MenuItem::Quit, icons::CLOSE, "Quit arvine", None)],
     ),
 ];
 
-const MENU_TOP: f32 = 40.;
+const MENU_TOP: f32 = 44.;
 
 /// Tallest the menu can be and still leave a small gap above the window's bottom edge.
 fn menu_max_height(viewport_h: f32) -> f32 {
     (viewport_h - MENU_TOP - 8.).max(0.)
+}
+
+/// The number on the top bar's Code Peek button: nothing when no edit waits.
+pub(super) fn peek_count(pending: usize) -> Option<String> {
+    match pending {
+        0 => None,
+        1..=9 => Some(pending.to_string()),
+        _ => Some("9+".to_string()),
+    }
 }
 
 impl ArvineView {
@@ -169,8 +179,9 @@ impl ArvineView {
             MenuItem::CodePeek => self.open_peek(cx),
             MenuItem::Barn => self.open_overview_section(Section::Barn, cx),
             MenuItem::Diff => self.open_overview_page(OverviewPage::Diff, cx),
-            MenuItem::Quit => cx.quit(),
+            MenuItem::Quit => self.close_or_ask(Close::Quit, window, cx),
         }
+        self.worktree_input = None;
         self.show_menu = menu_after(self.show_menu, MenuEvent::ItemActivated);
         cx.notify();
     }
@@ -200,7 +211,8 @@ impl ArvineView {
 
     pub(super) fn render_menubar(
         &self,
-        active_ws: Option<&Workspace>,
+        workspaces: &[Workspace],
+        lit: Option<WorkspaceId>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -229,23 +241,12 @@ impl ArvineView {
                 .tooltip(tip_shortcut(t, label, shortcut))
                 .child(icons::icon(path, 14., t.icon()))
         };
-        let (crumb, agent) = match active_ws {
-            Some(w) => {
-                let branch = w
-                    .git
-                    .as_ref()
-                    .and_then(|g| g.branch.as_deref())
-                    .or(w.worktree_branch.as_deref())
-                    .unwrap_or("local");
-                let agent = match w.panes.get(&w.active_pane).and_then(|p| p.agent) {
-                    Some(AgentKind::Claude) => Some("claude"),
-                    Some(AgentKind::Codex) => Some("codex"),
-                    Some(AgentKind::Agy) => Some("agy"),
-                    None => None,
-                };
-                (crumb_parts(&w.name, branch), agent)
-            }
-            None => (("no workspace".to_string(), String::new()), None),
+        let peek_shown = self.wiring.tab.shown();
+        // The shortcut only opens, so it is not named on the way back.
+        let (peek_tip, peek_keys) = if peek_shown {
+            ("Back to the terminals", None)
+        } else {
+            ("Code Peek", long_label(AppShortcut::CodePeek))
         };
         let badge = |label: &'static str| {
             div()
@@ -268,10 +269,10 @@ impl ArvineView {
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .child(sheen(px(0.), t.light))
             .child(
                 div()
+                    .min_w(px(0.))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -281,6 +282,7 @@ impl ArvineView {
                         div()
                             .px(Space::sm())
                             .id("tb-menu")
+                            .flex_shrink_0()
                             .h(px(26.))
                             .rounded(Radius::sm())
                             .flex()
@@ -328,66 +330,22 @@ impl ArvineView {
                                     )),
                             ),
                     )
-                    .child(div().w(px(1.)).h(px(16.)).mx(Space::xs()).bg(t.border()))
                     .child(
-                        icon(
-                            icons::SIDEBAR,
-                            self.show_sidebar,
-                            "tb-sidebar",
-                            "Toggle Sidebar",
-                            None,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.show_sidebar = !this.show_sidebar;
-                                cx.notify();
-                            }),
-                        ),
+                        div()
+                            .flex_shrink_0()
+                            .w(px(1.))
+                            .h(px(16.))
+                            .mx(Space::xs())
+                            .bg(t.border()),
                     )
-                    .child(
-                        icon(
-                            icons::ARROW_LEFT,
-                            false,
-                            "tb-prev",
-                            "Previous Workspace",
-                            None,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.cycle_workspace(-1);
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        icon(icons::ARROW_RIGHT, false, "tb-next", "Next Workspace", None)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.cycle_workspace(1);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        icon(
-                            icons::SEARCH,
-                            self.show_palette,
-                            "tb-palette",
-                            "Command Palette",
-                            long_label(AppShortcut::TogglePalette),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.toggle_palette(cx)),
-                        ),
-                    ),
+                    .child(self.render_tabs(workspaces, lit, cx)),
             )
             .child(
                 div()
-                    .flex_1()
+                    // Never narrower than its badges: the tabs give way instead.
+                    .flex_auto()
+                    .flex_shrink_0()
+                    .min_w(px(48.))
                     .h_full()
                     .flex()
                     .flex_row()
@@ -402,25 +360,29 @@ impl ArvineView {
                     })
                     .text_xs()
                     .text_color(t.text_secondary())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .child(div().font_weight(gpui::FontWeight::BOLD).child(crumb.0))
-                            .child(div().text_color(t.text_secondary()).child(crumb.1)),
-                    )
-                    .when_some(agent, |el, a| {
-                        el.child(div().text_color(t.text_muted()).child(format!("· @{a}")))
-                    })
                     .when(self.sync_input, |el| el.child(badge("SYNC")))
                     .when(self.zoomed_pane.is_some(), |el| el.child(badge("ZOOM"))),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(Space::xs())
+                    .child(
+                        icon(
+                            icons::SEARCH,
+                            self.show_palette,
+                            "tb-palette",
+                            "Command Palette",
+                            long_label(AppShortcut::TogglePalette),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.toggle_palette(cx)),
+                        ),
+                    )
                     .child(
                         icon(
                             icons::SYNC,
@@ -452,6 +414,36 @@ impl ArvineView {
                                 cx.notify();
                             }),
                         ),
+                    )
+                    .children(self.waiting_button(window, cx))
+                    .child(
+                        icon(icons::CODE_PEEK, peek_shown, "tb-peek", peek_tip, peek_keys)
+                            .relative()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.wiring.tab.shown() {
+                                        this.wiring.tab.leave();
+                                        this.sync_pages();
+                                        cx.notify();
+                                    } else {
+                                        this.open_peek(cx);
+                                    }
+                                }),
+                            )
+                            // Drawn over the corner, so the button keeps its size.
+                            .children(peek_count(self.pending_number()).map(|n| {
+                                div()
+                                    .absolute()
+                                    .top(px(-3.))
+                                    .right(px(-3.))
+                                    .px(px(2.))
+                                    .rounded(Radius::pill())
+                                    .bg(t.bg_dropdown())
+                                    .text_size(px(9.))
+                                    .text_color(t.warm_orange(0xff))
+                                    .child(n)
+                            })),
                     )
                     .child(
                         div().relative().child(
@@ -520,7 +512,9 @@ impl ArvineView {
                             .justify_center()
                             .cursor_pointer()
                             .window_control_area(c.area)
-                            .tooltip(tip_for(t, label.to_string()))
+                            .when(self.wiring.close_ask.is_none(), |el| {
+                                el.tooltip(tip_for(t, label.to_string()))
+                            })
                             .hover(move |s| {
                                 s.bg(if c.danger {
                                     gpui::rgb(0xe81123)
@@ -529,11 +523,11 @@ impl ArvineView {
                                 })
                             })
                             .when(!os.native_hit_test(), |el| {
-                                el.on_click(move |_, window, _| match c.area {
+                                el.on_click(cx.listener(move |this, _, window, cx| match c.area {
                                     WindowControlArea::Min => window.minimize_window(),
                                     WindowControlArea::Max => window.zoom_window(),
-                                    _ => window.remove_window(),
-                                })
+                                    _ => this.close_or_ask(Close::Window, window, cx),
+                                }))
                             })
                             .child(shape)
                     })),
@@ -638,8 +632,8 @@ impl ArvineView {
                         .id(label)
                         .relative()
                         .px(Space::sm())
-                        .py(px(5.))
-                        .rounded(Radius::sm())
+                        .py(px(6.))
+                        .rounded(Radius::md())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -732,18 +726,21 @@ impl ArvineView {
                 );
             }
         }
+        let close =
+            |this: &mut Self, _: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.worktree_input = None;
+                this.show_menu = menu_after(this.show_menu, MenuEvent::OutsideClick);
+                cx.notify();
+            };
         div()
             .absolute()
             .top(px(0.))
             .left(px(0.))
             .size_full()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.show_menu = menu_after(this.show_menu, MenuEvent::OutsideClick);
-                    cx.notify();
-                }),
-            )
+            // Nothing below gets the press, the pointer or the wheel.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(close))
+            .on_mouse_down(MouseButton::Right, cx.listener(close))
             .child(panel)
             .into_any_element()
     }
@@ -819,8 +816,20 @@ mod tests {
 
     #[test]
     fn menu_height_stays_inside_the_window() {
-        assert_eq!(menu_max_height(600.), 552.);
+        assert_eq!(menu_max_height(600.), 548.);
+        assert_eq!(menu_max_height(440.), 388.);
         assert!(MENU_TOP + menu_max_height(600.) < 600.);
         assert_eq!(menu_max_height(20.), 0.);
+    }
+
+    #[test]
+    fn the_waiting_count_shows_one_digit_or_nine_plus() {
+        assert_eq!(peek_count(0), None);
+        for n in 1..=9 {
+            assert_eq!(peek_count(n), Some(n.to_string()), "{n}");
+        }
+        for n in (10..=10_000).chain([usize::MAX]) {
+            assert_eq!(peek_count(n).as_deref(), Some("9+"), "{n}");
+        }
     }
 }

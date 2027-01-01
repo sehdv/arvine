@@ -1,11 +1,16 @@
 //! Revamped Git Diff drawer: interactive changed-file filter, ratio bar, and line-numbered hunks.
 
 use super::icons;
+#[path = "reviewed.rs"]
+pub mod reviewed;
+
+use reviewed::Reviewed;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::wiring::{changed_lines, peek_tip};
-use arvine_mux::git::{repo_toplevel, CheckState};
+use arvine_mux::git::{repo_toplevel, CheckState, GitSummary};
 use arvine_mux::workspace::Workspace;
 use gpui::{div, prelude::*, px, Context, Div, MouseButton, Stateful};
 
@@ -35,6 +40,40 @@ pub enum DiffTab {
 /// Content width in px used for calculating the diff summary bar.
 const DIFF_DRAWER_W_PX: f32 = 460.0;
 const MAX_RENDERED_LINES: usize = 500;
+
+/// The line limit last raised by a click, for one folder and selected file.
+struct RaisedLimit {
+    cwd: Option<PathBuf>,
+    file: Option<String>,
+    limit: usize,
+}
+
+impl gpui::Global for RaisedLimit {}
+
+/// How many diff lines to draw for this folder and selected file.
+fn limit_for(kept: Option<&RaisedLimit>, cwd: Option<&Path>, file: Option<&str>) -> usize {
+    kept.filter(|k| k.cwd.as_deref() == cwd && k.file.as_deref() == file)
+        .map_or(MAX_RENDERED_LINES, |k| k.limit)
+}
+
+/// The first `limit` lines of the sections, and how many lines are left out.
+fn take_lines(sections: Vec<FileDiffSection>, limit: usize) -> (Vec<FileDiffSection>, usize) {
+    let mut budget = limit;
+    let mut left_out = 0;
+    let mut shown = Vec::new();
+    for mut section in sections {
+        if budget == 0 {
+            left_out += section.lines.len();
+            continue;
+        }
+        let take = section.lines.len().min(budget);
+        left_out += section.lines.len() - take;
+        budget -= take;
+        section.lines.truncate(take);
+        shown.push(section);
+    }
+    (shown, left_out)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
@@ -241,6 +280,12 @@ pub(super) fn pr_color(t: Theme, state: CheckState) -> gpui::Rgba {
     }
 }
 
+/// The box of a card in the scrolling column. It keeps the height of its lines,
+/// so the column scrolls when the cards do not fit.
+fn card_box() -> Div {
+    div().flex_shrink_0()
+}
+
 /// `wrap` shows a long line on several rows; otherwise it is clipped to one.
 pub(super) fn render_diff_line(t: Theme, line: ParsedDiffLine, wrap: bool) -> gpui::AnyElement {
     let (bg, fg) = match line.kind {
@@ -288,6 +333,27 @@ pub(super) fn render_diff_line(t: Theme, line: ParsedDiffLine, wrap: bool) -> gp
     .into_any_element()
 }
 
+/// The branch chip, then the title and text of the card shown when no change is listed.
+/// Without git state there is no branch, and nothing is claimed to be clean.
+pub fn drawer_note(git: Option<&GitSummary>) -> (Option<String>, &'static str, String) {
+    let Some(git) = git else {
+        let text = "Git could not read a repository in this folder.".to_string();
+        return (None, "No readable git repository", text);
+    };
+    let branch = git.branch.clone();
+    let branch = branch.unwrap_or_else(|| "detached HEAD".to_string());
+    let text = format!("No modified or staged changes on {branch}.");
+    (Some(branch), "Working tree clean", text)
+}
+
+/// What `drawer_note` would claim is not known until git has answered for the workspace's folder:
+/// then this is shown in its place.
+pub fn waiting_note(ws: Option<&Workspace>) -> Option<(Option<String>, &'static str, String)> {
+    let ws = ws.filter(|w| w.git.is_none() && !w.git_unreadable)?;
+    let text = "Waiting for git's answer for this folder.".to_string();
+    Some((ws.worktree_branch.clone(), "Reading git", text))
+}
+
 impl ArvineView {
     pub(super) fn render_diff_drawer(
         &self,
@@ -299,43 +365,54 @@ impl ArvineView {
         let prs = active_ws.map(|w| w.prs.clone()).unwrap_or_default();
         let prs_error = active_ws.and_then(|w| w.prs_error.as_deref());
         let ws_cwd = active_ws.map(|w| w.cwd.clone());
-        let branch = git
-            .and_then(|g| g.branch.clone())
-            .or_else(|| active_ws.and_then(|w| w.worktree_branch.clone()))
-            .unwrap_or_else(|| "local".to_string());
+        let (branch, clean_title, clean_text) =
+            waiting_note(active_ws).unwrap_or_else(|| drawer_note(git));
+        // Without a repository there is nothing to switch to: only the card is shown.
+        let repo = git.is_some();
+        let tab = if repo {
+            self.diff_tab
+        } else {
+            DiffTab::Changes
+        };
         let files = git.map(|g| g.files.clone()).unwrap_or_default();
         let total_ins = git.map_or(0, |g| g.insertions);
         let total_del = git.map_or(0, |g| g.deletions);
         let (add_w, del_w) = diff_ratio_widths(total_ins, total_del, DIFF_DRAWER_W_PX - 32.0);
         let selected_file = self.selected_diff_file.as_deref();
-        let parsed = git
-            .map(|g| parse_unified_diff(&g.unified_diff))
-            .unwrap_or_default();
+        let parsed = Rc::new(
+            git.map(|g| parse_unified_diff(&g.unified_diff))
+                .unwrap_or_default(),
+        );
+        let ws_tab = active_ws.map(|w| (w.id, w.cwd.clone()));
+        if let Some((id, cwd)) = &ws_tab {
+            let drawn = git.map(|_| parsed.as_slice());
+            cx.default_global::<Reviewed>().sync(*id, cwd, drawn);
+        }
+        let ticked: Vec<bool> = files
+            .iter()
+            .map(|f| {
+                let state = cx.default_global::<Reviewed>();
+                ws_tab
+                    .as_ref()
+                    .is_some_and(|(id, _)| state.ticked(*id, &f.path))
+            })
+            .collect();
         let peeks: HashMap<String, Rc<Vec<ParsedDiffLine>>> = parsed
             .iter()
             .map(|s| (s.path.clone(), changed_lines(&s.lines)))
             .collect();
-        let sections: Vec<FileDiffSection> = parsed
-            .into_iter()
+        let sections: Vec<&FileDiffSection> = parsed
+            .iter()
             .filter(|s| selected_file.is_none_or(|sel| sel == s.path))
             .collect();
 
-        let mut remaining_budget = MAX_RENDERED_LINES;
-        let mut truncated_lines = 0usize;
-        let mut rendered_sections = Vec::new();
-        for section in sections {
-            if remaining_budget == 0 {
-                truncated_lines += section.lines.len();
-                continue;
-            }
-            let take = section.lines.len().min(remaining_budget);
-            truncated_lines += section.lines.len() - take;
-            remaining_budget -= take;
-            rendered_sections.push((
-                section.path,
-                section.lines.into_iter().take(take).collect::<Vec<_>>(),
-            ));
-        }
+        let kept = cx.try_global::<RaisedLimit>();
+        let limit = limit_for(kept, ws_cwd.as_deref(), selected_file);
+        let (rendered_sections, truncated_lines) =
+            take_lines(sections.into_iter().cloned().collect(), limit);
+        let shown_lines: usize = rendered_sections.iter().map(|s| s.lines.len()).sum();
+        let more_cwd = ws_cwd.clone();
+        let more_file = self.selected_diff_file.clone();
 
         div()
             .id("diff-scroll")
@@ -365,7 +442,7 @@ impl ArvineView {
                             .gap(Space::xs())
                             .child(icons::icon(icons::DIFF, 14., t.icon()))
                             .child(div().text_sm().text_color(t.text_primary()).child("Git Diff"))
-                            .child(
+                            .when_some(branch, |el, branch| el.child(
                                 div()
                                     .px(px(6.))
                                     .py(px(1.))
@@ -379,8 +456,8 @@ impl ArvineView {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(icons::icon(icons::BRANCH, 12., t.icon()))
-                                    .child(branch.clone()),
-                            )
+                                    .child(branch),
+                            ))
                             .when(total_ins > 0 || total_del > 0, |el| {
                                 el.child(
                                     div()
@@ -394,7 +471,7 @@ impl ArvineView {
                                 )
                             }),
                     )
-                    .child(
+                    .when(repo, |row| row.child(
                         div()
                             .flex()
                             .flex_row()
@@ -462,9 +539,9 @@ impl ArvineView {
                                     .child(icons::icon(icons::PULL_REQUEST, 12., t.icon()))
                                     .child(format!("PRs ({})", prs.len())),
                             ),
-                    ),
+                    ))
             )
-            .when(self.diff_tab == DiffTab::PullRequests, |el| {
+            .when(tab == DiffTab::PullRequests, |el| {
                 el.when(prs.is_empty(), |box_el| {
                     box_el.child(
                         div()
@@ -559,12 +636,14 @@ impl ArvineView {
                         )
                 }))
             })
-            .when(self.diff_tab == DiffTab::Changes, |el| el
+            .when(tab == DiffTab::Changes, |el| el
             .when(total_ins > 0 || total_del > 0, |el| {
                 el.child(
                     div()
                         .w_full()
                         .h(px(4.))
+                        // Cards do not shrink, so this bar would give up all its height.
+                        .flex_shrink_0()
                         .rounded(Radius::pill())
                         .overflow_hidden()
                         .bg(t.bg_card())
@@ -589,11 +668,11 @@ impl ArvineView {
                         .flex()
                         .flex_col()
                         .gap(Space::xs())
-                        .child(div().text_color(t.text_primary()).child("Working tree clean"))
+                        .child(div().text_color(t.text_primary()).child(clean_title))
                         .child(
                             div()
                                 .text_color(t.text_muted())
-                                .child(format!("No modified or staged changes on {branch}.")),
+                                .child(clean_text),
                         ),
                 )
             })
@@ -620,7 +699,10 @@ impl ArvineView {
                                     div()
                                         .text_size(px(10.))
                                         .text_color(t.text_muted())
-                                        .child(format!("CHANGED FILES ({file_count})")),
+                                        .child(reviewed::heading(
+                                            ticked.iter().filter(|on| **on).count(),
+                                            file_count,
+                                        )),
                                 )
                                 .when(self.selected_diff_file.is_some(), |row| {
                                     row.child(
@@ -652,6 +734,20 @@ impl ArvineView {
                             let open_path = f.path.clone();
                             let open_cwd = ws_cwd.clone();
                             let peek = peeks.get(&f.path).map(|l| peek_tip(t, f.path.clone(), l.clone()));
+                            let done = ticked[idx];
+                            // A file with no diff section has nothing a tick could be held against.
+                            let tick = ws_tab
+                                .clone()
+                                .filter(|_| parsed.iter().any(|s| s.path == f.path))
+                                .map(|(id, cwd)| {
+                                    let (drawn, path) = (parsed.clone(), f.path.clone());
+                                    let click = cx.listener(move |_, _, _, cx| {
+                                        let state = cx.default_global::<Reviewed>();
+                                        state.toggle(id, &cwd, &path, &drawn);
+                                        cx.notify();
+                                    });
+                                    reviewed::tick_box(t, idx, done, click)
+                                });
                             div()
                                 .id(("diff-file-row", idx))
                                 .when_some(peek, |row, peek| row.tooltip(peek))
@@ -688,6 +784,7 @@ impl ArvineView {
                                         cx.notify();
                                     }),
                                 )
+                                .children(tick)
                                 .child(icons::file_icon(t, &f.path))
                                 .child(
                                     div()
@@ -695,7 +792,11 @@ impl ArvineView {
                                         .min_w(px(0.))
                                         .overflow_hidden()
                                         .font_family("Consolas")
-                                        .text_color(t.text_primary())
+                                        .text_color(if done {
+                                            t.text_muted()
+                                        } else {
+                                            t.text_primary()
+                                        })
                                         .child(f.path),
                                 )
                                 .child(
@@ -749,10 +850,10 @@ impl ArvineView {
                                                     icons::icon(
                                                         icons::FOLDER_OPEN,
                                                         12.,
-                                                        t.icon(),
+                                                        t.text_muted(),
                                                     )
                                                     .group_hover("diff-file-open", |s| {
-                                                        s.text_color(t.text_primary())
+                                                        s.text_color(t.icon())
                                                     }),
                                                 ),
                                         ),
@@ -760,8 +861,9 @@ impl ArvineView {
                         })),
                 )
             })
-            .children(rendered_sections.into_iter().enumerate().map(|(idx, (path, lines))| {
-                div()
+            .children(rendered_sections.into_iter().enumerate().map(|(idx, section)| {
+                let FileDiffSection { path, lines } = section;
+                card_box()
                     .id(("diff-file-card", idx))
                     .rounded(Radius::md())
                     .overflow_hidden()
@@ -790,7 +892,7 @@ impl ArvineView {
             }))
             .when(truncated_lines > 0, |el| {
                 el.child(
-                    div()
+                    card_box()
                         .px(Space::sm())
                         .py(px(4.))
                         .rounded(Radius::sm())
@@ -798,9 +900,44 @@ impl ArvineView {
                         .border_1()
                         .border_color(t.border())
                         .text_color(t.text_muted())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(Space::sm())
                         .child(format!(
-                            "Showing first {MAX_RENDERED_LINES} lines ({truncated_lines} more truncated — click a file above to inspect)"
-                        )),
+                            "Showing {shown_lines} of {} lines",
+                            shown_lines + truncated_lines
+                        ))
+                        .child(
+                            div()
+                                .id("diff-show-more")
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(Radius::sm())
+                                .bg(t.bg_header())
+                                .border_1()
+                                .border_color(t.border())
+                                .text_size(px(10.))
+                                .text_color(t.text_secondary())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg_card_active()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        cx.set_global(RaisedLimit {
+                                            cwd: more_cwd.clone(),
+                                            file: more_file.clone(),
+                                            limit: limit + MAX_RENDERED_LINES,
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!(
+                                    "Show {} more",
+                                    truncated_lines.min(MAX_RENDERED_LINES)
+                                )),
+                        ),
                 )
             }))
             .into_any_element()
@@ -810,6 +947,18 @@ impl ArvineView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_in_the_scrolling_column_never_shrink() {
+        // A card that may shrink is pressed flat instead of the column scrolling.
+        let mut card = card_box();
+        let style = card.style();
+        assert_eq!(style.flex_shrink, Some(0.0));
+        // The lines alone decide the height: nothing caps it or hides the card.
+        assert_eq!(style.size.height, None);
+        assert_eq!(style.max_size.height, None);
+        assert_eq!(style.display, None);
+    }
 
     #[test]
     fn parse_unified_diff_splits_files_and_tracks_hunk_line_numbers() {
@@ -877,3 +1026,7 @@ copy to new
         assert!((a2 + d2 - 200.0).abs() < 0.01);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_more_diff_lines.rs"]
+mod more_lines;

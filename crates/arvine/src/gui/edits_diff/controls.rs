@@ -82,7 +82,7 @@ pub(super) fn pill(
     action: Action,
     cx: &mut Context<ArvineView>,
 ) -> Stateful<Div> {
-    let on_accent = t.bg_dropdown();
+    let on_accent = t.on_accent();
     div()
         .id(id.into())
         .flex_shrink_0()

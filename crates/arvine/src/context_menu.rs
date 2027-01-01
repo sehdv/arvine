@@ -41,12 +41,7 @@ pub fn menu_entries(has_selection: bool) -> Vec<MenuEntry> {
         e(MenuAction::SplitRight, "Split Right", true, true),
         e(MenuAction::SplitDown, "Split Down", true, false),
         // Always shown: the manager refuses the last pane and the GUI reports it.
-        e(
-            MenuAction::DetachPane,
-            "Detach to new workspace",
-            true,
-            false,
-        ),
+        e(MenuAction::DetachPane, "Detach to new tab", true, false),
         e(MenuAction::ClosePane, "Close Pane", true, false),
     ]
 }
@@ -100,6 +95,29 @@ mod tests {
             ] {
                 assert!(enabled(&m, a));
             }
+        }
+    }
+
+    #[test]
+    fn labels_are_exact_and_say_tab_not_workspace() {
+        for sel in [false, true] {
+            let labels: Vec<_> = menu_entries(sel).iter().map(|e| e.label).collect();
+            assert_eq!(
+                labels,
+                [
+                    "Copy",
+                    "Paste",
+                    "Select All",
+                    "Clear Selection",
+                    "Split Right",
+                    "Split Down",
+                    "Detach to new tab",
+                    "Close Pane"
+                ]
+            );
+            assert!(labels
+                .iter()
+                .all(|l| !l.to_lowercase().contains("workspace")));
         }
     }
 

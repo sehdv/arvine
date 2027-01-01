@@ -1,7 +1,7 @@
-//! Workspace status, drawn as a border on the logo tile.
+//! Workspace status: what a tab's dot and tooltip say.
 
 use arvine_mux::workspace::{NoticeKind, Workspace, WorkspaceId};
-use gpui::{Rgba, Styled};
+use gpui::Rgba;
 
 use super::ArvineView;
 use crate::theme::Theme;
@@ -10,6 +10,7 @@ use crate::theme::Theme;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WsStatus {
     NeedsInput,
+    Failed,
     Review,
     Finished,
     Working,
@@ -23,6 +24,8 @@ pub(super) fn ws_status(ws: &Workspace, review: bool, working: bool) -> WsStatus
     };
     if unread(NoticeKind::NeedsInput) {
         WsStatus::NeedsInput
+    } else if unread(NoticeKind::Failed) {
+        WsStatus::Failed
     } else if review {
         WsStatus::Review
     } else if unread(NoticeKind::Finished) {
@@ -38,6 +41,7 @@ impl WsStatus {
     pub(super) fn label(self) -> Option<&'static str> {
         match self {
             Self::NeedsInput => Some("needs input"),
+            Self::Failed => Some("failed"),
             Self::Review => Some("review pending"),
             Self::Finished => Some("finished"),
             Self::Working => Some("working"),
@@ -45,21 +49,14 @@ impl WsStatus {
         }
     }
 
-    fn color(self, t: Theme) -> Option<Rgba> {
+    pub(super) fn color(self, t: Theme) -> Option<Rgba> {
         match self {
             Self::NeedsInput => Some(t.ring_needs_input()),
+            Self::Failed => Some(t.ring_failed()),
             Self::Review => Some(t.ring_review()),
             Self::Finished => Some(t.ring_finished()),
             Self::Working => Some(t.ring_working()),
             Self::Idle => None,
-        }
-    }
-
-    /// `tile` with this status colour as a 2px inner edge; idle leaves it alone.
-    fn outline<E: Styled>(self, t: Theme, tile: E) -> E {
-        match self.color(t) {
-            Some(color) => tile.border_2().border_color(color),
-            None => tile,
         }
     }
 }
@@ -67,11 +64,6 @@ impl WsStatus {
 impl ArvineView {
     pub(super) fn status_of(&self, ws: &Workspace, in_review: &[WorkspaceId]) -> WsStatus {
         ws_status(ws, in_review.contains(&ws.id), self.is_streaming(ws))
-    }
-
-    /// `tile` with its status colour as a 2px inner edge; idle leaves it alone.
-    pub(super) fn ring<E: Styled>(&self, status: WsStatus, tile: E) -> E {
-        status.outline(self.theme, tile)
     }
 }
 
@@ -105,40 +97,15 @@ mod tests {
     }
 
     #[test]
-    fn outline_borders_every_status_but_idle() {
-        use WsStatus::{Finished, Idle, NeedsInput, Review, Working};
-        let border = |mut tile: gpui::Div| {
-            let style = tile.style();
-            (style.border_widths.clone(), style.border_color)
-        };
-        let own = || gpui::div().border_1().border_color(gpui::red());
-        for appearance in [Appearance::Dark, Appearance::Light] {
-            let t = Theme::from_prefs(UiPrefs {
-                appearance,
-                ..UiPrefs::default()
-            });
-            for status in [NeedsInput, Review, Finished, Working] {
-                let (widths, color) = border(status.outline(t, gpui::div()));
-                let px2 = Some(gpui::px(2.).into());
-                let edges = [widths.top, widths.right, widths.bottom, widths.left];
-                assert_eq!(edges, [px2; 4], "{status:?}");
-                assert_eq!(color, status.color(t).map(Into::into), "{status:?}");
-            }
-            assert_eq!(border(Idle.outline(t, gpui::div())), border(gpui::div()));
-            assert_eq!(border(Idle.outline(t, own())), border(own()));
-        }
-    }
-
-    #[test]
     fn only_idle_has_no_colour_and_colours_are_solid() {
-        use WsStatus::{Finished, Idle, NeedsInput, Review, Working};
+        use WsStatus::{Failed, Finished, Idle, NeedsInput, Review, Working};
         for appearance in [Appearance::Dark, Appearance::Light] {
             let t = Theme::from_prefs(UiPrefs {
                 appearance,
                 ..UiPrefs::default()
             });
             assert_eq!(Idle.color(t), None);
-            for status in [NeedsInput, Review, Finished, Working] {
+            for status in [NeedsInput, Failed, Review, Finished, Working] {
                 let color = status.color(t).expect("colour");
                 assert_eq!(color.a, 1.0, "{status:?}");
             }

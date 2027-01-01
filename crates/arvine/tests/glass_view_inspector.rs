@@ -1,5 +1,5 @@
 //! Inspector regression tests for glass theme prefs, View Settings popover,
-//! opacity slider mouse capture, hover-expand sidebar, and sidebar scroll layout.
+//! opacity slider mouse capture, Overview hover, pane sizes, and tab strip scrolling.
 
 use arvine::theme::{
     load_ui_prefs, save_ui_prefs, GlassStyle, Theme, UiPrefs, DEFAULT_OPACITY_PCT,
@@ -146,29 +146,39 @@ fn opacity_slider_drag_handles_mouse_up_out_pressed_button_and_escape() {
 }
 
 #[test]
-fn sidebar_hover_is_suppressed_by_overlays_active_drags_and_negative_x() {
+fn overview_hover_is_suppressed_by_overlays_and_opacity_drags() {
     let src = read("src/gui/mod.rs");
-    let hover_section = between(&src, "let mut root = div()", "this.drag_divider(ev, cx);");
-
-    // 1. Hover-expand must be suppressed while View Settings popover is open (and during
-    //    opacity dragging), because the popover sits at left: 8px..288px directly over the
-    //    48px compact rail and 236px expanded sidebar, causing sidebar expansion and PTY
-    //    resizes while adjusting View Settings.
+    let handler = between(&src, "let mut root = div()", "this.drag_divider(ev, cx);");
+    let overlays = between(handler, "let overlay_open =", ";");
+    for flag in [
+        "show_view_settings",
+        "show_menu",
+        "show_palette",
+        "dragging_opacity",
+    ] {
+        assert!(
+            overlays.contains(flag),
+            "`{flag}` must count as an open overlay"
+        );
+    }
     assert!(
-        hover_section.contains("show_view_settings"),
-        "root on_mouse_move must suppress `sidebar_hover` while `show_view_settings` is open \
-         so hovering/dragging inside the View Settings popover does not expand the sidebar and resize PTYs"
+        handler.contains("OverviewMode::Hidden && !overlay_open"),
+        "the pointer must not open the Overview under an overlay"
     );
-
-    // 2. Negative x coordinates (cursor outside the left window edge during a drag) must not
-    //    satisfy the sidebar hover region.
     assert!(
-        hover_section.contains("x >= 0.0")
-            || hover_section.contains("0.0 <= x")
-            || hover_section.contains("(0.0..="),
-        "sidebar hover hit-test must bound `x >= 0.0` so negative pointer coordinates outside \
-         the left edge of the window do not keep `sidebar_hover` latched"
+        handler.contains("this.overview_hover = false;"),
+        "an overlay must hide an Overview that hover had opened"
     );
+}
+
+#[test]
+fn terminal_sizes_use_the_full_window_width() {
+    let src = read("src/gui/mod.rs");
+    let body = between(&src, "fn sync_pty_sizes", "fn render_split");
+    assert!(body.contains("let canvas_w = f32::from(vp.width);"));
+    for gone in ["zen_mode", "canvas_w -", "SIDEBAR"] {
+        assert!(!body.contains(gone), "sync_pty_sizes must not use {gone}");
+    }
 }
 
 #[test]
@@ -206,18 +216,12 @@ fn view_settings_popover_dismisses_on_outside_click_and_respects_escape_z_order(
 }
 
 #[test]
-fn expanded_sidebar_scroll_container_has_min_h_zero() {
-    let src = read("src/gui/panels.rs");
-    let scroll_section = between(
-        &src,
-        ".id(\"sidebar-scroll\")",
-        ".children(workspaces.iter()",
-    );
-    assert!(
-        scroll_section.contains(".min_h(px(0.))"),
-        "expanded sidebar's `sidebar-scroll` flex child must set `.min_h(px(0.))` \
-         (matching `compact-sidebar-scroll`) so it can shrink and scroll when many workspaces exist"
-    );
+fn the_tab_strip_can_shrink_and_scroll() {
+    let src = read("src/gui/tabs.rs");
+    let strip = between(&src, ".id(\"tab-scroll\")", ".children(");
+    for need in [".min_w(px(0.))", ".overflow_x_scroll()"] {
+        assert!(strip.contains(need), "`tab-scroll` must set `{need}`");
+    }
 }
 
 #[test]
