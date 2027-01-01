@@ -251,34 +251,69 @@ fn model_glued(w: &[char]) -> bool {
     exact || fine || lab || claude
 }
 
-/// The stand-alone rules of the code before this change, for the prefixes used here.
-fn model_alone(w: &[char]) -> bool {
+/// The stand-alone shapes whose body must be all body characters.
+fn model_body(w: &[char]) -> bool {
     let long = |p: &str, min: usize| {
         after(w, p).is_some_and(|b| b.len() >= min && stretch(b).len() == b.len() && has_digit(b))
     };
+    long(&pat(), 20) || long(&gl(), 16) || long(&npm(), 30)
+}
+
+/// The stand-alone rules of the code before this change, for the prefixes used here.
+fn model_alone(w: &[char]) -> bool {
     [gh("p"), gh("o"), gh("u"), gh("s"), gh("r")]
         .iter()
         .any(|p| after(w, p).is_some() && w.len() >= 12)
-        || long(&pat(), 20)
-        || long(&gl(), 16)
-        || long(&npm(), 30)
+        || model_body(w)
         || (after(w, "sk-").is_some() && w.len() >= 10)
+}
+
+/// A `gh?_` prefix without 12 letters and digits behind it: no token directly after a non-ASCII
+/// letter.
+fn model_short_gh(w: &[char]) -> bool {
+    [gh("p"), gh("o"), gh("u"), gh("s"), gh("r")]
+        .iter()
+        .filter_map(|p| after(w, p))
+        .any(|b| b.len() < 12 || !all_alnum(&b[..12]))
 }
 
 /// What one run of name characters, with nothing else around, must become.
 fn model(run: &str) -> String {
     let c: Vec<char> = run.chars().collect();
+    let in_word = |p: usize| p > 0 && c[p - 1].is_ascii_alphanumeric();
+    // The first match hides the rest of the run. After a non-ASCII letter both rule sets count.
     let found = (0..c.len()).find(|&p| {
+        let w = &c[p..];
         if p > 0 && c[p - 1].is_alphanumeric() {
-            model_glued(&c[p..])
+            model_glued(w) || (!in_word(p) && model_alone(w) && !model_short_gh(w))
         } else {
-            model_alone(&c[p..])
+            model_alone(w)
         }
     });
-    match found {
-        Some(p) => format!("{}[redacted]", c[..p].iter().collect::<String>()),
-        None => run.to_string(),
+    let mut ranges: Vec<(usize, usize)> = found.map(|p| (p, c.len())).into_iter().collect();
+    // A body shape that is not inside a word also ends at the first non-ASCII letter.
+    let mut at = 0;
+    for piece in c.split(|x| !x.is_ascii()) {
+        let end = at + piece.len();
+        if let Some(p) = (at..end).find(|&p| !in_word(p) && model_body(&c[p..end])) {
+            ranges.push((p, end));
+        }
+        at = end + 1;
     }
+    ranges.sort_unstable();
+    let (mut out, mut pos) = (String::new(), 0);
+    for (s, e) in ranges {
+        if e <= pos {
+            continue;
+        }
+        if s >= pos {
+            out.extend(&c[pos..s]);
+            out.push_str("[redacted]");
+        }
+        pos = e;
+    }
+    out.extend(&c[pos..]);
+    out
 }
 
 fn prefixes() -> Vec<String> {

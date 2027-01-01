@@ -76,8 +76,8 @@ fn results_match_the_previous_implementation() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    // Recorded again when a parameter default stopped taking its whole block.
-    assert_eq!(hash, 3_981_262_587_324_702_048);
+    // Recorded again when the rules for tokens beside letters were joined.
+    assert_eq!(hash, 5_718_512_483_810_454_023);
 }
 
 #[test]

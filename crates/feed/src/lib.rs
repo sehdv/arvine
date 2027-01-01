@@ -242,6 +242,8 @@ struct Ends<'a> {
     cookie: Vec<usize>,
     colon: Vec<usize>,
     blocks: Blocks<'a>,
+    /// Token shapes that will be hidden, in text order, overlaps joined.
+    tokens: Vec<(usize, usize)>,
 }
 
 /// For every index, the first position at or after it where the scan stops, else `len`.
@@ -305,6 +307,7 @@ impl<'a> Ends<'a> {
             cookie,
             colon,
             blocks: Blocks::new(c),
+            tokens: Vec::new(),
         }
     }
 
@@ -529,9 +532,18 @@ fn expr_end(c: &[char], v: usize) -> Option<usize> {
 fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
     let c = ends.c;
     // Bounded so repeated `key:` stays linear.
-    let limit = c.len().min(t + 200);
+    let mut limit = t + 200;
     let mut depth = 0_usize;
-    while t < limit {
+    while t < limit.min(c.len()) {
+        // A token that will be hidden counts as its marker, so a second pass reads the same.
+        let next = ends.tokens.partition_point(|&(_, e)| e <= t);
+        if let Some(&(s, e)) = ends.tokens.get(next) {
+            if s <= t {
+                limit += (e - t).saturating_sub(REDACTED.len());
+                t = e;
+                continue;
+            }
+        }
         if matches!(c[t], ',' | ')') && depth == 0 {
             return;
         }
@@ -548,7 +560,7 @@ fn typed_value(ends: &Ends, mut t: usize, out: &mut Vec<(usize, usize)>) {
             _ => return,
         }
     }
-    if t >= limit {
+    if t >= limit.min(c.len()) {
         return;
     }
     let v = skip_ws_escapes(c, t + 1);
@@ -731,7 +743,7 @@ fn long_after_auth_ranges(c: &[char], out: &mut Vec<(usize, usize)>) {
 }
 
 /// Known credential shapes and the word after `Bearer`.
-fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
+fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>, tokens: &mut Vec<(usize, usize)>) {
     let c = ends.c;
     let mut i = 0;
     while i < c.len() {
@@ -751,24 +763,82 @@ fn token_ranges(ends: &Ends, out: &mut Vec<(usize, usize)>) {
                 out.push((s, e));
             }
         }
-        let tail = Tail::new(&run);
-        for (p, _) in run.char_indices() {
-            let prev_alnum = run[..p]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric);
-            let found = if prev_alnum {
-                tail.glued(&run[p..])
-            } else {
-                tail.shaped(&run[p..])
-            };
-            if found {
-                let off = run[..p].chars().count();
-                out.push((start + off, i));
-                break;
-            }
+        run_ranges(&run, start, i, tokens);
+    }
+}
+
+/// Byte positions where a token can start. Only ASCII letters and digits are part of a token:
+/// one before the start makes this the inside of a word (`task-` holds `sk-`).
+fn token_starts(w: &str) -> impl Iterator<Item = usize> + '_ {
+    w.char_indices().map(|(p, _)| p).filter(|&p| {
+        !w[..p]
+            .chars()
+            .next_back()
+            .is_some_and(|x| x.is_ascii_alphanumeric())
+    })
+}
+
+/// Byte position of the first match that hides the rest of the run.
+fn first_match(run: &str) -> Option<usize> {
+    let tail = Tail::new(run);
+    let mut before = None;
+    for (p, x) in run.char_indices() {
+        let w = &run[p..];
+        let found = match before.replace(x) {
+            Some(b) if b.is_ascii_alphanumeric() => tail.glued(w),
+            Some(b) if b.is_alphanumeric() => tail.glued(w) || (tail.shaped(w) && !short_gh(w)),
+            _ => tail.shaped(w),
+        };
+        if found {
+            return Some(p);
         }
     }
+    None
+}
+
+/// The credential shapes in one run of name characters, which covers `start..end` of the text.
+fn run_ranges(run: &str, start: usize, end: usize, out: &mut Vec<(usize, usize)>) {
+    let first = out.len();
+    if let Some(p) = first_match(run) {
+        out.push((start + run[..p].chars().count(), end));
+    }
+    // A body has ASCII only, so such a token also ends at the first other letter or digit.
+    let mut at = start;
+    for part in run.split_inclusive(|x: char| !x.is_ascii()) {
+        // ASCII, so its byte positions are character positions.
+        let piece = part.trim_end_matches(|x: char| !x.is_ascii());
+        let tail = Tail::new(piece);
+        if let Some(p) = token_starts(piece).find(|&p| tail.body_shaped(&piece[p..])) {
+            out.push((at + p, at + piece.len()));
+        }
+        at += part.chars().count();
+    }
+    // A second pass reads what stays before the first marker as a run of its own, where a later
+    // letter no longer stops a shape. Read it that way now; its match joins the same marker.
+    let Some(cut) = out[first..].iter().map(|r| r.0).min() else {
+        return;
+    };
+    let head: String = run.chars().take(cut - start).collect();
+    if let Some(p) = first_match(&head) {
+        let from = start + head[..p].chars().count();
+        for range in out[first..].iter_mut().filter(|r| r.0 == cut) {
+            range.0 = from;
+        }
+    }
+}
+
+const GH_PREFIXES: [&str; 5] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+
+/// Directly after a letter outside ASCII, a `gh?_` prefix counts only with a body that looks like
+/// one, 12 letters and digits in a row, so that names such as "ghr_count_2024" stay.
+fn short_gh(w: &str) -> bool {
+    GH_PREFIXES.iter().any(|p| {
+        w.strip_prefix(p).is_some_and(|b| {
+            !b.as_bytes()
+                .get(..12)
+                .is_some_and(|t| t.iter().all(u8::is_ascii_alphanumeric))
+        })
+    })
 }
 
 /// Facts about a run, shared by all its suffixes so each shape check stays cheap.
@@ -832,8 +902,8 @@ impl Tail {
                     .all(|&x| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'-' | b'.'))
             })
         };
-        // shortcut: a gh?_ or npm_ token with letters or digits stuck to its end stays unmasked;
-        // loosen the exact length only if such text turns up.
+        // shortcut: a gh?_ or npm_ token with ASCII letters or digits stuck to its end stays
+        // unmasked; loosen the exact length only if such text turns up.
         let exact = |p: &str, n: usize| {
             w.strip_prefix(p).is_some_and(|b| {
                 b.as_bytes().get(..n).is_some_and(|t| {
@@ -851,8 +921,9 @@ impl Tail {
                 .is_some_and(|t| {
                     alnum(&t[..22]) && t[22] == b'_' && alnum(&t[23..]) && digit(t)
                 })
-            // shortcut: with a letter outside ASCII later in the run, the digit must be among the
-            // first 20; track where each stretch ends if a longer token needs more.
+            // shortcut: right after an ASCII letter or digit and with a letter outside ASCII later
+            // in the run, the digit must be among the first 20; track where each stretch ends if a
+            // longer token needs more.
             || self.body_secret(w, "glpat-", 20)
             || w.strip_prefix("glpat-")
                 .and_then(|b| b.as_bytes().get(..20))
@@ -871,8 +942,8 @@ impl Tail {
             })
     }
 
-    /// Whether `w`, a suffix of the run, has a known credential shape.
-    fn shaped(&self, w: &str) -> bool {
+    /// Whether `w`, a suffix of the run, has a shape whose body must be all secret characters.
+    fn body_shaped(&self, w: &str) -> bool {
         [
             ("github_pat_", 20),
             ("glpat-", 16),
@@ -892,11 +963,13 @@ impl Tail {
             ]
             .iter()
             .any(|p| self.body_secret(w, p, 10))
+    }
+
+    /// Whether `w`, a suffix of the run, has a known credential shape.
+    fn shaped(&self, w: &str) -> bool {
+        self.body_shaped(w)
             || (w.starts_with("sk-") && at_least(w, 10))
-            || (["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
-                .iter()
-                .any(|p| w.starts_with(p))
-                && at_least(w, 12))
+            || (GH_PREFIXES.iter().any(|p| w.starts_with(p)) && at_least(w, 12))
             || (w.starts_with("AIza") && at_least(w, 20))
             || (["AKIA", "ASIA"].iter().any(|p| w.starts_with(p))
                 && at_least(w, 20)
@@ -940,15 +1013,26 @@ pub fn redact(input: &str) -> String {
 /// [`redact`] for command output: a credentials file name alone does not blank the text.
 pub fn redact_output(input: &str) -> String {
     let c: Vec<char> = input.chars().collect();
-    let ends = Ends::new(&c);
+    let mut ends = Ends::new(&c);
     let mut ranges = Vec::new();
+    let mut tokens = Vec::new();
+    token_ranges(&ends, &mut ranges, &mut tokens);
+    tokens.sort_unstable();
+    tokens.dedup_by(|next, kept| {
+        let overlaps = next.0 < kept.1;
+        if overlaps {
+            kept.1 = kept.1.max(next.1);
+        }
+        overlaps
+    });
+    ranges.extend_from_slice(&tokens);
+    ends.tokens = tokens;
     pem_ranges(&c, &mut ranges);
     assignment_ranges(&ends, &mut ranges);
     go_ranges(&ends, &mut ranges);
     flag_ranges(&ends, &mut ranges);
     userinfo_ranges(&c, &mut ranges);
     short_flag_ranges(&ends, &mut ranges);
-    token_ranges(&ends, &mut ranges);
     long_after_auth_ranges(&c, &mut ranges);
     ranges.sort_unstable();
     let mut out = String::with_capacity(input.len());
@@ -957,9 +1041,11 @@ pub fn redact_output(input: &str) -> String {
         if e <= pos {
             continue;
         }
-        let s = s.max(pos);
-        out.extend(&c[pos..s]);
-        out.push_str(REDACTED);
+        // A range that overlaps the one before goes under the same marker.
+        if s >= pos {
+            out.extend(&c[pos..s]);
+            out.push_str(REDACTED);
+        }
         pos = e;
     }
     out.extend(&c[pos..]);
