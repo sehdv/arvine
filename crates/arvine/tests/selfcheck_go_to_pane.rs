@@ -23,7 +23,7 @@ fn asks(code: &str) -> bool {
 fn every_way_to_a_named_pane_asks_for_it_to_be_in_view() {
     for (file, from, to) in [
         // Leaving full size: header button, shortcut, menu and command search.
-        ("mod.rs", "fntoggle_zoom(", "fncycle_workspace("),
+        ("mod.rs", "fntoggle_zoom(", "fntoggle_palette("),
         ("panels.rs", "PaletteAction::FocusPane(", "fnpalette_row("),
         ("mod.rs", "fnjump_next_unread(", "fntoggle_zen_mode("),
         // The Overview's list.
@@ -47,7 +47,7 @@ fn next_unread_asks_only_when_there_is_an_unread_pane() {
 #[test]
 fn only_leaving_full_size_asks_not_entering_it() {
     assert!(asks(&part("mod.rs", "fntoggle_zoom(", "}else{")));
-    let body = part("mod.rs", "fntoggle_zoom(", "fncycle_workspace(");
+    let body = part("mod.rs", "fntoggle_zoom(", "fntoggle_palette(");
     assert_eq!(
         body.matches("reveal_again").count() + body.matches("canvas_scroll.ask").count(),
         1
