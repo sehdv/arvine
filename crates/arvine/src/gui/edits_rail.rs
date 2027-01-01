@@ -149,7 +149,7 @@ fn file_label(name: &str, status: &FileStatus) -> String {
     }
 }
 
-fn ago(ms: u64) -> String {
+pub(super) fn ago(ms: u64) -> String {
     let then = SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
     let minutes = then.elapsed().unwrap_or_default().as_secs() / 60;
     match minutes {

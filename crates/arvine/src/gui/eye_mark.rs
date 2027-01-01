@@ -9,6 +9,7 @@ use gpui::{
 
 use crate::gui::ArvineView;
 use crate::logo::{blink, look_around, next_move, Eye, BODY, REST};
+use crate::motion::{reduced, starts};
 
 /// Time between two redraws while the eye moves.
 const FRAME: Duration = Duration::from_millis(33);
@@ -171,6 +172,29 @@ impl Pose {
         changed && !inactive
     }
 
+    /// `draw`, but a new mood shows at once when `reduced`, which is asked only
+    /// when the mood would glide.
+    pub fn settle(
+        &mut self,
+        eye: Eye,
+        mood: Eye,
+        inactive: bool,
+        now: Instant,
+        reduced: impl FnOnce() -> bool,
+    ) -> bool {
+        let still = inactive || (self.mood.unwrap_or(STILL) != mood && reduced());
+        self.draw(eye, mood, still, now)
+    }
+
+    /// `turn`, or when `reduced` no glide: the next `draw` shows the end at once.
+    pub fn turn_unless(&mut self, eye: Eye, mood: Eye, now: Instant, reduced: bool) {
+        if reduced {
+            self.glide = None;
+        } else {
+            self.turn(eye, mood, now);
+        }
+    }
+
     /// Makes the eye glide from where it is on screen to `eye` in `mood`.
     pub fn turn(&mut self, eye: Eye, mood: Eye, now: Instant) {
         // `eye` plus `mood`, not clamped: `drawn` clamps them with the glide, so a
@@ -236,7 +260,10 @@ impl ArvineView {
         if self.eye.inactive || self.eye.playing != Playing::Rest {
             return;
         }
-        self.play_eye(Playing::LookAround, cx);
+        let Some(next) = starts(Playing::LookAround, reduced()) else {
+            return;
+        };
+        self.play_eye(next, cx);
         // Shows the start at once.
         cx.notify();
     }
@@ -254,13 +281,24 @@ impl ArvineView {
         let Some(next) = after_click(self.eye.playing) else {
             return;
         };
+        let reduced = reduced();
         if self.eye.playing == Playing::LookAround {
             let mood = mood(self.zoomed_pane.is_some(), self.zen_mode);
             let rests = shifted(REST, self.eye.shift);
             // The blink's redraws outlast the glide, so it needs none of its own.
-            self.eye.pose.turn(rests, mood, Instant::now());
+            self.eye
+                .pose
+                .turn_unless(rests, mood, Instant::now(), reduced);
         }
-        self.play_eye(next, cx);
+        match starts(next, reduced) {
+            Some(next) => self.play_eye(next, cx),
+            // Ends what began before animations were switched off.
+            None => {
+                self.eye.playing = Playing::Rest;
+                // The glide task stays: a glide still running needs its redraws.
+                self.eye.task = None;
+            }
+        }
         cx.notify();
     }
 
@@ -278,8 +316,13 @@ impl ArvineView {
         let mood = mood(self.zoomed_pane.is_some(), self.zen_mode);
         let eye = step(self.eye.playing, self.eye.elapsed()).0;
         let eye = shifted(eye, self.eye.shift);
-        self.eye.pose.turn(eye, mood, Instant::now());
-        self.eye_glide(cx);
+        let reduced = reduced();
+        self.eye
+            .pose
+            .turn_unless(eye, mood, Instant::now(), reduced);
+        if !reduced {
+            self.eye_glide(cx);
+        }
         cx.notify();
     }
 
@@ -305,7 +348,7 @@ impl ArvineView {
         if self
             .eye
             .pose
-            .draw(eye, mood, self.eye.inactive, Instant::now())
+            .settle(eye, mood, self.eye.inactive, Instant::now(), reduced)
         {
             self.eye_glide(cx);
         }

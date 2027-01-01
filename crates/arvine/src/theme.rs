@@ -141,6 +141,12 @@ const TEXT_PRIMARY_HEX: u32 = 0xf2f2f2;
 const TEXT_SECONDARY_HEX: u32 = 0xb8b8b8;
 const TEXT_MUTED_HEX: u32 = 0x808080;
 
+// How strongly the text of a pane without the focus is drawn.
+const DARK_IDLE_OPACITY: f32 = 0.65;
+/// Keeps 2.5:1 for text on the pane's own color that is at the 3:1 of [`Theme::readable`], but
+/// text on cells a program colored can fall below it.
+const LIGHT_IDLE_OPACITY: f32 = 0.87;
+
 // Semantic accents (used strictly for notifications & git diff lines).
 const NOTIFY_HEX: u32 = 0xe5e5e5;
 
@@ -450,6 +456,10 @@ impl Theme {
         with_alpha(self.pick(0xfbbf24, 0xb45309), 0xff)
     }
 
+    pub fn ring_failed(&self) -> Rgba {
+        with_alpha(self.pick(0xf87171, 0xbe123c), 0xff)
+    }
+
     pub fn ring_review(&self) -> Rgba {
         with_alpha(self.pick(0xc084fc, 0x7e22ce), 0xff)
     }
@@ -492,6 +502,15 @@ impl Theme {
             dark
         } else {
             pale
+        }
+    }
+
+    /// Opacity of the terminal text in a pane that [`pane_dimmed`] picks.
+    pub fn idle_opacity(&self) -> f32 {
+        if self.light {
+            LIGHT_IDLE_OPACITY
+        } else {
+            DARK_IDLE_OPACITY
         }
     }
 
@@ -538,6 +557,13 @@ impl Theme {
             ("text_muted", TEXT_MUTED_HEX),
         ]
     }
+}
+
+/// Whether a pane's terminal is drawn weaker, so the pane that takes the keys stands out.
+/// Not while typing goes to all panes (`sync`) or while the pane asks for the user.
+/// A single or zoomed pane always has the focus.
+pub fn pane_dimmed(focused: bool, sync: bool, has_notif: bool) -> bool {
+    !focused && !sync && !has_notif
 }
 
 /// Dark-mode accent; the UI uses [`Theme::warm_orange`].
@@ -781,6 +807,7 @@ mod tests {
             let t = themed(appearance);
             let rings = [
                 t.ring_needs_input(),
+                t.ring_failed(),
                 t.ring_review(),
                 t.ring_finished(),
                 t.ring_working(),

@@ -1,50 +1,16 @@
-use std::time::Duration;
-
 use arvine_mux::flatten_line;
-use arvine_mux::workspace::{Workspace, WorkspaceId};
+use arvine_mux::workspace::{SplitAxis, Workspace};
 use gpui::{
-    canvas, div, point, prelude::*, px, turns, Context, Div, MouseButton, MouseDownEvent,
-    PathBuilder, Transformation, Window,
+    canvas, div, point, prelude::*, px, turns, Context, Modifiers, MouseButton, PathBuilder,
+    Transformation, Window,
 };
 
 use super::sheen::sheen;
-use crate::gui::canvas::agent_breakdown;
-use crate::gui::tooltips::tip;
-use crate::gui::{feed_view, icons, ArvineView, MENUBAR_PX, SIDEBAR_COMPACT_W_PX, STATUS_BAR_PX};
+use crate::gui::file_search::{name_and_line, Group};
+use crate::gui::{feed_view, icons, overview, ArvineView};
 use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 use crate::terminal_input::AppShortcut;
 use crate::theme::{Radius, Space, Theme};
-
-/// How long the pointer stays over the collapsed strip before the sidebar opens.
-const HOVER_REST: Duration = Duration::from_millis(300);
-
-#[derive(Debug, PartialEq)]
-enum HoverStep {
-    Keep,
-    Start,
-    Cancel,
-    Close,
-}
-
-/// `over` means the strip while the sidebar is shut and all of it once open.
-fn hover_step(open: bool, waiting: bool, over: bool, allowed: bool) -> HoverStep {
-    match (open, over && allowed) {
-        (true, false) => HoverStep::Close,
-        (false, true) if !waiting => HoverStep::Start,
-        (false, false) if waiting => HoverStep::Cancel,
-        _ => HoverStep::Keep,
-    }
-}
-
-/// Whether `y` is between the menu bar and the status bar.
-pub(super) fn in_band(y: f32, viewport_h: f32) -> bool {
-    y >= MENUBAR_PX && y <= viewport_h - STATUS_BAR_PX
-}
-
-/// Whether the pointer is over the strip of the shut sidebar.
-fn over_strip(x: f32, y: f32, viewport_h: f32) -> bool {
-    in_band(y, viewport_h) && (0.0..=SIDEBAR_COMPACT_W_PX).contains(&x)
-}
 
 /// Detailed layered-glass vector icon for the bottom-bar View settings button.
 pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement {
@@ -101,79 +67,30 @@ pub(super) fn render_layered_glass_icon(t: Theme, size: f32) -> gpui::AnyElement
     .into_any_element()
 }
 
-/// Two-letter uppercase monogram derived from a workspace name (e.g. "hyperglass-gpui" -> "HG").
-pub(super) fn workspace_initials(name: &str) -> String {
-    let words: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut out = String::with_capacity(2);
-    if words.len() >= 2 {
-        if let Some(c) = words[0].chars().next() {
-            out.push(c.to_ascii_uppercase());
-        }
-        if let Some(c) = words[1].chars().next() {
-            out.push(c.to_ascii_uppercase());
-        }
-    } else if let Some(first) = words.first() {
-        for c in first.chars().take(2) {
-            out.push(c.to_ascii_uppercase());
-        }
-    }
-    if out.is_empty() {
-        "WS".to_string()
-    } else {
-        out
-    }
-}
-
-/// The sidebar card shared by workspace rows and the Code Peek entry.
-pub(super) fn sidebar_card(t: Theme, lit: bool) -> Div {
-    div()
-        .h(px(42.))
-        .flex_shrink_0()
-        .px(Space::sm())
-        .gap(Space::sm())
-        .rounded(Radius::md())
-        .border_1()
-        .border_color(gpui::transparent_black())
-        .when(lit, |el| el.bg(t.bg_card_active()))
-        .hover(|s| s.bg(t.bg_card_active()))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .text_xs()
-        .text_color(t.text_primary())
-}
-
-fn workspaces_label(count: usize) -> String {
-    format!("Workspaces\u{2002}{count}")
-}
-
-/// The 24px logo tile on a sidebar card.
-pub(super) fn sidebar_tile(t: Theme) -> Div {
-    div()
-        .size(px(24.))
-        .flex_shrink_0()
-        .rounded(Radius::sm())
-        .bg(t.bg_card_active())
-        .flex()
-        .items_center()
-        .justify_center()
-}
-
-/// The heading above a palette row: it opens a group, and only while nothing is searched.
-fn palette_heading(
+/// The heading above a palette row: it opens a group, and except for files only while nothing
+/// is searched.
+pub(super) fn palette_heading(
     query: &str,
     previous: Option<&PaletteAction>,
     action: &PaletteAction,
 ) -> Option<&'static str> {
-    let group = |action: &PaletteAction| match action {
-        PaletteAction::FocusWorkspace(_) | PaletteAction::FocusPane(..) => "Workspaces and panes",
-        _ => "Commands",
-    };
-    let heading = group(action);
-    (query.is_empty() && previous.map(group) != Some(heading)).then_some(heading)
+    let heading = Group::of(action);
+    let headed = query.is_empty() || heading == Group::Files;
+    (headed && previous.map(Group::of) != Some(heading)).then_some(heading.label())
+}
+
+/// Which way Tab steps the groups of command search, `true` for back; none with Ctrl or Alt.
+fn chip_step(control: bool, alt: bool, shift: bool) -> Option<bool> {
+    (!control && !alt).then_some(shift)
+}
+
+/// What command search says when its list is empty.
+fn empty_text(group: Group, query: &str) -> &'static str {
+    if group == Group::Files && name_and_line(query).is_none() {
+        "Type at least two letters of a file name"
+    } else {
+        "No matching commands, tabs, panes, or files"
+    }
 }
 
 fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
@@ -195,6 +112,8 @@ fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
         PaletteAction::ClosePane => icons::CLOSE,
         PaletteAction::FocusWorkspace(_) => icons::SIDEBAR,
         PaletteAction::FocusPane(..) => icons::SOLID,
+        // A file's row draws the icon of its type instead.
+        PaletteAction::OpenFile { .. } => icons::FILE_TEXT,
     };
     let glyph = icons::icon(path, 15., color);
     if *action == PaletteAction::ScrollBottom {
@@ -205,13 +124,127 @@ fn palette_icon(action: &PaletteAction, color: gpui::Rgba) -> gpui::Svg {
 }
 
 impl ArvineView {
+    pub(super) fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_palette = false;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.file_search.close();
+        match action {
+            PaletteAction::NewWorkspace => self.spawn_new_workspace(window, cx),
+            PaletteAction::NewWorktree => self.spawn_worktree_workspace(window, cx),
+            PaletteAction::SplitRight => self.split_active(SplitAxis::Horizontal, window, cx),
+            PaletteAction::SplitDown => self.split_active(SplitAxis::Vertical, window, cx),
+            PaletteAction::ClosePane => self.run_shortcut(AppShortcut::ClosePane, window, cx),
+            PaletteAction::CodePeek => self.open_peek(cx),
+            PaletteAction::ToggleBarn => {
+                self.open_overview_section(overview::Section::Barn, cx);
+            }
+            PaletteAction::ToggleDiff => {
+                self.open_overview_page(overview::OverviewPage::Diff, cx);
+            }
+            PaletteAction::ToggleGlass => self.toggle_frosted(window, cx),
+            PaletteAction::ToggleSync => {
+                self.sync_input = !self.sync_input;
+                cx.notify();
+            }
+            PaletteAction::ToggleZoom => self.toggle_zoom(cx),
+            PaletteAction::ToggleZen => {
+                self.toggle_zen_mode();
+                cx.notify();
+            }
+            PaletteAction::NextUnread => self.jump_next_unread(window, cx),
+            PaletteAction::CopyBuffer => self.run_shortcut(AppShortcut::CopyBuffer, window, cx),
+            PaletteAction::ScrollBottom => self.scroll_active_pty(false, usize::MAX, cx),
+            PaletteAction::FocusWorkspace(ws_id) => {
+                self.wiring.tab.leave();
+                let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = mgr.select_workspace(ws_id);
+                drop(mgr);
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+            PaletteAction::OpenFile { root, path, line } => {
+                self.open_file_page(root, path, line, cx);
+            }
+            PaletteAction::FocusPane(ws_id, pane_id) => {
+                self.wiring.tab.leave();
+                let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = mgr.focus_pane(ws_id, pane_id);
+                drop(mgr);
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+        }
+    }
+
     /// The highlighted row of command search: the stored one, limited to what matches now.
     pub(super) fn palette_row(&self) -> usize {
         let mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
         let open: Vec<_> = mgr.workspaces().into_iter().cloned().collect();
-        let all = build_palette_entries(&open);
+        let all = self
+            .file_search
+            .with_files(build_palette_entries(&open), &self.palette_query);
         let count = filter_palette(&all, &self.palette_query).len();
         self.palette_selected.min(count.saturating_sub(1))
+    }
+
+    /// Tab in command search: the next group, or the previous one with Shift.
+    pub(super) fn tab_palette_group(&mut self, keys: Modifiers, cx: &mut Context<Self>) {
+        if let Some(back) = chip_step(keys.control, keys.alt, keys.shift) {
+            self.file_search.step(back);
+            self.show_palette_group(cx);
+        }
+    }
+
+    /// Marks the first row of the group just chosen.
+    fn show_palette_group(&mut self, cx: &mut Context<Self>) {
+        self.select_palette(0);
+        cx.notify();
+    }
+
+    /// One chip for each group. A narrow window cuts the row.
+    fn render_palette_chips(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let t = self.theme;
+        div()
+            .flex_shrink_0()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .gap(Space::xs())
+            .px(px(8.))
+            .pt(px(8.))
+            .children(Group::EACH.into_iter().map(|group| {
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(Radius::md())
+                    .text_size(px(11.))
+                    .cursor_pointer()
+                    .map(|el| {
+                        if group == self.file_search.group() {
+                            el.bg(t.bg_card_active()).text_color(t.text_primary())
+                        } else {
+                            el.text_color(t.text_muted()).hover(|s| s.bg(t.bg_card()))
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.file_search.choose(group);
+                            this.show_palette_group(cx);
+                        }),
+                    )
+                    .child(group.label())
+            }))
     }
 
     pub(super) fn render_palette_overlay(
@@ -220,13 +253,15 @@ impl ArvineView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.theme;
-        let all = build_palette_entries(workspaces);
+        let all = self
+            .file_search
+            .with_files(build_palette_entries(workspaces), &self.palette_query);
         let filtered = filter_palette(&all, &self.palette_query);
         let total_matches = filtered.len();
         let matches: Vec<_> = filtered.into_iter().cloned().collect();
         let selected = self.palette_selected.min(matches.len().saturating_sub(1));
         let query_display = if self.palette_query.is_empty() {
-            "Type a command, workspace, or pane...".to_string()
+            "Type a command, tab, or pane...".to_string()
         } else {
             format!("{}█", self.palette_query)
         };
@@ -253,6 +288,7 @@ impl ArvineView {
                 cx.listener(|this, _, _, cx| {
                     this.show_palette = false;
                     this.palette_query.clear();
+                    this.file_search.close();
                     cx.notify();
                 }),
             )
@@ -343,6 +379,7 @@ impl ArvineView {
                                     ),
                             ),
                     )
+                    .child(self.render_palette_chips(cx))
                     .child(
                         div()
                             .id("palette-list")
@@ -361,7 +398,10 @@ impl ArvineView {
                                         .justify_center()
                                         .text_xs()
                                         .text_color(t.text_muted())
-                                        .child("No matching commands, workspaces, or panes"),
+                                        .child(empty_text(
+                                            self.file_search.group(),
+                                            &self.palette_query,
+                                        )),
                                 )
                             })
                             .children(matches.into_iter().enumerate().map(|(idx, entry)| {
@@ -390,7 +430,12 @@ impl ArvineView {
                                     .flex_row()
                                     .items_center()
                                     .gap(Space::sm())
-                                    .child(palette_icon(&entry.action, t.icon()))
+                                    .child(match &entry.action {
+                                        PaletteAction::OpenFile { path, .. } => {
+                                            icons::file_icon(t, path).into_any_element()
+                                        }
+                                        action => palette_icon(action, t.icon()).into_any_element(),
+                                    })
                                     .child(
                                         div()
                                             .min_w(px(0.))
@@ -527,9 +572,11 @@ impl ArvineView {
                         .flex_col()
                         .gap(Space::xs())
                         .child(div().text_color(t.text_primary()).child("Nothing here yet"))
-                        .child(div().text_color(t.text_muted()).child(
-                            "Agent tool hooks and workspace activity appear here automatically.",
-                        ))
+                        .child(
+                            div().text_color(t.text_muted()).child(
+                                "Agent tool hooks and tab activity appear here automatically.",
+                            ),
+                        )
                         .child(
                             div()
                                 .mt(px(2.))
@@ -548,317 +595,11 @@ impl ArvineView {
             .children(feed_section)
             .into_any_element()
     }
-
-    pub(super) fn render_sidebar(
-        &self,
-        workspaces: &[Workspace],
-        active_ws_id: Option<WorkspaceId>,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let t = self.theme;
-        let in_review = self.workspaces_in_review();
-        div()
-            .w(px(236.))
-            .flex_shrink_0()
-            .h_full()
-            .bg(t.bg_sidebar())
-            .border_r_1()
-            .border_color(t.border())
-            .flex()
-            .flex_col()
-            .p(Space::sm())
-            .gap(Space::xs())
-            .child(sheen(px(0.), t.light))
-            .child(
-                div()
-                    .px(Space::xs())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(t.text_muted())
-                    .child(workspaces_label(workspaces.len()))
-                    .child(
-                        div()
-                            .id("ws-new")
-                            .px(Space::xs())
-                            .rounded(Radius::sm())
-                            .text_color(t.text_primary())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.bg_card_active()))
-                            .tooltip(tip(
-                                t,
-                                crate::shortcuts::tip(
-                                    "New workspace",
-                                    Some(AppShortcut::NewWorkspace),
-                                ),
-                            ))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.spawn_new_workspace(window, cx)
-                                }),
-                            )
-                            .child(icons::icon(icons::PLUS, 12., t.icon())),
-                    ),
-            )
-            .child(
-                div()
-                    .id("sidebar-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(Space::xs())
-                    .children(workspaces.iter().map(|ws| {
-                        let ws_id = ws.id;
-                        let ws_name = ws.name.clone();
-                        let is_active = Some(ws_id) == active_ws_id;
-                        let status = self.status_of(ws, &in_review);
-                        let logo_tip = match status.label() {
-                            Some(state) => format!("{} · {state}", ws.name),
-                            None => ws.name.clone(),
-                        };
-                        let editing = matches!(&self.rename_edit, Some(e) if e.ws == ws_id);
-                        let label = self.sidebar_label(ws_id, &ws.name);
-                        sidebar_card(t, is_active)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    let mut mgr =
-                                        this.manager.lock().unwrap_or_else(|e| e.into_inner());
-                                    let _ = mgr.select_workspace(ws_id);
-                                    drop(mgr);
-                                    this.wiring.tab.leave();
-                                    this.rename_edit = None;
-                                    if ev.click_count >= 2 {
-                                        this.begin_rename(ws_id, &ws_name);
-                                    }
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .child(
-                                        self.ring(
-                                            status,
-                                            sidebar_tile(t)
-                                                .font_family("Consolas")
-                                                .text_size(px(10.))
-                                                .text_color(t.text_secondary())
-                                                .child(workspace_initials(&ws.name)),
-                                        )
-                                        .id(("ws-logo", ws_id))
-                                        .tooltip(tip(t, logo_tip)),
-                                    )
-                                    .child(div().flex_1().min_w(px(0.)).map(|el| {
-                                        if editing {
-                                            // Right-aligned overflow keeps the caret in view.
-                                            el.flex()
-                                                .justify_end()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .child(div().flex_shrink_0().mr_auto().child(label))
-                                        } else {
-                                            el.truncate().child(label)
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id(("ws-close", ws_id))
-                                    .flex_shrink_0()
-                                    .px(px(3.))
-                                    .text_color(t.text_muted())
-                                    .cursor_pointer()
-                                    .tooltip(tip(t, "Close workspace".to_string()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.close_workspace_by_id(ws_id, window, cx);
-                                        }),
-                                    )
-                                    .child(icons::icon(icons::CLOSE, 12., t.icon())),
-                            )
-                    }))
-                    .children(self.render_peek_entry(false, cx)),
-            )
-            .into_any_element()
-    }
-
-    fn may_hover_open(&self) -> bool {
-        !self.zen_mode
-            && !self.show_sidebar
-            && !self.show_view_settings
-            && !self.show_menu
-            && !self.show_palette
-            && !self.dragging_opacity
-    }
-
-    /// Opens the sidebar after a rest over the strip and closes it at once.
-    pub(super) fn hover_sidebar(
-        &mut self,
-        over: bool,
-        held: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // A held button (a drag) never opens it but leaves an open one alone.
-        let allowed = self.may_hover_open() && (self.sidebar_hover || !held);
-        let waiting = self.sidebar_rest.is_some();
-        match hover_step(self.sidebar_hover, waiting, over, allowed) {
-            HoverStep::Keep => {}
-            HoverStep::Cancel => self.sidebar_rest = None,
-            HoverStep::Close => {
-                self.sidebar_hover = false;
-                cx.notify();
-            }
-            HoverStep::Start => {
-                self.sidebar_rest = Some(cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(HOVER_REST).await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.sidebar_rest = None;
-                        // A keyboard overlay, leaving the window or a jump onto
-                        // a floating panel sends no move.
-                        let at = window.mouse_position();
-                        let height = f32::from(window.viewport_size().height);
-                        if window.is_window_hovered()
-                            && this.may_hover_open()
-                            && over_strip(f32::from(at.x), f32::from(at.y), height)
-                        {
-                            this.sidebar_hover = true;
-                            cx.notify();
-                        }
-                    });
-                }));
-            }
-        }
-    }
-
-    pub(super) fn render_compact_sidebar(
-        &self,
-        workspaces: &[Workspace],
-        active_ws_id: Option<WorkspaceId>,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let t = self.theme;
-        let in_review = self.workspaces_in_review();
-        div()
-            .w(px(48.))
-            .flex_shrink_0()
-            .h_full()
-            .bg(t.bg_sidebar())
-            .border_r_1()
-            .border_color(t.border())
-            .flex()
-            .flex_col()
-            .items_center()
-            .py(Space::sm())
-            .gap(Space::xs())
-            // A press waits again from its release, so the icon stays under it.
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.sidebar_rest = None))
-            .capture_any_mouse_up(
-                cx.listener(|this, _, window, cx| this.hover_sidebar(true, false, window, cx)),
-            )
-            .child(sheen(px(0.), t.light))
-            .child(
-                div()
-                    .id("compact-sidebar-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.))
-                    .children(workspaces.iter().map(|ws| {
-                        let ws_id = ws.id;
-                        let is_active = Some(ws_id) == active_ws_id;
-                        let status = self.status_of(ws, &in_review);
-                        let initials = workspace_initials(&ws.name);
-                        let branch = ws
-                            .git
-                            .as_ref()
-                            .and_then(|g| g.branch.clone())
-                            .or_else(|| ws.worktree_branch.clone());
-                        let mut tip_text = ws.name.clone();
-                        if let Some(b) = branch {
-                            tip_text.push_str(&format!(" · {b}"));
-                        }
-                        if let Some(g) = ws.git.as_ref() {
-                            if g.insertions > 0 || g.deletions > 0 {
-                                tip_text
-                                    .push_str(&format!(" (+{} -{})", g.insertions, g.deletions));
-                            }
-                        }
-                        if let Some(agents) = agent_breakdown(ws) {
-                            tip_text.push_str(&format!(" · {agents}"));
-                        }
-                        if let Some(state) = status.label() {
-                            tip_text.push_str(&format!(" · {state}"));
-                        }
-
-                        let tile = div()
-                            .id(("ws-compact", ws_id))
-                            .size(px(32.))
-                            .flex_shrink_0()
-                            .rounded(Radius::sm())
-                            .bg(if is_active {
-                                t.bg_card_active()
-                            } else {
-                                t.bg_card()
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family("Consolas")
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if is_active {
-                                t.text_primary()
-                            } else {
-                                t.text_secondary()
-                            })
-                            .cursor_pointer()
-                            .tooltip(tip(t, tip_text))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    let mut mgr =
-                                        this.manager.lock().unwrap_or_else(|e| e.into_inner());
-                                    let _ = mgr.select_workspace(ws_id);
-                                    drop(mgr);
-                                    this.wiring.tab.leave();
-                                    this.rename_edit = None;
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(initials);
-                        self.ring(status, tile)
-                    }))
-                    .children(self.render_peek_entry(true, cx)),
-            )
-            .into_any_element()
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        hover_step, in_band, over_strip, palette_heading, workspace_initials, workspaces_label,
-        HoverStep,
-    };
+    use super::palette_heading;
     use crate::palette::{build_palette_entries, filter_palette, PaletteAction};
 
     #[test]
@@ -871,7 +612,7 @@ mod tests {
             for query in ["", " ", "pane", "Switch", "zzzz"] {
                 let shown = filter_palette(&entries, query);
                 let first_target = shown.iter().position(|e| {
-                    e.title.starts_with("Switch Workspace") || e.title.starts_with("Focus Pane")
+                    e.title.starts_with("Switch Tab") || e.title.starts_with("Focus Pane")
                 });
                 let mut previous = None;
                 let got: Vec<_> = shown
@@ -885,9 +626,7 @@ mod tests {
                 let mut want = Vec::new();
                 if query.is_empty() {
                     want.push(("Commands", shown[0].title.as_str()));
-                    want.extend(
-                        first_target.map(|i| ("Workspaces and panes", shown[i].title.as_str())),
-                    );
+                    want.extend(first_target.map(|i| ("Tabs and panes", shown[i].title.as_str())));
                 }
                 assert_eq!(got, want, "{workspaces} workspaces, query {query:?}");
             }
@@ -920,7 +659,7 @@ mod tests {
         let workspace = PaletteAction::FocusWorkspace(1);
         let pane = PaletteAction::FocusPane(1, 2);
         let (new, close) = (PaletteAction::NewWorkspace, PaletteAction::ClosePane);
-        let (cmds, targets) = (Some("Commands"), Some("Workspaces and panes"));
+        let (cmds, targets) = (Some("Commands"), Some("Tabs and panes"));
         for (previous, action, heading) in [
             (None, &new, cmds),
             (Some(&new), &close, None),
@@ -948,173 +687,8 @@ mod tests {
             previous = Some(&entry.action);
         }
     }
-
-    #[test]
-    fn the_sidebar_waits_before_it_opens_and_closes_at_once() {
-        use HoverStep::{Cancel, Close, Keep, Start};
-        // open, waiting, over, allowed
-        for (state, want, case) in [
-            ([false, false, true, true], Start, "enter the strip"),
-            ([false, true, true, true], Keep, "move within the strip"),
-            ([false, true, false, true], Cancel, "leave early"),
-            (
-                [false, true, true, false],
-                Cancel,
-                "overlay, zen or a held button",
-            ),
-            ([false, false, false, true], Keep, "at rest elsewhere"),
-            (
-                [false, false, true, false],
-                Keep,
-                "not allowed over the strip",
-            ),
-            ([false, false, false, false], Keep, "not allowed elsewhere"),
-            (
-                [false, true, false, false],
-                Cancel,
-                "leave as an overlay opens",
-            ),
-            (
-                [true, false, true, true],
-                Keep,
-                "move within the open sidebar",
-            ),
-            ([true, false, false, true], Close, "leave the open sidebar"),
-            (
-                [true, false, true, false],
-                Close,
-                "overlay over the open sidebar",
-            ),
-            ([true, false, false, false], Close, "leave under an overlay"),
-        ] {
-            let [open, waiting, over, allowed] = state;
-            assert_eq!(hover_step(open, waiting, over, allowed), want, "{case}");
-        }
-    }
-
-    #[test]
-    fn only_a_pointer_over_the_closed_strip_is_over_it() {
-        // x, y, viewport height
-        for (at, want, case) in [
-            ([24.0, 400.0, 800.0], true, "middle"),
-            ([900.0, 400.0, 800.0], false, "jumped to the Overview"),
-            ([0.0, 400.0, 800.0], true, "left edge"),
-            ([48.0, 400.0, 800.0], true, "right edge"),
-            ([48.5, 400.0, 800.0], false, "past the right edge"),
-            ([-1.0, 400.0, 800.0], false, "left of the window"),
-            ([24.0, 36.0, 800.0], true, "top edge"),
-            ([24.0, 35.5, 800.0], false, "menu bar"),
-            ([24.0, 768.0, 800.0], true, "bottom edge"),
-            ([24.0, 768.5, 800.0], false, "status bar"),
-            ([24.0, 500.0, 400.0], false, "below a short window"),
-            ([24.0, 900.0, 1000.0], true, "low in a tall window"),
-        ] {
-            let [x, y, height] = at;
-            assert_eq!(over_strip(x, y, height), want, "{case}");
-        }
-    }
-
-    // Edges, both sides of them and broken values.
-    const YS: [f32; 16] = [
-        f32::NEG_INFINITY,
-        -1.,
-        0.,
-        35.5,
-        36.,
-        36.5,
-        368.,
-        368.5,
-        400.,
-        767.5,
-        768.,
-        768.5,
-        968.,
-        968.5,
-        f32::INFINITY,
-        f32::NAN,
-    ];
-    const HEIGHTS: [f32; 11] = [
-        -5.,
-        0.,
-        32.,
-        67.,
-        68.,
-        400.,
-        800.,
-        1000.,
-        2160.,
-        f32::INFINITY,
-        f32::NAN,
-    ];
-
-    /// The band the root handler had: a 36 px menu bar and a 32 px status bar.
-    fn old_band(y: f32, height: f32) -> bool {
-        (36. ..=height - 32.).contains(&y)
-    }
-
-    #[test]
-    fn the_band_ends_at_the_bars() {
-        let mut cases = 0;
-        for height in HEIGHTS {
-            for y in YS {
-                assert_eq!(in_band(y, height), old_band(y, height), "{y}, {height}");
-                cases += 1;
-            }
-        }
-        assert_eq!(cases, 16 * 11);
-    }
-
-    #[test]
-    fn the_strip_ends_at_the_bars_and_its_width() {
-        const N: f32 = f32::NAN;
-        const I: f32 = f32::INFINITY;
-        let xs = [
-            -I, -1e9, -48., -0.5, -0., 0., 0.5, 24., 47.5, 48., 48.5, 236., 900., 1e9, I, N,
-        ];
-        let mut cases = 0;
-        for height in HEIGHTS {
-            for y in YS {
-                for x in xs {
-                    let strip = old_band(y, height) && (0. ..=48.).contains(&x);
-                    assert_eq!(over_strip(x, y, height), strip, "{x}, {y}, {height}");
-                    cases += 1;
-                }
-            }
-        }
-        assert_eq!(cases, 16 * 16 * 11);
-    }
-
-    #[test]
-    fn every_hover_state_obeys_the_rules() {
-        for bits in 0..16u8 {
-            let [open, waiting, over, allowed] = [1, 2, 4, 8].map(|bit| bits & bit != 0);
-            let step = hover_step(open, waiting, over, allowed);
-            let here = over && allowed;
-            let want_close = open && !here;
-            let want_start = !open && here && !waiting;
-            let want_cancel = !open && !here && waiting;
-            assert_eq!(step == HoverStep::Close, want_close, "{bits:04b}");
-            assert_eq!(step == HoverStep::Start, want_start, "{bits:04b}");
-            assert_eq!(step == HoverStep::Cancel, want_cancel, "{bits:04b}");
-        }
-    }
-
-    #[test]
-    fn workspaces_label_shows_the_count() {
-        for count in [0, 1, 12] {
-            assert_eq!(
-                workspaces_label(count),
-                format!("Workspaces\u{2002}{count}")
-            );
-        }
-    }
-
-    #[test]
-    fn workspace_initials_derives_two_letter_monograms() {
-        assert_eq!(workspace_initials("hyperglass-gpui"), "HG");
-        assert_eq!(workspace_initials("arvine"), "AR");
-        assert_eq!(workspace_initials("workspace-2"), "W2");
-        assert_eq!(workspace_initials("api_worker/main"), "AW");
-        assert_eq!(workspace_initials("---"), "WS");
-    }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/selfcheck_search_chips.rs"]
+mod chip_tests;

@@ -10,6 +10,7 @@ use arvine_mux::git::list_worktrees;
 use arvine_mux::workspace::{Workspace, WorkspaceId};
 use gpui::{div, prelude::*, px, AnyView, App, Context, KeyDownEvent, MouseButton, Window};
 
+use super::closing;
 use super::code_peek::{self, run_job, Action, CodePeekState, Done, Job, PeekTab};
 use super::diff_view::{DiffLineKind, ParsedDiffLine};
 use super::edits::{Edits, Opened, PeekView};
@@ -19,6 +20,7 @@ use super::pane_io::GuiPaneIo;
 use super::pr_list::PrList;
 use super::ArvineView;
 use crate::edit_review::Message;
+use crate::session::Saver;
 use crate::theme::{Radius, Space, Theme, UiPrefs};
 
 pub(super) struct Wiring {
@@ -26,8 +28,13 @@ pub(super) struct Wiring {
     pub tab: PeekTab,
     pub edits: Edits,
     pub pr_list: PrList,
+    /// The open question before closing.
+    pub close_ask: Option<closing::Ask>,
+    /// The latest reopening of a closed tab; it waits for the ones before it.
+    pub reopening: Option<gpui::Task<()>>,
     /// Reviews already announced.
     seen_reviews: HashSet<u64>,
+    pub saver: Saver,
 }
 
 impl Wiring {
@@ -37,7 +44,10 @@ impl Wiring {
             tab: PeekTab::default(),
             edits: Edits::new(home, prefs),
             pr_list: PrList::default(),
+            close_ask: None,
+            reopening: None,
             seen_reviews: HashSet::new(),
+            saver: Saver::default(),
         }
     }
 
@@ -254,6 +264,10 @@ impl ArvineView {
                 mgr.review(id).is_some()
             });
         let (reason, typing) = (state.reason.is_some(), state.typing());
+        // First: the commit field has the keys only after a later click than the inputs below.
+        if self.message_key(event, cx) {
+            return true;
+        }
         let (view, elsewhere) = (self.wiring.edits.view, self.typing_elsewhere(event));
         if !peek_takes(reason, typing, view, held_shown, elsewhere) {
             return self.edits_key(event, cx);

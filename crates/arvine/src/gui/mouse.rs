@@ -273,9 +273,12 @@ impl ArvineView {
                 .and_then(|id| mgr.workspace(id))
                 .map(|w| w.active_pane)
         };
+        // An open find bar keeps the focus on its pane until a click or a command moves it.
         if active.is_some_and(|a| {
-            crate::hover::should_hover_focus(a, pid, self.is_dragging(), selecting)
+            self.find_bar.is_none()
+                && crate::hover::should_hover_focus(a, pid, self.is_dragging(), selecting)
         }) {
+            self.canvas_scroll.hovered = Some(pid);
             self.focus_pane_by_id(pid);
             cx.notify();
         }
@@ -320,7 +323,11 @@ impl ArvineView {
         let item = cx.read_from_clipboard();
         if let Some(text) = item.as_ref().and_then(|i| i.text()) {
             self.mouse.selection = None;
-            self.write_active_pty_each(|s| crate::paste::paste_bytes(&text, s.bracketed_paste()));
+            if !self.ask_before_paste(&text, cx) {
+                self.write_active_pty_each(|s| {
+                    crate::paste::paste_bytes(&text, s.bracketed_paste())
+                });
+            }
         } else if let Some(image) = item.and_then(|i| {
             i.into_entries().find_map(|e| match e {
                 gpui::ClipboardEntry::Image(image) => Some(image),
@@ -359,14 +366,22 @@ impl ArvineView {
         }
     }
 
+    pub(super) fn context_menu_open(&self) -> bool {
+        self.mouse.context_menu.is_some()
+    }
+
     /// Esc closes the context menu first; true when it did.
     pub(super) fn escape_closes_menu(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         if self.mouse.context_menu.is_none() || !ev.keystroke.key.eq_ignore_ascii_case("escape") {
             return false;
         }
-        self.mouse.context_menu = None;
+        self.close_context_menu();
         cx.notify();
         true
+    }
+
+    pub(super) fn close_context_menu(&mut self) {
+        self.mouse.context_menu = None;
     }
 
     fn run_menu_action(
@@ -394,7 +409,7 @@ impl ArvineView {
             MenuAction::SplitDown => {
                 self.split_pane_by_id(ws, pid, SplitAxis::Vertical, window, cx)
             }
-            MenuAction::ClosePane => self.close_pane_or_workspace(ws, pid, window, cx),
+            MenuAction::ClosePane => self.ask_or_close_pane(ws, pid, window, cx),
             MenuAction::DetachPane => {
                 let mut mgr = self.manager.lock().unwrap_or_else(|e| e.into_inner());
                 let target = arvine_mux::workspace::MoveTarget::New { name: None };
@@ -509,6 +524,7 @@ mod tests {
             cursor_row: 0,
             cursor_col: 0,
             cursor_visible: true,
+            cursor_shape: arvine_pty::CursorShape::Block,
             scrollback_offset: 0,
             alive: true,
         };

@@ -649,7 +649,7 @@ pub fn pull_request_diff(cwd: &Path, number: u64) -> Result<String, String> {
     diff_text(&out.stdout)
 }
 
-fn diff_text(stdout: &[u8]) -> Result<String, String> {
+pub(crate) fn diff_text(stdout: &[u8]) -> Result<String, String> {
     if stdout.len() > MAX_PR_DIFF_BYTES {
         return Err("Diff too large to preview (over 2 MiB)".to_string());
     }
@@ -723,7 +723,7 @@ fn run_diff(cwd: &Path, has_head: bool, format: &[&str]) -> Result<String, Strin
     run_git(cwd, &args)
 }
 
-fn parse_numstat(numstat: &str) -> Vec<FileDiffStat> {
+pub(crate) fn parse_numstat(numstat: &str) -> Vec<FileDiffStat> {
     let mut files = Vec::new();
     let mut records = numstat.split('\0');
     while let Some(record) = records.next() {

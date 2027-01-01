@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,7 @@ use crate::review::{ReviewMode, ReviewQueue};
 use crate::wake::Wake;
 
 mod lineage;
+pub mod restore;
 mod review;
 
 pub(crate) use review::review_files;
@@ -54,6 +56,7 @@ pub enum NoticeKind {
     NeedsInput,
     #[default]
     Finished,
+    Failed,
 }
 
 /// Wording in unlabelled notices (OSC 9/99/777, `notify` without `--kind`) that waits on the user.
@@ -107,6 +110,9 @@ pub struct PaneState {
     #[serde(default)]
     pub spawned_by: Option<PaneId>,
     pub notification: Option<Notification>,
+    /// When the unread notice came. Kept in memory only.
+    #[serde(skip)]
+    pub waiting_since: crate::waiting::Since,
     pub listening_ports: Vec<u16>,
     pub alive: bool,
     #[serde(default)]
@@ -114,12 +120,15 @@ pub struct PaneState {
 }
 
 impl PaneState {
-    /// Raises a notice; without `kind` the text decides. An unread NeedsInput is never downgraded.
+    /// Raises a notice; without `kind` the text decides. Finished never hides an unread NeedsInput or Failed.
     pub fn notify(&mut self, title: Option<String>, body: String, kind: Option<NoticeKind>) {
         let kind = kind.unwrap_or_else(|| NoticeKind::classify(title.as_deref(), &body));
-        let waiting = |n: &Notification| n.kind == NoticeKind::NeedsInput;
-        if kind == NoticeKind::Finished && self.notification.as_ref().is_some_and(waiting) {
+        let outranks = |n: &Notification| n.kind != NoticeKind::Finished;
+        if kind == NoticeKind::Finished && self.notification.as_ref().is_some_and(outranks) {
             return;
+        }
+        if self.notification.as_ref().map(|n| n.kind) != Some(kind) {
+            self.waiting_since.0 = Some(Instant::now());
         }
         self.notification = Some(Notification { title, body, kind });
     }
@@ -136,7 +145,7 @@ pub enum SplitNode {
     },
 }
 
-fn h_split(first: SplitNode, second: SplitNode) -> SplitNode {
+pub(crate) fn h_split(first: SplitNode, second: SplitNode) -> SplitNode {
     SplitNode::Split {
         axis: SplitAxis::Horizontal,
         ratio: 0.5,
@@ -183,7 +192,7 @@ impl SplitNode {
     }
 
     /// Tallest column if `target` were split down: target counts 2, other leaves 1.
-    fn stack_height_if_split_down(&self, target: PaneId) -> usize {
+    pub(crate) fn stack_height_if_split_down(&self, target: PaneId) -> usize {
         match self {
             SplitNode::Leaf(id) => {
                 if *id == target {
@@ -211,7 +220,7 @@ impl SplitNode {
         }
     }
 
-    fn contains(&self, id: PaneId) -> bool {
+    pub(crate) fn contains(&self, id: PaneId) -> bool {
         match self {
             SplitNode::Leaf(x) => *x == id,
             SplitNode::Split { first, second, .. } => first.contains(id) || second.contains(id),
@@ -237,7 +246,7 @@ impl SplitNode {
         true
     }
 
-    fn split_leaf(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
+    pub(crate) fn split_leaf(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis) -> bool {
         match self {
             SplitNode::Leaf(id) if *id == target => {
                 *self = SplitNode::Split {
@@ -256,7 +265,7 @@ impl SplitNode {
         }
     }
 
-    fn remove_leaf(&mut self, target: PaneId) -> RemoveOutcome {
+    pub(crate) fn remove_leaf(&mut self, target: PaneId) -> RemoveOutcome {
         match self {
             SplitNode::Leaf(id) if *id == target => RemoveOutcome::RemovedSelf,
             SplitNode::Leaf(_) => RemoveOutcome::NotFound,
@@ -287,7 +296,7 @@ impl SplitNode {
     }
 }
 
-enum RemoveOutcome {
+pub(crate) enum RemoveOutcome {
     RemovedSelf,
     Collapsed,
     NotFound,
@@ -329,7 +338,7 @@ pub struct Workspace {
 
 impl Workspace {
     /// Workspace directory (crumb, git summary, diff) tracks the active pane's live cwd.
-    fn follow_active_cwd(&mut self) {
+    pub(crate) fn follow_active_cwd(&mut self) {
         if let Some(p) = self.panes.get(&self.active_pane) {
             if self.cwd != p.cwd {
                 self.cwd = p.cwd.clone();
@@ -364,9 +373,13 @@ pub struct WorkspaceManager {
     review_mode: ReviewMode,
     #[serde(skip)]
     stale_worktrees: BTreeSet<WorkspaceId>,
+    #[serde(skip)]
+    pub(crate) file_to_show: Option<crate::show_file::FileToShow>,
     active_workspace: Option<WorkspaceId>,
     order: Vec<WorkspaceId>,
     workspaces: BTreeMap<WorkspaceId, Workspace>,
+    #[serde(skip)]
+    closed: Vec<restore::ClosedWorkspace>,
 }
 
 impl WorkspaceManager {
@@ -385,7 +398,7 @@ impl WorkspaceManager {
         self.wake.clone()
     }
 
-    fn bump(&mut self) {
+    pub(crate) fn bump(&mut self) {
         self.revision += 1;
         self.wake.notify();
     }
@@ -476,6 +489,15 @@ impl WorkspaceManager {
         let Some(pane) = ws.panes.get_mut(&pane_id) else {
             return false;
         };
+        // `/` or `C:` as a shell reports it on Windows: a restart would drop the pane.
+        let path = if path.is_absolute() {
+            path
+        } else {
+            match std::path::absolute(&path) {
+                Ok(full) => full,
+                Err(_) => return false,
+            }
+        };
         if pane.cwd == path || !path.is_dir() {
             return false;
         }
@@ -523,6 +545,7 @@ impl WorkspaceManager {
             agent: None,
             spawned_by: None,
             notification: None,
+            waiting_since: Default::default(),
             listening_ports: Vec::new(),
             alive: true,
             launch: None,
@@ -565,6 +588,7 @@ impl WorkspaceManager {
     }
 
     pub fn close_workspace(&mut self, ws_id: WorkspaceId) -> Result<(), String> {
+        self.remember_closed(ws_id);
         if self.workspaces.remove(&ws_id).is_none() {
             return Err(format!("workspace {ws_id} not found"));
         }
@@ -616,6 +640,7 @@ impl WorkspaceManager {
                 agent: None,
                 spawned_by: None,
                 notification: None,
+                waiting_since: Default::default(),
                 listening_ports: Vec::new(),
                 alive: true,
                 launch: None,
@@ -910,19 +935,6 @@ impl WorkspaceManager {
         pane.notify(title, body, kind);
         self.bump();
         Ok(())
-    }
-
-    pub fn next_unread_pane(&self) -> Option<(WorkspaceId, PaneId)> {
-        for &ws_id in &self.order {
-            if let Some(ws) = self.workspaces.get(&ws_id) {
-                for (&pane_id, pane) in &ws.panes {
-                    if pane.notification.is_some() {
-                        return Some((ws_id, pane_id));
-                    }
-                }
-            }
-        }
-        None
     }
 
     fn barn_put(
